@@ -1,0 +1,195 @@
+:Namespace test_core
+⍝ Tests for the sqlite3 C-API bindings. Every database is :memory:, so the suite
+⍝ leaves nothing behind and needs no fixture files on disk.
+⍝
+⍝ sqlite3 and T are injected by T.Run — Dyalog does not resolve unqualified
+⍝ names up the namespace chain.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, r REAL, s TEXT, n INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1, 1.5, ''one'', NULL), (2, 2.5, ''two'', NULL)'
+    ∇
+
+    ⍝ ─── library metadata ────────────────────────────────────────────────────
+
+    ∇ Test_libversion;v
+      v←sqlite3.libversion
+      T.Ok 'libversion is non-empty' (0≠≢v)
+      T.Ok 'libversion is digits and dots' (v∊'0123456789.')
+    ∇
+
+    ∇ Test_libversion_number
+      T.Ok 'libversion_number is at least 3.0.0' (sqlite3.libversion_number≥3000000)
+    ∇
+
+    ∇ Test_sourceid
+      T.Ok 'sourceid is non-empty' (0≠≢sqlite3.sourcecid)
+    ∇
+
+    ∇ Test_threadsafe
+      T.Ok 'threadsafe is 0 or 1' (sqlite3.threadsafe∊0 1)
+    ∇
+
+    ⍝ ─── connection lifecycle ────────────────────────────────────────────────
+
+    ∇ Test_open_close_memory;db
+      db←sqlite3.open ':memory:'
+      T.Ok 'open returns a non-zero handle' (db≠0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_open_signals_on_unopenable_path
+      ⍝ sqlite3_open returns SQLITE_CANTOPEN, which errch must turn into a signal.
+      T.Eq 11 ({sqlite3.open '/nonexistent-directory/db.sqlite'} T.En 0)
+    ∇
+
+    ⍝ ─── query results ───────────────────────────────────────────────────────
+
+    ∇ Test_exec_and_table;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, s FROM t ORDER BY i'
+      T.Eq (2 2⍴1 'one' 2 'two') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_table_preserves_types;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, r, s, n FROM t WHERE i = 1'
+      T.Eq (1 4⍴1 1.5 'one' ⎕NULL) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_table_empty_result;db;sh
+      ⍝ No rows must not be mistaken for a failed step.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE i = 99'
+      T.Eq (0⍴⍬) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_text_roundtrips_multibyte_utf8;db;sh
+      ⍝ len is STRLEN, a BYTE count, while the result is decoded as UTF-8 — so
+      ⍝ multi-byte text exercises buffer arithmetic that pure ASCII hides.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (s TEXT)'
+      sqlite3.exec db 'INSERT INTO t VALUES (''héllo wörld'')'
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 'héllo wörld' (sqlite3.column_text sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_text_empty_string;db;sh
+      ⍝ Zero-length text must come back empty, not as a stray byte.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (s TEXT)'
+      sqlite3.exec db 'INSERT INTO t VALUES ('''')'
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 0 (≢sqlite3.column_text sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_name;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, s FROM t'
+      T.Eq (,'i') (sqlite3.column_name sh 0)
+      T.Eq (,'s') (sqlite3.column_name sh 1)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_count_takes_a_scalar_handle;db;sh
+      ⍝ Every other entry point accepts a bare handle; column_count must too.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, s FROM t'
+      T.Eq 2 (sqlite3.column_count sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_type;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, r, s, n FROM t WHERE i = 1'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq sqlite3.SQLITE_INTEGER (sqlite3.column_type sh 0)
+      T.Eq sqlite3.SQLITE_FLOAT (sqlite3.column_type sh 1)
+      T.Eq sqlite3.SQLITE_TEXT (sqlite3.column_type sh 2)
+      T.Eq sqlite3.SQLITE_NULL (sqlite3.column_type sh 3)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_last_insert_rowid;db
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)'
+      sqlite3.exec db 'INSERT INTO t (s) VALUES (''a'')'
+      T.Eq 1 (sqlite3.last_insert_rowid db)
+      sqlite3.exec db 'INSERT INTO t (s) VALUES (''b'')'
+      T.Eq 2 (sqlite3.last_insert_rowid db)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── error reporting ─────────────────────────────────────────────────────
+
+    ∇ Test_rcsym_names_known_codes
+      T.Eq 'SQLITE_OK' (sqlite3.rcsym sqlite3.SQLITE_OK)
+      T.Eq 'SQLITE_CANTOPEN' (sqlite3.rcsym sqlite3.SQLITE_CANTOPEN)
+      T.Eq 'SQLITE_ROW' (sqlite3.rcsym sqlite3.SQLITE_ROW)
+      T.Eq 'SQLITE_DONE' (sqlite3.rcsym sqlite3.SQLITE_DONE)
+    ∇
+
+    ∇ Test_rcsym_falls_back_for_untabulated_codes
+      ⍝ Extended result codes (SQLITE_IOERR_READ is 266) are not tabulated.
+      ⍝ Reporting the number beats an INDEX ERROR out of the lookup.
+      T.Ok 'untabulated code reports its number' (∨/'266'⍷sqlite3.rcsym 266)
+    ∇
+
+    ∇ Test_prepare_signals_on_bad_sql;db
+      db←sqlite3.open ':memory:'
+      T.Eq 11 ({sqlite3.prepare_v2 db 'SELECT * FROM no_such_table'} T.En 0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_exec_signals_on_bad_sql;db
+      db←sqlite3.open ':memory:'
+      T.Eq 11 ({sqlite3.exec db 'THIS IS NOT SQL'} T.En 0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_exec_error_message_names_the_fault;db;msg
+      ⍝ The point of routing sqlite3's errmsg through ⎕SIGNAL is that the APL
+      ⍝ caller sees what sqlite3 objected to.
+      db←sqlite3.open ':memory:'
+      msg←''
+      :Trap 11
+          sqlite3.exec db 'SELECT * FROM no_such_table'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'exec signalled something' (0≠≢msg)
+      T.Ok 'message names the missing table' (∨/'no_such_table'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_errch_names_the_result_code;db;msg
+      ⍝ errch maps a non-OK return code to its SQLITE_* symbol.
+      msg←''
+      :Trap 11
+          sqlite3.open '/nonexistent-directory/db.sqlite'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'open signalled something' (0≠≢msg)
+      T.Ok 'message names SQLITE_CANTOPEN' (∨/'SQLITE_CANTOPEN'⍷msg)
+    ∇
+
+:EndNamespace

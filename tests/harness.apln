@@ -1,0 +1,102 @@
+:Namespace T
+⍝ Test harness for the sqlite3 bindings.
+⍝
+⍝ Primary route is a live Dyalog session, which keeps the ⎕NA bindings and any
+⍝ open handles alive between calls:
+⍝
+⍝     ⎕FIX'file:///Users/stefan/work/dyalog-sqlite3/tests/harness.apln'
+⍝     T.Run '/Users/stefan/work/dyalog-sqlite3'
+⍝
+⍝ Run re-⎕FIXes the namespace under test on every call, so an edit on disk is
+⍝ picked up without restarting the session. The reference is left in T.Sqlite
+⍝ for poking at afterwards.
+⍝
+⍝ scripts/test.sh drives the same entry point under dyalogscript for the
+⍝ pre-commit hook. dyalogscript always exits 0 — even on an uncaught APL error —
+⍝ so the verdict goes to stdout as a TESTS-RESULT sentinel and the shell turns
+⍝ that into an exit code.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Total←0
+    Failures←0
+
+    ∇ r←Lib
+      ⍝ Which libsqlite3 to bind. The Homebrew symlink tracks the current
+      ⍝ version, so pinning a Cellar path (as the README once did) goes stale on
+      ⍝ the next upgrade.
+      r←2 ⎕NQ'.' 'GetEnvironment' 'SQLITE3_LIB'
+      :If 0=≢r
+          r←'/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
+      :EndIf
+      ⍝ Bare name as a last resort: macOS ships libsqlite3 in the dyld shared
+      ⍝ cache, where there is no file for ⎕NEXISTS to find.
+      :If ~⎕NEXISTS r
+          r←'libsqlite3.dylib'
+      :EndIf
+    ∇
+
+    ∇ Ok(msg cond)
+      ⍝ Assert every element of cond is 1. An empty cond fails: ∧/⍬ is 1, so an
+      ⍝ observable that came out empty would otherwise pass vacuously.
+      ('empty assertion condition: ',msg)⎕SIGNAL 8/⍨0=≢,cond
+      msg ⎕SIGNAL 8/⍨~∧/,cond
+    ∇
+
+    ∇ Eq(expected actual)
+      ⍝ Match (≡), so shape and depth count, not just values. Built under :If,
+      ⍝ not as ⎕SIGNAL's eager left argument — formatting the operands on every
+      ⍝ passing comparison is how a broken formatter fails working tests.
+      :If expected≢actual
+          ('expected ',(Brief expected),' but got ',Brief actual)⎕SIGNAL 8
+      :EndIf
+    ∇
+
+    ∇ r←Brief v
+      ⍝ ⍕ of a matrix is a matrix; ravel before catenating, or the message
+      ⍝ construction itself raises LENGTH ERROR.
+      r←,⍕v
+      r←'⟨',((60⌊≢r)↑r),'⟩'
+    ∇
+
+    ⍝ ⎕EN of running the operand, or 0 if it signalled nothing. Used as
+    ⍝     T.Eq 8 ({sqlite3.bind_int sh 0 1} T.En 0)
+    ⍝ Pinning the specific ⎕EN matters: "it errored" passes just as well when a
+    ⍝ typo raises VALUE ERROR as when the guard under test raises DOMAIN ERROR.
+    En←{0::⎕EN ⋄ 0⊣⍺⍺ ⍵}
+
+    ∇ n←Run root;file;files;name;ns
+      Sqlite←⎕FIX'file://',root,'/sqlite.apln'
+      Sqlite.init Lib
+      files←⊃⎕NINFO⍠1⊢root,'/tests/test_*.apln'
+      ⍝ An empty test set would otherwise report "0 failed" and read as green.
+      'no tests/test_*.apln files found'⎕SIGNAL 11/⍨0=≢files
+      Total←0 ⋄ Failures←0
+      :For file :in files
+          ns←⎕FIX'file://',file
+          ⍝ Dyalog resolves unqualified names in the containing namespace only,
+          ⍝ never up the chain to #, so inject what each test file needs instead
+          ⍝ of making every test spell out #.sqlite3 and #.T.
+          ns.sqlite3←Sqlite
+          ns.T←⎕THIS
+          :For name :in {⍵/⍨'Test_'∘≡¨5↑¨⍵}ns.⎕NL ¯3
+              One ns name
+          :EndFor
+      :EndFor
+      ⎕←'TESTS-RESULT total=',(⍕Total),' failed=',⍕Failures
+      n←Failures
+    ∇
+
+    ∇ One(ns name);label
+      label←(⊃⌽'.'(≠⊆⊢)⍕ns),'.',name
+      Total+←1
+      :Trap 0
+          ns⍎name
+          ⎕←'pass  ',label
+      :Else
+          Failures+←1
+          ⎕←'FAIL  ',label,' — ',⎕DMX.EM,' ',⎕DMX.Message
+      :EndTrap
+    ∇
+
+:EndNamespace
