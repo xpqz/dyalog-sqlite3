@@ -128,11 +128,21 @@
       ⎕NA'I8 ',lib,'|sqlite3_last_insert_rowid P'
     ∇
 
+    ∇ r ← rcsym rc;idx
+      ⍝ Symbol for a result code. Extended result codes are not tabulated, so
+      ⍝ report the number rather than letting the lookup INDEX ERROR.
+      idx ← sqlite_rc⍳rc
+      :if idx < ≢sqlite_rc_syms
+          r ← idx⊃sqlite_rc_syms
+      :else
+          r ← 'result code ',⍕rc
+      :endif
+    ∇
+
     ∇ errch rc
       ⍝ Check an API-function's return code, raise an error if not SQLITE_OK
       :if rc ≠ SQLITE_OK
-          msg ← (sqlite_rc⍳rc)⊃sqlite_ret_syms
-          ('Sqlite3 error: ',msg)⎕SIGNAL 11
+          ('Sqlite3 error: ',rcsym rc)⎕SIGNAL 11
       :endif
     ∇
     
@@ -271,15 +281,14 @@
       :endfor
     ∇
 
-    ∇ r←table sqlite3_stmt;msg;rc
+    ∇ r←table sqlite3_stmt;rc
       ⍝ Consume the rows returned by sqlite3_stmt and return as an APL array
       r ← ⍬
       :while SQLITE_ROW = rc ← sqlite3_step sqlite3_stmt
           r ,← ⊂row sqlite3_stmt
       :endwhile
       :if rc ≠ SQLITE_DONE
-          msg ← (sqlite_rc⍳rc)⊃sqlite_ret_syms
-          ('Sqlite3 error: ',msg)⎕SIGNAL 11
+          ('Sqlite3 error: ',rcsym rc)⎕SIGNAL 11
       :endif
       r ← ↑r
     ∇
