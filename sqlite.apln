@@ -208,7 +208,7 @@
       r ← sqlite3_column_int sqlite3_stmt iCol
     ∇
 
-    ∇ r ← column_count(sqlite3_stmt)
+    ∇ r ← column_count sqlite3_stmt
       r ← sqlite3_column_count sqlite3_stmt
     ∇
 
