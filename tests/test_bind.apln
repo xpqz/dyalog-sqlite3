@@ -161,6 +161,77 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_bind_decf_values_dispatch_to_double;db;sh;⎕FR
+      ⍝ Under ⎕FR←1287, computed numbers are ⎕DR 1287 — 128-bit DECIMAL float,
+      ⍝ not an integer width; there is no integer 1287. They must route to
+      ⍝ bind_double (which accepts DECF), never to the I4 bind_int.
+      ⎕FR←1287
+      db←Fixture
+      ⍝ typeof separates the four routes — a ⍕-then-bind_text implementation
+      ⍝ would satisfy a WHERE-match through SQLite's affinity conversions.
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?)'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,1×2.5))
+      T.Eq (1 1⍴⊂'real') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE r = ?'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,1×2.5))
+      T.Eq (1 1⍴2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_decf_integral_is_lossless;db;sh;⎕FR
+      ⍝ The DECF analogue of the 645 integral case: SQLite's numeric affinity
+      ⍝ must return the exact integer.
+      ⎕FR←1287
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE rt (a INTEGER)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO rt VALUES (?)'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,1×3000000000))
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT a FROM rt'
+      T.Eq (1 1⍴3000000000) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_rejects_nested_nonnull_element;db;sh
+      ⍝ ⎕DR ⊂1 2 is 326 — the same as ⎕NULL — so NULL dispatch must be by
+      ⍝ identity. Note the operand shape: as the SOLE value, (⊂1 2) picks to
+      ⍝ the vector 1 2 (⎕DR 83) and never reaches the 326 path; alongside a
+      ⍝ second value it picks to ⊂1 2 itself, which does.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ? AND r = ?'
+      T.Eq 8 ({sqlite3.bind sh ((⊂1 2) 5)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_rejects_char_matrix_element;db;sh
+      ⍝ A char matrix is not a text value; only rank ≤1 char data is. The
+      ⍝ operand must NOT be ⊂-wrapped: stranding encloses again, the pick
+      ⍝ yields ⊂matrix (⎕DR 326) and the rank guard is never reached.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ? AND r = ?'
+      T.Eq 8 ({sqlite3.bind sh ((2 2⍴'abcd') 5)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_numbered_parameter_reuse;db;sh
+      ⍝ Regression pin on SQLite semantics (no bind mutant can kill it): the
+      ⍝ count contract is sqlite3_bind_parameter_count — the LARGEST parameter
+      ⍝ index, not the number of ?s — so 'SELECT ?1, ?1' takes ONE value,
+      ⍝ bound to both sites.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT ?1, ?1'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh 'hi')
+      T.Eq (1 2⍴'hi' 'hi') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_rejects_unsupported_value;db;sh
       ⍝ A value bind cannot represent (a numeric vector — blobs are #8) is a
       ⍝ caller fault. The stashed reference bound NULL silently instead, which
