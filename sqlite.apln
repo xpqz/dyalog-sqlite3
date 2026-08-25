@@ -303,9 +303,12 @@
       r ← sqlite3_column_type sqlite3_stmt iCol
     ∇
 
-    ∇ r ← finalize sqlite3_stmt;err
-      err ← sqlite3_finalize sqlite3_stmt
-      errch err
+    ∇ {r} ← finalize sqlite3_stmt
+      ⍝ The rc repeats the most recent step's error code, and sqlite3 frees
+      ⍝ the statement regardless — a duplicate of an error the caller already
+      ⍝ saw, about a handle that no longer exists. Returned as data, like
+      ⍝ step; shy, because finalize is normally a statement-position call.
+      r ← sqlite3_finalize sqlite3_stmt
     ∇
 
     ∇ exec(db sql);errmsg;l;msg;rc

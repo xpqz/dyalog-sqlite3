@@ -135,6 +135,11 @@
       sh←sqlite3.prepare_v2 db 'SELECT 1'
       rc←sqlite3.finalize sh
       T.Eq sqlite3.SQLITE_OK rc
+      ⍝ The common case — stepped to DONE, then finalized — must also be OK:
+      ⍝ finalize repeats the last step's ERROR code, not its last code.
+      sh←sqlite3.prepare_v2 db 'SELECT 1'
+      T.Eq (1 1⍴1) (sqlite3.table sh)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.finalize sh)
       sqlite3.close db
     ∇
 
@@ -142,7 +147,8 @@
       ⍝ finalize is overwhelmingly a statement-position call; a non-shy rc
       ⍝ prints on every one of them in the session. ⎕AT: ¯1 shy, 1 non-shy,
       ⍝ 0 none — the only in-harness observable that separates the three.
-      T.Eq ¯1 (⊃⊃sqlite3.⎕AT'finalize')
+      ⍝ The full triple also pins monadic, non-operator.
+      T.Eq (¯1 1 0) (⊃sqlite3.⎕AT'finalize')
     ∇
 
     ∇ Test_finalize_returns_deferred_step_error;db;rc;sh
