@@ -71,6 +71,10 @@ NULL for `⎕NULL`. A lone string is a single text value.
       sqlite3.close db
 ```
 
+`prepare_v2` compiles exactly one statement: input containing a second
+statement (or none at all) is an error rather than a silent truncation to
+the first. Use `exec` to run multi-statement scripts.
+
 The value count must match the statement's parameter count, and values that
 have no sqlite3 mapping (nested arrays, numeric vectors — BLOBs are not yet
 implemented) are errors rather than silent NULLs. The typed functions

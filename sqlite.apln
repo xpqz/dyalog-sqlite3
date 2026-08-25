@@ -154,6 +154,12 @@
       ⍝ int sqlite3_bind_parameter_count(sqlite3_stmt*)
       ⍝ https://www.sqlite.org/c3ref/bind_parameter_count.html
       ⎕NA'I4 ',lib,'|sqlite3_bind_parameter_count P'
+
+      ⍝ const char *sqlite3_sql(sqlite3_stmt*)
+      ⍝ https://www.sqlite.org/c3ref/expanded_sql.html
+      ⍝ NB: unlike its sibling sqlite3_expanded_sql on that page, the result
+      ⍝ is owned by sqlite3 and must NOT be freed.
+      ⎕NA'P ',lib,'|sqlite3_sql P'
     ∇
 
     ∇ r ← rcsym rc;idx
@@ -215,11 +221,45 @@
       errch err
     ∇
 
-    ∇ r ← prepare_v2(db zSql);_;err
-      ⍝ TODO: return the last element of the returned tuple, too.
-      ⍝ As it stands, only the first SQL statement in `stmt` will be compiled.
+    ∇ r ← prepare_v2(db zSql);_;err;l;probe;tail
+      ⍝ Compile exactly one statement. sqlite3 quietly compiles only the first
+      ⍝ statement of its input, and answers no-statement input with SQLITE_OK
+      ⍝ and a NULL handle — both silent wrong answers to an APL caller, so
+      ⍝ both are refused here. exec runs multi-statement scripts.
+      :if (⎕UCS 0)∊zSql
+          ⍝ ⎕NA marshals NUL-terminated: everything past an embedded NUL would
+          ⍝ vanish before sqlite3 sees it — silent truncation again.
+          'SQL may not contain a NUL character'⎕SIGNAL 8
+      :endif
       (err r _) ← sqlite3_prepare_v2 db zSql ¯1 1 1
       errch err
+      :if r = 0
+          'no SQL statement in input'⎕SIGNAL 8
+      :endif
+      ⍝ pzTail points into the ⎕NA-marshalled copy of zSql, which is freed
+      ⍝ when the call returns — never dereference it. sqlite3_sql gives the
+      ⍝ consumed prefix (leading trivia included), so its byte LENGTH is all
+      ⍝ that is needed to split off the tail.
+      l ← len sqlite3_sql r
+      tail ← 'UTF-8'⎕UCS l↓'UTF-8'⎕UCS zSql
+      :if ~∧/tail∊' ;',⎕UCS 9 10 13
+          ⍝ Whitespace and comments prepare to a NULL handle; anything else is
+          ⍝ a second statement, whether or not it compiles standalone. The
+          ⍝ finalize return codes are dropped deliberately: this is already a
+          ⍝ refusal path, and errch here would mask the ⎕SIGNAL 8.
+          (err probe _) ← sqlite3_prepare_v2 db tail ¯1 1 1
+          :if (probe ≠ 0) ∨ err = SQLITE_ERROR
+              :if probe ≠ 0
+                  _ ← sqlite3_finalize probe
+              :endif
+              _ ← sqlite3_finalize r
+              'SQL contains more than one statement'⎕SIGNAL 8
+          :elseif err ≠ SQLITE_OK
+              ⍝ BUSY, LOCKED, …: an environment fault, not a second statement.
+              _ ← sqlite3_finalize r
+              errch err
+          :endif
+      :endif
     ∇
 
     ∇ r ← step sqlite3_stmt
