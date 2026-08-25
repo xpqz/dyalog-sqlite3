@@ -1,0 +1,92 @@
+:Namespace test_prepare
+⍝ prepare_v2's handling of the unconsumed remainder of its input (pzTail).
+⍝
+⍝ Upstream discards it, so 'CREATE …; INSERT …' silently compiles only the
+⍝ CREATE — a wrong answer with no signal. The pzTail pointer itself points
+⍝ into the ⎕NA-marshalled copy of the SQL, which Dyalog frees when the call
+⍝ returns, so the fix must never dereference it: the consumed prefix comes
+⍝ from sqlite3_sql instead.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, s TEXT)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1, ''one''), (2, ''two'')'
+    ∇
+
+    ⍝ ─── inputs that must keep working ───────────────────────────────────────
+
+    ∇ Test_prepare_single_statement;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t ORDER BY i'
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_trailing_semicolon_and_whitespace;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db ('SELECT i FROM t ORDER BY i ;  ',(⎕UCS 10),'  ')
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_trailing_line_comment;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t ORDER BY i; -- all done'
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_trailing_block_comment;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t ORDER BY i; /* fin */'
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_multibyte_statement;db;sh
+      ⍝ The consumed-prefix arithmetic is in BYTES; multi-byte text before the
+      ⍝ end of the statement must not shift the split point.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT ''héllo🎉'' FROM t WHERE i = 1; -- ok'
+      T.Eq (1 1⍴⊂'héllo🎉') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── inputs that must now signal instead of silently truncating ─────────
+
+    ∇ Test_prepare_rejects_two_statements;db
+      db←Fixture
+      T.Eq 8 ({sqlite3.prepare_v2 db 'SELECT 1; SELECT 2'} T.En 0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_rejects_dependent_second_statement;db
+      ⍝ The issue's motivating case. The INSERT does not even compile standalone
+      ⍝ (its table does not exist yet), so this pins the branch where probing
+      ⍝ the tail errors rather than yielding a handle.
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.prepare_v2 db 'CREATE TABLE x (a); INSERT INTO x VALUES (1)'} T.En 0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_rejects_no_statement;db
+      ⍝ sqlite3 answers empty/comment-only SQL with SQLITE_OK and a NULL
+      ⍝ statement handle (verified live); stepping NULL is a crash. Upstream
+      ⍝ returned that NULL handle to the caller.
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.prepare_v2 db ''} T.En 0)
+      T.Eq 8 ({sqlite3.prepare_v2 db '   '} T.En 0)
+      T.Eq 8 ({sqlite3.prepare_v2 db '-- only a comment'} T.En 0)
+      sqlite3.close db
+    ∇
+
+:EndNamespace
