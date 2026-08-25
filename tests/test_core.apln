@@ -128,6 +128,38 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_finalize_returns_ok_in_value_context;db;rc;sh
+      ⍝ finalize returns its rc, so value-context callers (x←finalize sh, or
+      ⍝ finalize as a dfn's result) work.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1'
+      rc←sqlite3.finalize sh
+      T.Eq sqlite3.SQLITE_OK rc
+      sqlite3.close db
+    ∇
+
+    ∇ Test_finalize_result_is_shy
+      ⍝ finalize is overwhelmingly a statement-position call; a non-shy rc
+      ⍝ prints on every one of them in the session. ⎕AT: ¯1 shy, 1 non-shy,
+      ⍝ 0 none — the only in-harness observable that separates the three.
+      T.Eq ¯1 (⊃⊃sqlite3.⎕AT'finalize')
+    ∇
+
+    ∇ Test_finalize_returns_deferred_step_error;db;rc;sh
+      ⍝ sqlite3_finalize repeats the most recent step's error code, and frees
+      ⍝ the statement regardless — so the rc is a duplicate of an error the
+      ⍝ caller already saw from step, about a handle that no longer exists.
+      ⍝ finalize therefore returns it as DATA, exactly as step does, rather
+      ⍝ than signalling in the middle of teardown.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER NOT NULL)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (NULL)'
+      T.Eq sqlite3.SQLITE_CONSTRAINT (sqlite3.step sh)
+      rc←sqlite3.finalize sh
+      T.Eq sqlite3.SQLITE_CONSTRAINT rc
+      sqlite3.close db
+    ∇
+
     ∇ Test_last_insert_rowid;db
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)'
