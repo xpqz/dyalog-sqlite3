@@ -8,6 +8,11 @@
 ⍝ from sqlite3_sql instead.
 ⍝
 ⍝ sqlite3 and T are injected by T.Run.
+⍝
+⍝ In the must-signal tests, the trailing close IS the leak detector: close
+⍝ routes sqlite3_close through errch, and sqlite3 answers SQLITE_BUSY if any
+⍝ statement handle survived — so a reject path that leaks fails the test at
+⍝ the close line.
 
     ⎕IO←0 ⋄ ⎕ML←1
 
@@ -61,11 +66,56 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_prepare_leading_trivia;db;sh
+      ⍝ The byte-offset scheme rests on sqlite3_sql returning the prefix
+      ⍝ INCLUDING leading whitespace and comments. An implementation that
+      ⍝ strips leading trivia first passes every other test and wrongly
+      ⍝ rejects this input.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db '/* hdr */   SELECT i FROM t ORDER BY i; -- c'
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_semicolon_inside_string_literal;db;sh
+      ⍝ Where the compile-the-tail design beats string splitting: the ; in the
+      ⍝ literal is data, and the one after it is a real statement boundary.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT ''a;b'' FROM t WHERE i = 1'
+      T.Eq (1 1⍴⊂'a;b') (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 8 ({sqlite3.prepare_v2 db 'SELECT ''a;b''; SELECT 2'} T.En 0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_compound_trigger_is_one_statement;db;sh
+      ⍝ CREATE TRIGGER contains semicolons that terminate nothing at top
+      ⍝ level; it must prepare as a single statement, and gaining a genuine
+      ⍝ second statement must still be rejected.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET i = i + 1; DELETE FROM t WHERE i = 0; END'
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      T.Eq 8 ({sqlite3.prepare_v2 db 'CREATE TRIGGER t2 AFTER INSERT ON t BEGIN UPDATE t SET i = i + 1; END; SELECT 1'} T.En 0)
+      sqlite3.close db
+    ∇
+
     ⍝ ─── inputs that must now signal instead of silently truncating ─────────
 
     ∇ Test_prepare_rejects_two_statements;db
-      db←Fixture
+      db←sqlite3.open ':memory:'
       T.Eq 8 ({sqlite3.prepare_v2 db 'SELECT 1; SELECT 2'} T.En 0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_prepare_rejects_embedded_nul;db
+      ⍝ ⎕NA marshals the SQL as a NUL-terminated string, so everything after
+      ⍝ an embedded ⎕UCS 0 vanishes before sqlite3 sees it — and the computed
+      ⍝ tail starts with NUL, which the probe likewise reads as empty. The
+      ⍝ exact silent truncation this issue exists to kill, so refuse the NUL.
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.prepare_v2 db ('SELECT 1',(⎕UCS 0),'; SELECT 2')} T.En 0)
       sqlite3.close db
     ∇
 
