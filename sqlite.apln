@@ -18,6 +18,12 @@
     ⍝ Fundamental data types; see https://www.sqlite.org/c3ref/c_blob.html
     (SQLITE_INTEGER SQLITE_FLOAT SQLITE_TEXT SQLITE_BLOB SQLITE_NULL) ← 1 2 3 4 5
 
+    ⍝ Text/blob destructor sentinels; see https://www.sqlite.org/c3ref/c_static.html
+    ⍝ Dyalog frees marshalled buffers when the ⎕NA call returns, so bindings
+    ⍝ must pass SQLITE_TRANSIENT: STATIC promises sqlite3 a stable pointer it
+    ⍝ is not getting, and it then reads freed memory at step time.
+    (SQLITE_STATIC SQLITE_TRANSIENT) ← 0 ¯1
+
     ⍝ Result codes; see https://www.sqlite.org/c3ref/c_abort.html
     sqlite_rc_syms ← 'SQLITE_OK' 'SQLITE_ERROR' 'SQLITE_INTERNAL' 'SQLITE_PERM' 'SQLITE_ABORT' 'SQLITE_BUSY' 'SQLITE_LOCKED' 'SQLITE_NOMEM' 'SQLITE_READONLY' 'SQLITE_INTERRUPT' 'SQLITE_IOERR' 'SQLITE_CORRUPT' 'SQLITE_NOTFOUND' 'SQLITE_FULL' 'SQLITE_CANTOPEN' 'SQLITE_PROTOCOL' 'SQLITE_EMPTY' 'SQLITE_SCHEMA' 'SQLITE_TOOBIG' 'SQLITE_CONSTRAINT' 'SQLITE_MISMATCH' 'SQLITE_MISUSE' 'SQLITE_NOLFS' 'SQLITE_AUTH' 'SQLITE_FORMAT' 'SQLITE_RANGE' 'SQLITE_NOTADB' 'SQLITE_NOTICE' 'SQLITE_WARNING' 'SQLITE_ROW' 'SQLITE_DONE'
     sqlite_rc ← (SQLITE_OK SQLITE_ERROR SQLITE_INTERNAL SQLITE_PERM SQLITE_ABORT SQLITE_BUSY SQLITE_LOCKED SQLITE_NOMEM SQLITE_READONLY SQLITE_INTERRUPT SQLITE_IOERR SQLITE_CORRUPT SQLITE_NOTFOUND SQLITE_FULL SQLITE_CANTOPEN SQLITE_PROTOCOL SQLITE_EMPTY SQLITE_SCHEMA SQLITE_TOOBIG SQLITE_CONSTRAINT SQLITE_MISMATCH SQLITE_MISUSE SQLITE_NOLFS SQLITE_AUTH SQLITE_FORMAT SQLITE_RANGE SQLITE_NOTADB SQLITE_NOTICE SQLITE_WARNING SQLITE_ROW SQLITE_DONE) ← (⍳29),100,101
@@ -126,6 +132,28 @@
       ⍝ sqlite3_int64 sqlite3_last_insert_rowid(sqlite3*)
       ⍝ https://www.sqlite.org/c3ref/last_insert_rowid.html
       ⎕NA'I8 ',lib,'|sqlite3_last_insert_rowid P'
+
+      ⍝ int sqlite3_bind_text(sqlite3_stmt*, int, const char*, int, void(*)(void*))
+      ⍝ https://www.sqlite.org/c3ref/bind_blob.html
+      ⍝ The destructor argument is declared I8, not P: it must carry the
+      ⍝ SQLITE_TRANSIENT sentinel ¯1, which P cannot.
+      ⎕NA'I4 ',lib,'|sqlite3_bind_text P I4 <0UTF8[] I4 I8'
+
+      ⍝ int sqlite3_bind_int(sqlite3_stmt*, int, int)
+      ⍝ https://www.sqlite.org/c3ref/bind_blob.html
+      ⎕NA'I4 ',lib,'|sqlite3_bind_int P I4 I4'
+
+      ⍝ int sqlite3_bind_double(sqlite3_stmt*, int, double)
+      ⍝ https://www.sqlite.org/c3ref/bind_blob.html
+      ⎕NA'I4 ',lib,'|sqlite3_bind_double P I4 F8'
+
+      ⍝ int sqlite3_bind_null(sqlite3_stmt*, int)
+      ⍝ https://www.sqlite.org/c3ref/bind_blob.html
+      ⎕NA'I4 ',lib,'|sqlite3_bind_null P I4'
+
+      ⍝ int sqlite3_bind_parameter_count(sqlite3_stmt*)
+      ⍝ https://www.sqlite.org/c3ref/bind_parameter_count.html
+      ⎕NA'I4 ',lib,'|sqlite3_bind_parameter_count P'
     ∇
 
     ∇ r ← rcsym rc;idx
@@ -254,6 +282,70 @@
 
     ∇ r←last_insert_rowid db
       r←sqlite3_last_insert_rowid db
+    ∇
+
+    ∇ chkidx(sqlite3_stmt iCol);n
+      ⍝ SQL parameter indices are 1-based even in C, and sqlite3 answers an
+      ⍝ out-of-range index with a quiet SQLITE_RANGE — nothing bound, query
+      ⍝ runs unparameterised. A caller fault, so refuse it here.
+      n←sqlite3_bind_parameter_count sqlite3_stmt
+      :if (iCol<1)∨iCol>n
+          ('SQL parameter index ',(⍕iCol),' outside 1…',⍕n)⎕SIGNAL 8
+      :endif
+    ∇
+
+    ∇ r←bind_text(sqlite3_stmt iCol val)
+      chkidx sqlite3_stmt iCol
+      errch r←sqlite3_bind_text sqlite3_stmt iCol val ¯1 SQLITE_TRANSIENT
+    ∇
+
+    ∇ r←bind_int(sqlite3_stmt iCol val)
+      chkidx sqlite3_stmt iCol
+      errch r←sqlite3_bind_int sqlite3_stmt iCol val
+    ∇
+
+    ∇ r←bind_double(sqlite3_stmt iCol val)
+      chkidx sqlite3_stmt iCol
+      errch r←sqlite3_bind_double sqlite3_stmt iCol val
+    ∇
+
+    ∇ r←bind_null(sqlite3_stmt iCol)
+      chkidx sqlite3_stmt iCol
+      errch r←sqlite3_bind_null sqlite3_stmt iCol
+    ∇
+
+    ∇ r←bind(sqlite3_stmt vals);col;n;val;⎕IO
+      ⍝ Bind one value per ? placeholder, dispatched on type. A simple char
+      ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed. Values
+      ⍝ bind cannot represent — numeric arrays (blobs are not implemented),
+      ⍝ nested values other than ⎕NULL — are caller faults, never a silent
+      ⍝ NULL. ⎕IO←1 because parameter indices are.
+      ⎕IO←1
+      :if (1≥|≡vals)∧0=10|⎕DR vals
+          vals←,⊂vals
+      :endif
+      vals←,vals
+      n←sqlite3_bind_parameter_count sqlite3_stmt
+      :if n≠≢vals
+          ('statement has ',(⍕n),' parameters, got ',(⍕≢vals),' values')⎕SIGNAL 8
+      :endif
+      r←⍬
+      :for col :in ⍳≢vals
+          val←col⊃vals
+          :if val≡⎕NULL
+              r,←bind_null sqlite3_stmt col
+          :elseif (0=10|⎕DR val)∧(1≥|≡val)∧1≥≢⍴val
+              r,←bind_text sqlite3_stmt col val
+          :elseif 0≠≢⍴val
+              ('parameter ',(⍕col),': unsupported value')⎕SIGNAL 8
+          :elseif (⎕DR val)∊83 163 323 1287
+              r,←bind_int sqlite3_stmt col val
+          :elseif 645=⎕DR val
+              r,←bind_double sqlite3_stmt col val
+          :else
+              ('parameter ',(⍕col),': unsupported value')⎕SIGNAL 8
+          :endif
+      :endfor
     ∇
 
     ∇ r←row sqlite3_stmt;col;count;size;type

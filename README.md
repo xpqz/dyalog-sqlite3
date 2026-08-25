@@ -53,6 +53,30 @@ The function `sqlite3.table` is the one QoL concession beyond the basic API:
 
 It consumes a live statement handle, and returns the contents as an APL array.
 
+## Binding parameters
+
+`sqlite3.bind` binds one value per `?` placeholder, picking the sqlite3 type
+from the value: text for character data, integer or float for numbers, SQL
+NULL for `⎕NULL`. A lone string is a single text value.
+
+```apl
+      db ← sqlite3.open 'stocks.db'
+      sqlite3.exec db 'CREATE TABLE IF NOT EXISTS stocks (date TEXT, trans TEXT, symbol TEXT, qty REAL, price REAL)'
+      sqlite3.exec db 'INSERT INTO stocks VALUES ("2024-01-22", "BUY", "AAPL", 100, 35.14), ("2024-01-22", "BUY", "DYLG", 100, 97.12)'
+
+      sh ← sqlite3.prepare_v2(db 'SELECT * FROM stocks WHERE symbol = ?')
+      sqlite3.bind sh 'DYLG'
+      sqlite3.table sh
+      sqlite3.finalize sh
+      sqlite3.close db
+```
+
+The value count must match the statement's parameter count, and values that
+have no sqlite3 mapping (nested arrays, numeric vectors — BLOBs are not yet
+implemented) are errors rather than silent NULLs. The typed functions
+`bind_text`, `bind_int`, `bind_double` and `bind_null` take an explicit
+1-based parameter index.
+
 ## NOTE: THIS IS C!
 
 This tracks the underlying API closely. The values returned by, for example, `prepare_v2` are essentially C pointers. No attempts have been made to protect the APL user from the sharp edges this entails: you need to free up resources you're done with (with `finalize` and `close`). If you free a resource that's already been freed, Bad Things may happen.
