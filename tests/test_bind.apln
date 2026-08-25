@@ -1,0 +1,226 @@
+:Namespace test_bind
+⍝ Parameter binding: bind_text/int/double/null and the bind convenience.
+⍝
+⍝ These tests assert query RESULTS, not return codes, wherever memory lifetime
+⍝ is in play: a bind_text that hands sqlite3 a pointer Dyalog has already freed
+⍝ still returns SQLITE_OK and then silently matches nothing (the
+⍝ SQLITE_STATIC/SQLITE_TRANSIENT distinction — see issue #3).
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, r REAL, s TEXT, n INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1, 1.5, ''one'', NULL), (2, 2.5, ''two'', NULL)'
+    ∇
+
+    ⍝ Round-trip helper: INSERT vals into a fresh two-column table via bind,
+    ⍝ read the table back. Exercises the write path, where a lifetime bug
+    ⍝ corrupts data rather than merely missing a match.
+    ∇ r←RoundTrip(decl vals);db;sh
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db ('CREATE TABLE rt (',decl,')')
+      sh←sqlite3.prepare_v2 db ('INSERT INTO rt VALUES (',(1↓∊(≢vals)⍴⊂',?'),')')
+      sqlite3.bind sh vals
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT * FROM rt'
+      r←sqlite3.table sh
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── typed entry points ──────────────────────────────────────────────────
+
+    ∇ Test_bind_text;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 'two')
+      T.Eq (1 1⍴2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_text_multibyte_roundtrip
+      ⍝ Multi-byte UTF-8 through the ⎕NA marshalling, including a 32-bit
+      ⍝ (⎕DR 320) APL char, written by bind and read back by column_text.
+      T.Eq (1 1⍴⊂'héllo 🎉 wörld') (RoundTrip 's TEXT' (,⊂'héllo 🎉 wörld'))
+    ∇
+
+    ∇ Test_bind_text_empty_string;db;sh
+      ⍝ Empty text is text, not NULL.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE rt (s TEXT)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO rt VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 '')
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM rt'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq sqlite3.SQLITE_TEXT (sqlite3.column_type sh 0)
+      T.Eq 0 (≢sqlite3.column_text sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_int;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t WHERE i = ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_int sh 1 2)
+      T.Eq (1 1⍴⊂'two') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_double;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE r = ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_double sh 1 2.5)
+      T.Eq (1 1⍴2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_null;db;sh
+      ⍝ An UNBOUND parameter is already SQL NULL, so binding null onto a fresh
+      ⍝ statement cannot tell a working bind_null from a no-op. Bind a non-NULL
+      ⍝ first: only a real bind_null overwrites it.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE n IS ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_int sh 1 1)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_null sh 1)
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_zero_index_signals;db;sh
+      ⍝ SQL parameter indices are 1-based even in C. sqlite3 answers 0 with a
+      ⍝ quiet SQLITE_RANGE, so the wrappers must refuse it as a caller fault.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind_text sh 0 'x'} T.En 0)
+      T.Eq 8 ({sqlite3.bind_int sh 0 1} T.En 0)
+      T.Eq 8 ({sqlite3.bind_double sh 0 1.5} T.En 0)
+      T.Eq 8 ({sqlite3.bind_null sh 0} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── the bind convenience ────────────────────────────────────────────────
+
+    ∇ Test_bind_dispatches_on_type;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ? AND r = ?'
+      T.Eq (2⍴sqlite3.SQLITE_OK) (sqlite3.bind sh (('two')(2.5)))
+      T.Eq (1 1⍴2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_covers_all_int_widths
+      ⍝ 100000 is ⎕DR 323, not 83. A dispatcher keyed on ⎕DR 83 alone routes it
+      ⍝ to bind_null and sqlite stores NULL — silently. (Verified: the stashed
+      ⍝ reference implementation did exactly this.)
+      T.Eq (1 2⍴2 100000) (RoundTrip 'a INTEGER, b INTEGER' (2 100000))
+    ∇
+
+    ∇ Test_bind_integral_double_is_lossless
+      ⍝ Dyalog stores ints beyond 32 bits as floats (⎕DR 645), so they dispatch
+      ⍝ to bind_double; SQLite's numeric affinity must give back the integer.
+      T.Eq (1 1⍴3000000000) (RoundTrip 'a INTEGER' (,3000000000))
+    ∇
+
+    ∇ Test_bind_null_element;db;sh
+      ⍝ ⎕NULL in the value vector must actively bind NULL: rebind over a
+      ⍝ non-NULL, since a dispatcher that silently skips ⎕NULL slots leaves the
+      ⍝ parameter unbound — which is NULL anyway and indistinguishable here.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE n IS ?'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,7))
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,⎕NULL))
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+      ⍝ Write path: ⎕NULL round-trips through stored data. Does NOT discriminate
+      ⍝ the skip-mutant on its own (see above) — regression guard only.
+      T.Eq (1 2⍴7 ⎕NULL) (RoundTrip 'a INTEGER, b INTEGER' (7 ⎕NULL))
+    ∇
+
+    ∇ Test_bind_lone_string_is_one_value;db;sh
+      ⍝ A simple char vector is ONE text parameter, not ≢ separate char scalars.
+      ⍝ Without this rule, bind sh 'DYLG' explodes into four bindings and the
+      ⍝ README's ,⊂'DYLG' incantation stays mandatory.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh 'two')
+      T.Eq (1 1⍴2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_rejects_unsupported_value;db;sh
+      ⍝ A value bind cannot represent (a numeric vector — blobs are #8) is a
+      ⍝ caller fault. The stashed reference bound NULL silently instead, which
+      ⍝ turns a typo into corrupt data.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind sh (⊂1 2)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_rejects_count_mismatch;db;sh
+      ⍝ sqlite3 ignores surplus values and leaves unbound parameters NULL, both
+      ⍝ silently; the convenience function checks the count instead.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind sh (('aa')('bb'))} T.En 0)
+      T.Eq 8 ({sqlite3.bind sh ⍬} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_index_above_count_signals;db;sh
+      ⍝ Same rationale as index 0: sqlite3 answers an out-of-range index with a
+      ⍝ quiet SQLITE_RANGE, binds nothing, and the query runs unparameterised.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind_text sh 2 'x'} T.En 0)
+      T.Eq 8 ({sqlite3.bind_int sh 2 1} T.En 0)
+      T.Eq 8 ({sqlite3.bind_double sh 2 1.5} T.En 0)
+      T.Eq 8 ({sqlite3.bind_null sh 2} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_lone_empty_string_is_one_value;db;sh
+      ⍝ '' is a simple char vector, so the lone-string rule makes it ONE empty
+      ⍝ text value — not zero values (which is ⍬, and a count mismatch).
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE rt (s TEXT)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO rt VALUES (?)'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh '')
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM rt'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq sqlite3.SQLITE_TEXT (sqlite3.column_type sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_int_rejects_over_32_bits;db;sh
+      ⍝ bind_int is declared I4; a value that does not fit is a ⎕NA DOMAIN
+      ⍝ ERROR, pinned so the behaviour is documented rather than accidental.
+      ⍝ (bind routes such values to bind_double — see the integral-double test.)
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE i = ?'
+      T.Eq 11 ({sqlite3.bind_int sh 1 3000000000} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+:EndNamespace
