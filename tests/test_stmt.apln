@@ -101,6 +101,42 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_clear_bindings_does_not_rewind;db;sh
+      ⍝ clear_bindings touches parameters only; execution state is reset's
+      ⍝ job. Mirror of reset_preserves_bindings: without this, a
+      ⍝ clear_bindings that also reset passes the whole suite.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t ORDER BY i'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 1 (sqlite3.column_int sh 0)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.clear_bindings sh)
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 2 (sqlite3.column_int sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_clear_bindings_does_not_enable_rebind;db;msg;sh
+      ⍝ clear_bindings on a completed statement returns SQLITE_OK yet leaves
+      ⍝ it unbindable — reset is still required. Pins the trap the README
+      ⍝ warns about.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 'one')
+      T.Eq (1 1⍴1) (sqlite3.table sh)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.clear_bindings sh)
+      msg←''
+      :Trap 11
+          sqlite3.bind_text sh 1 'two'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'rebind after clear_bindings alone signalled' (0≠≢msg)
+      T.Ok 'message names SQLITE_MISUSE' (∨/'SQLITE_MISUSE'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_reset_returns_deferred_step_error;db;rc;sh
       ⍝ Like finalize: the rc repeats the failed step's code, the statement is
       ⍝ reset regardless — data, not a signal in the middle of reuse.

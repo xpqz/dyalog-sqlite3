@@ -87,6 +87,23 @@ implemented) are errors rather than silent NULLs. The typed functions
 `bind_text`, `bind_int`, `bind_double` and `bind_null` take an explicit
 1-based parameter index.
 
+## Reusing a statement
+
+`sqlite3.reset` rewinds a statement for another run — bindings survive.
+`sqlite3.clear_bindings` sets all parameters to NULL but does NOT rewind:
+rebinding a completed statement is an error (`SQLITE_MISUSE`) until it is
+reset, and clear_bindings alone returns `SQLITE_OK` without lifting that.
+
+```apl
+      sh ← sqlite3.prepare_v2(db 'INSERT INTO stocks VALUES (?, ?, ?, ?, ?)')
+      sqlite3.bind sh ('2024-01-23' 'BUY' 'AAPL' 50 34.9)
+      sqlite3.step sh
+      sqlite3.reset sh
+      sqlite3.bind sh ('2024-01-23' 'SELL' 'DYLG' 25 99.1)
+      sqlite3.step sh
+      sqlite3.finalize sh
+```
+
 ## NOTE: THIS IS C!
 
 This tracks the underlying API closely. The values returned by, for example, `prepare_v2` are essentially C pointers. No attempts have been made to protect the APL user from the sharp edges this entails: you need to free up resources you're done with (with `finalize` and `close`). If you free a resource that's already been freed, Bad Things may happen.

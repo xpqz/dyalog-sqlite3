@@ -155,6 +155,14 @@
       ⍝ https://www.sqlite.org/c3ref/bind_parameter_count.html
       ⎕NA'I4 ',lib,'|sqlite3_bind_parameter_count P'
 
+      ⍝ int sqlite3_reset(sqlite3_stmt*)
+      ⍝ https://www.sqlite.org/c3ref/reset.html
+      ⎕NA'I4 ',lib,'|sqlite3_reset P'
+
+      ⍝ int sqlite3_clear_bindings(sqlite3_stmt*)
+      ⍝ https://www.sqlite.org/c3ref/clear_bindings.html
+      ⎕NA'I4 ',lib,'|sqlite3_clear_bindings P'
+
       ⍝ const char *sqlite3_sql(sqlite3_stmt*)
       ⍝ https://www.sqlite.org/c3ref/expanded_sql.html
       ⍝ NB: unlike its sibling sqlite3_expanded_sql on that page, the result
@@ -297,6 +305,20 @@
     ∇ r ← column_type(sqlite3_stmt iCol)
       ⍝ Returns one of SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_BLOB, or SQLITE_NULL
       r ← sqlite3_column_type sqlite3_stmt iCol
+    ∇
+
+    ∇ {r} ← reset sqlite3_stmt
+      ⍝ Rewind for reuse; bindings survive. The rc repeats the most recent
+      ⍝ step's error code and the statement is reset regardless — data, like
+      ⍝ step and finalize.
+      r ← sqlite3_reset sqlite3_stmt
+    ∇
+
+    ∇ {r} ← clear_bindings sqlite3_stmt
+      ⍝ Parameters only — does NOT rewind execution; reset is still required
+      ⍝ before rebinding. The rc follows finalize's data-not-fault shape by
+      ⍝ convention: sqlite initialises it to OK and never assigns it.
+      r ← sqlite3_clear_bindings sqlite3_stmt
     ∇
 
     ∇ {r} ← finalize sqlite3_stmt
