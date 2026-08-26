@@ -1,0 +1,131 @@
+:Namespace test_stmt
+⍝ Statement lifecycle: reset and clear_bindings — prepare once, bind and run
+⍝ many times.
+⍝
+⍝ Contract mirrors finalize (#13): both return their rc shy and unchecked.
+⍝ sqlite3_reset repeats the most recent step's error code and resets the
+⍝ statement regardless, so the rc is data, not a fault; clear_bindings
+⍝ likewise. All facts below verified live before writing.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, s TEXT)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1, ''one''), (2, ''two'')'
+    ∇
+
+    ∇ Test_reset_enables_rebind;db;sh
+      ⍝ The point of prepared statements. Without reset, rebinding after a
+      ⍝ completed run is SQLITE_MISUSE (pinned below).
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 'one')
+      T.Eq (1 1⍴1) (sqlite3.table sh)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.reset sh)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 'two')
+      T.Eq (1 1⍴2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_rebind_without_reset_is_misuse;db;msg;sh
+      ⍝ Pins why reset exists: sqlite3 answers a bind on a completed statement
+      ⍝ with SQLITE_MISUSE, which bind_text's errch signals.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 'one')
+      T.Eq (1 1⍴1) (sqlite3.table sh)
+      msg←''
+      :Trap 11
+          sqlite3.bind_text sh 1 'two'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'rebind without reset signalled' (0≠≢msg)
+      ⍝ errch signals ⎕EN 11 for EVERY non-OK rc; only the message separates
+      ⍝ MISUSE from RANGE or BUSY. Pins third-party behaviour too — a future
+      ⍝ sqlite3 could auto-reset on bind as it did for step in 3.6.23.1.
+      T.Ok 'message names SQLITE_MISUSE' (∨/'SQLITE_MISUSE'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_reset_preserves_bindings;db;sh
+      ⍝ reset rewinds execution; it does NOT clear parameter bindings. The
+      ⍝ rewind is observed MID-iteration: step auto-resets a HALTED statement
+      ⍝ (since sqlite 3.6.23.1), so a whole-run rerun passes against a no-op
+      ⍝ reset stub and proves nothing.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE i >= ? ORDER BY i'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_int sh 1 1)
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 1 (sqlite3.column_int sh 0)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.reset sh)
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_reset_loop_insert;db;sh;v
+      ⍝ The issue's asked-for shape: bind-step-reset over a non-SELECT, via
+      ⍝ the dispatcher — the actual prepare-once/bind-many payoff.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE rt (i INTEGER, s TEXT)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO rt VALUES (?, ?)'
+      :for v :in (1 'one')(2 'two')(3 'three')
+          T.Eq (2⍴sqlite3.SQLITE_OK) (sqlite3.bind sh v)
+          T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+          T.Eq sqlite3.SQLITE_OK (sqlite3.reset sh)
+      :endfor
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT i, s FROM rt ORDER BY i'
+      T.Eq (3 2⍴1 'one' 2 'two' 3 'three') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_clear_bindings_nulls_parameters;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 'x')
+      T.Eq (1 1⍴⊂'text') (sqlite3.table sh)
+      ⍝ No reset needed: clear_bindings checks no VDBE state and the next
+      ⍝ table auto-resets — and depending on reset would contaminate this
+      ⍝ test's RED attribution.
+      T.Eq sqlite3.SQLITE_OK (sqlite3.clear_bindings sh)
+      T.Eq (1 1⍴⊂'null') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_reset_returns_deferred_step_error;db;rc;sh
+      ⍝ Like finalize: the rc repeats the failed step's code, the statement is
+      ⍝ reset regardless — data, not a signal in the middle of reuse.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE nn (i INTEGER NOT NULL)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO nn VALUES (NULL)'
+      T.Eq sqlite3.SQLITE_CONSTRAINT (sqlite3.step sh)
+      rc←sqlite3.reset sh
+      T.Eq sqlite3.SQLITE_CONSTRAINT rc
+      ⍝ "resets REGARDLESS": the statement is reusable after the error.
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_int sh 1 7)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM nn'
+      T.Eq (1 1⍴7) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_reset_result_is_shy
+      T.Eq (¯1 1 0) (⊃sqlite3.⎕AT'reset')
+    ∇
+
+    ∇ Test_clear_bindings_result_is_shy
+      T.Eq (¯1 1 0) (⊃sqlite3.⎕AT'clear_bindings')
+    ∇
+
+:EndNamespace
