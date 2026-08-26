@@ -55,9 +55,13 @@ It consumes a live statement handle, and returns the contents as an APL array.
 
 ## Binding parameters
 
-`sqlite3.bind` binds one value per `?` placeholder, picking the sqlite3 type
-from the value: text for character data, integer or float for numbers, SQL
-NULL for `⎕NULL`. A lone string is a single text value.
+`sqlite3.bind` binds one value per statement parameter, where the parameter
+count is the largest parameter index: `?1, ?1` takes one value, `?1, ?3`
+takes three (the unused index 2 must be supplied), and named parameters
+(`:x`) count the same way. The sqlite3 type is picked from each value: text
+for character data, integer or float for numbers, SQL NULL for `⎕NULL`. A
+lone string is a single text value. Integers beyond 2^53 pass through a
+64-bit float and are stored approximately.
 
 ```apl
       db ← sqlite3.open 'stocks.db'

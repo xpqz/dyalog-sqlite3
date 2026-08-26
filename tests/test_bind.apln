@@ -121,10 +121,11 @@
     ∇
 
     ∇ Test_bind_covers_all_int_widths
-      ⍝ 100000 is ⎕DR 323, not 83. A dispatcher keyed on ⎕DR 83 alone routes it
-      ⍝ to bind_null and sqlite stores NULL — silently. (Verified: the stashed
-      ⍝ reference implementation did exactly this.)
-      T.Eq (1 2⍴2 100000) (RoundTrip 'a INTEGER, b INTEGER' (2 100000))
+      ⍝ Picks squeeze: 2→⎕DR 83, 1000→163, 100000→323, so all three widths in
+      ⍝ the dispatch list are produced. A dispatcher keyed on ⎕DR 83 alone
+      ⍝ routes the rest to bind_null and sqlite stores NULL — silently.
+      ⍝ (Verified: the stashed reference implementation did exactly this.)
+      T.Eq (1 3⍴2 1000 100000) (RoundTrip 'a INTEGER, b INTEGER, c INTEGER' (2 1000 100000))
     ∇
 
     ∇ Test_bind_integral_double_is_lossless

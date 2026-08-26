@@ -358,13 +358,14 @@
     ∇
 
     ∇ r←bind(sqlite3_stmt vals);col;n;val;⎕IO
-      ⍝ Bind one value per ? placeholder, dispatched on type. A simple char
+      ⍝ Bind one value per statement parameter (sqlite3_bind_parameter_count,
+      ⍝ i.e. the largest parameter index), dispatched on type. A simple char
       ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed. Values
       ⍝ bind cannot represent — numeric arrays (blobs are not implemented),
       ⍝ nested values other than ⎕NULL — are caller faults, never a silent
       ⍝ NULL. ⎕IO←1 because parameter indices are.
       ⎕IO←1
-      :if (1≥|≡vals)∧0=10|⎕DR vals
+      :if 0=10|⎕DR vals    ⍝ char ⎕DR implies simple: nested is always 326
           vals←,⊂vals
       :endif
       vals←,vals
@@ -377,16 +378,16 @@
           val←col⊃vals
           :if val≡⎕NULL
               r,←bind_null sqlite3_stmt col
-          :elseif (0=10|⎕DR val)∧(1≥|≡val)∧1≥≢⍴val
+          :elseif (0=10|⎕DR val)∧1≥≢⍴val
               r,←bind_text sqlite3_stmt col val
           :elseif 0≠≢⍴val
-              ('parameter ',(⍕col),': unsupported value')⎕SIGNAL 8
-          :elseif (⎕DR val)∊83 163 323 1287
+              ('parameter ',(⍕col),': array values are not supported')⎕SIGNAL 8
+          :elseif (⎕DR val)∊83 163 323
               r,←bind_int sqlite3_stmt col val
-          :elseif 645=⎕DR val
+          :elseif (⎕DR val)∊645 1287    ⍝ 1287 is DECF — decimal FLOAT, not int64
               r,←bind_double sqlite3_stmt col val
           :else
-              ('parameter ',(⍕col),': unsupported value')⎕SIGNAL 8
+              ('parameter ',(⍕col),': unsupported type')⎕SIGNAL 8
           :endif
       :endfor
     ∇
