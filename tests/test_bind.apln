@@ -233,6 +233,52 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_bind_text_rejects_embedded_nul;db;sh
+      ⍝ <0UTF8[] marshalling NUL-terminates and nBytes ¯1 makes sqlite strlen,
+      ⍝ so everything past ⎕UCS 0 vanishes with rc SQLITE_OK — verified: 'ab',
+      ⍝ NUL,'cd' stored hex 6162. Same contract as prepare_v2: refuse the NUL.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind_text sh 1 ('ab',(⎕UCS 0),'cd')} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_text_rejects_leading_nul;db;sh
+      ⍝ Worst case: a leading NUL truncates to EMPTY TEXT, which
+      ⍝ Test_bind_text_empty_string declares legal — total loss, valid-looking.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind_text sh 1 ((⎕UCS 0),'abc')} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_text_rejects_trailing_nul;db;sh
+      ⍝ 'abc',NUL stores 616263: the NUL itself is dropped, rc SQLITE_OK.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind_text sh 1 ('abc',⎕UCS 0)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_text_control_characters_still_bind
+      ⍝ Negative control: only ⎕UCS 0 is refused. Tab/LF/CR are legal TEXT and
+      ⍝ round-trip today; without this an over-broad guard passes unnoticed.
+      T.Eq (1 1⍴⊂'a',(⎕UCS 9 10 13),'b') (RoundTrip 's TEXT' (,⊂'a',(⎕UCS 9 10 13),'b'))
+    ∇
+
+    ∇ Test_bind_dispatcher_rejects_embedded_nul;db;sh
+      ⍝ Route-regression pin: passes as long as bind routes text through
+      ⍝ bind_text, where the NUL guard lives. Not an independent guard.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind sh ('ab',(⎕UCS 0),'cd')} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_rejects_unsupported_value;db;sh
       ⍝ A value bind cannot represent (a numeric vector — blobs are #8) is a
       ⍝ caller fault. The stashed reference bound NULL silently instead, which
