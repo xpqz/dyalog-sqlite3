@@ -269,6 +269,24 @@
       T.Eq (1 1⍴⊂'a',(⎕UCS 9 10 13),'b') (RoundTrip 's TEXT' (,⊂'a',(⎕UCS 9 10 13),'b'))
     ∇
 
+    ∇ Test_bind_text_refusal_leaves_binding_intact;db;sh
+      ⍝ Refusing must be side-effect-free. A guard placed AFTER the
+      ⍝ sqlite3_bind_text call signals 8 just as convincingly, yet leaves the
+      ⍝ truncated 'ab' bound: a caller who traps the fault and steps anyway
+      ⍝ writes corrupt data. Nothing else in the suite separates the two.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE rt (s TEXT)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO rt VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_text sh 1 'ok')
+      T.Eq 8 ({sqlite3.bind_text sh 1 ('ab',(⎕UCS 0),'cd')} T.En 0)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM rt'
+      T.Eq (1 1⍴⊂'ok') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_dispatcher_rejects_embedded_nul;db;sh
       ⍝ Route-regression pin: passes as long as bind routes text through
       ⍝ bind_text, where the NUL guard lives. Not an independent guard.

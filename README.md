@@ -61,7 +61,9 @@ takes three (the unused index 2 must be supplied), and named parameters
 (`:x`) count the same way. The sqlite3 type is picked from each value: text
 for character data, integer or float for numbers, SQL NULL for `⎕NULL`. A
 lone string is a single text value. Integers beyond 2^53 pass through a
-64-bit float and are stored approximately.
+64-bit float and are stored approximately. Text values and SQL may not
+contain a NUL (`⎕UCS 0`) — NUL-terminated marshalling would silently
+truncate them, so they are refused instead.
 
 ```apl
       db ← sqlite3.open 'stocks.db'

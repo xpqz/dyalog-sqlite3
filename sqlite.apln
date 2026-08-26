@@ -226,11 +226,7 @@
       ⍝ statement of its input, and answers no-statement input with SQLITE_OK
       ⍝ and a NULL handle — both silent wrong answers to an APL caller, so
       ⍝ both are refused here. exec runs multi-statement scripts.
-      :if (⎕UCS 0)∊zSql
-          ⍝ ⎕NA marshals NUL-terminated: everything past an embedded NUL would
-          ⍝ vanish before sqlite3 sees it — silent truncation again.
-          'SQL may not contain a NUL character'⎕SIGNAL 8
-      :endif
+      'SQL' chknul zSql
       (err r _) ← sqlite3_prepare_v2 db zSql ¯1 1 1
       errch err
       :if r = 0
@@ -327,6 +323,16 @@
       r←sqlite3_last_insert_rowid db
     ∇
 
+    ∇ noun chknul val
+      ⍝ ⎕NA marshals <0UTF8[] NUL-terminated, so everything past an embedded
+      ⍝ ⎕UCS 0 vanishes before sqlite3 sees it — with a clean rc. Only ⎕UCS 0
+      ⍝ is refused; other control characters are legal. The noun keeps the
+      ⍝ message accurate per call site (text, SQL, filename).
+      :if (⎕UCS 0)∊val
+          (noun,' may not contain a NUL character')⎕SIGNAL 8
+      :endif
+    ∇
+
     ∇ chkidx(sqlite3_stmt iCol);n
       ⍝ SQL parameter indices are 1-based even in C, and sqlite3 answers an
       ⍝ out-of-range index with a quiet SQLITE_RANGE — nothing bound, query
@@ -339,6 +345,7 @@
 
     ∇ r←bind_text(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
+      'text' chknul val
       errch r←sqlite3_bind_text sqlite3_stmt iCol val ¯1 SQLITE_TRANSIENT
     ∇
 
