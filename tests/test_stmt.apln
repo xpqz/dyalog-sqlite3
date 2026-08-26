@@ -106,7 +106,8 @@
       ⍝ reset regardless — data, not a signal in the middle of reuse.
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE nn (i INTEGER NOT NULL)'
-      sh←sqlite3.prepare_v2 db 'INSERT INTO nn VALUES (NULL)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO nn VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_null sh 1)
       T.Eq sqlite3.SQLITE_CONSTRAINT (sqlite3.step sh)
       rc←sqlite3.reset sh
       T.Eq sqlite3.SQLITE_CONSTRAINT rc
