@@ -2,10 +2,19 @@
 
 This repository contains a Dyalog namespace providing bindings to the [sqlite3](https://www.sqlite.org/) embedded database. 
 
-To use it, you need to have sqlite3 installed, and know the location of the sqlite3 DLL. On my mac, I've installed sqlite3 via [homebrew](https://brew.sh), and it lives in 
+To use it, you need a sqlite3 library. On macOS the bare name works —
+the system ships libsqlite3 in the dyld shared cache:
 
 ```apl
-lib ← '/opt/homebrew/Cellar/sqlite/3.44.2/lib/libsqlite3.dylib'
+lib ← 'libsqlite3.dylib'
+```
+
+For a newer sqlite3 from [homebrew](https://brew.sh), use the `opt`
+symlink, which tracks upgrades (a versioned `Cellar/...` path goes
+stale on the next `brew upgrade`):
+
+```apl
+lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
 ```
 
 1. Check out this repositiory
@@ -16,7 +25,9 @@ lib ← '/opt/homebrew/Cellar/sqlite/3.44.2/lib/libsqlite3.dylib'
     ```
     ]create # work/dyalog-sqlite3 ⍝ Modify to match your path
     ```
-1. Initialise the sqlite3 bindings
+1. Initialise the sqlite3 bindings. `init` maps the C API with `⎕NA`;
+   call it before any of the wrappers — using one first gives a bare
+   `VALUE ERROR` on the unmapped C name:
     ```
     sqlite3.init lib
     ```
@@ -24,34 +35,35 @@ lib ← '/opt/homebrew/Cellar/sqlite/3.44.2/lib/libsqlite3.dylib'
 You should now be able to use it, for example
 
 ```apl
-      db ← sqlite3.open 'foo.db'
+      db ← sqlite3.open ':memory:'
       sh ← sqlite3.prepare_v2(db 'SELECT SQLITE_VERSION()')
       rc ← sqlite3.step sh
       sqlite3.column_text sh 0
-3.44.2
+3.53.4    ⍝ whatever your libsqlite3 reports
       sqlite3.finalize sh
       sqlite3.close db
 ```
 
-The function `sqlite3.table` is the one QoL concession beyond the basic API:
+`sqlite3.table` and its single-row building block `sqlite3.row` are the QoL
+concessions beyond the basic API. `table` consumes a live statement handle and
+returns the contents as an APL array:
 
 ```apl
-      db ← sqlite3.open 'foo.db'
+      db ← sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE Cars (Id INTEGER PRIMARY KEY, Name TEXT, Price INTEGER)'
+      sqlite3.exec db 'INSERT INTO Cars (Name, Price) VALUES ("Audi", 52642), ("Mercedes", 57127), ("Skoda", 9000)'
+
       sh ← sqlite3.prepare_v2(db 'SELECT * FROM Cars')
       sqlite3.table sh
 
-1  Audi         52642
-2  Mercedes     57127
-3  Skoda         9000
-4  Volvo        29000
-5  Bentley     350000
-6  Hummer       41400
-7  Citroen      21000
-8  Volkswagen   21600
-9  Tesla        55000
+1  Audi      52642
+2  Mercedes  57127
+3  Skoda      9000
 ```
 
-It consumes a live statement handle, and returns the contents as an APL array.
+`row` fetches the current row as a vector after a `step` that returns
+`SQLITE_ROW`, typed per column. SQL NULL comes back as `⎕NULL` — and so, for
+now, do BLOBs, which are not yet implemented on the read side either.
 
 ## Binding parameters
 

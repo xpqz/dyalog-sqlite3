@@ -1,19 +1,7 @@
 :Namespace sqlite3
     ⎕ML←1 ⋄ ⎕IO←0
 
-    ⍝ See: https://zetcode.com/db/sqlitec/
-    ⍝ https://www.sqlite.org/cintro.html
-    ⍝ lib ← '/opt/homebrew/Cellar/sqlite/3.44.2/lib/libsqlite3.dylib'
-    ⍝
-    ⍝ sqlite3.init lib  
-    ⍝ db ← sqlite3.open 'foo.db'
-    ⍝ sh ← sqlite3.prepare_v2(db 'SELECT SQLITE_VERSION()')
-    ⍝ rc ← sqlite3.step sh
-    ⍝ sqlite3.column_text sh 0
-    ⍝
-    ⍝ 3.44.2
-    ⍝ sqlite3.finalize sh
-    ⍝ sqlite3.close db
+    ⍝ See: https://www.sqlite.org/cintro.html — usage in README.md.
 
     ⍝ Fundamental data types; see https://www.sqlite.org/c3ref/c_blob.html
     (SQLITE_INTEGER SQLITE_FLOAT SQLITE_TEXT SQLITE_BLOB SQLITE_NULL) ← 1 2 3 4 5
