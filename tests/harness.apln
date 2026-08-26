@@ -61,6 +61,11 @@
 
     ⍝ ⎕EN of running the operand, or 0 if it signalled nothing. Used as
     ⍝     T.Eq 8 ({sqlite3.bind_int sh 0 1} T.En 0)
+    ⍝ NOT for result-less functions (exec, close) when NO-ERROR is the
+    ⍝ interesting outcome: a result-less call inside a dfn raises VALUE ERROR
+    ⍝ after the operand signals nothing, so En reports 6 where it should
+    ⍝ report 0. (When the operand DOES signal, the signal wins and En is
+    ⍝ accurate — Test_exec_signals_on_bad_sql relies on that.) Use :Trap.
     ⍝ Pinning the specific ⎕EN matters: "it errored" passes just as well when a
     ⍝ typo raises VALUE ERROR as when the guard under test raises DOMAIN ERROR.
     En←{0::⎕EN ⋄ 0⊣⍺⍺ ⍵}

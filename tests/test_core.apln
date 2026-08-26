@@ -41,6 +41,72 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_exec_rejects_embedded_nul;db;en
+      ⍝ <0UTF8[] marshalling NUL-terminates, so exec runs only the statements
+      ⍝ before an embedded ⎕UCS 0 — silently. exec is the README-documented
+      ⍝ multi-statement route, so this is the likeliest place to meet the bug.
+      ⍝ :Trap, not T.En: a result-less tradfn cannot be called inside a dfn.
+      db←sqlite3.open ':memory:'
+      en←0
+      :Trap 0
+          sqlite3.exec db ('CREATE TABLE a (i INTEGER);',(⎕UCS 0),'CREATE TABLE b (i INTEGER)')
+      :Else
+          en←⎕EN
+      :EndTrap
+      T.Eq 8 en
+      sqlite3.close db
+    ∇
+
+    ∇ Test_exec_refusal_runs_nothing;db;en;msg
+      ⍝ Refusal must be side-effect-free: a guard placed after the C call
+      ⍝ signals just as convincingly with the truncated script already run.
+      db←sqlite3.open ':memory:'
+      en←0
+      :Trap 0
+          sqlite3.exec db ('CREATE TABLE g (i INTEGER);',(⎕UCS 0),'x')
+      :Else
+          en←⎕EN
+      :EndTrap
+      T.Eq 8 en
+      msg←''
+      :Trap 11
+          sqlite3.exec db 'INSERT INTO g VALUES (1)'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'g must not exist' (∨/'no such table'⍷msg)
+      ⍝ Positive control: the NUL-free script runs — an inert exec would pass
+      ⍝ the absence check above.
+      sqlite3.exec db 'CREATE TABLE g (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO g VALUES (1)'
+      sqlite3.close db
+    ∇
+
+    ∇ Test_open_rejects_embedded_nul
+      ⍝ Without the guard, open silently opens the TRUNCATED path and returns
+      ⍝ a healthy handle to the wrong database.
+      T.Eq 8 ({sqlite3.open (':memory:',(⎕UCS 0),'ignored')} T.En 0)
+    ∇
+
+    ∇ Test_open_refusal_creates_nothing;path
+      ⍝ Placement pin: a guard after sqlite3_open signals identically, but the
+      ⍝ truncated file is already on disk and its handle has leaked.
+      path←'/tmp/sqlite3-apl-test-nul.db'
+      {}⎕NDELETE⍠1⊢path
+      T.Eq 8 ({sqlite3.open (path,(⎕UCS 0),'-ignored')} T.En 0)
+      T.Ok 'truncated path must not exist' (~⎕NEXISTS path)
+    ∇
+
+    ∇ Test_compileoption_used_rejects_embedded_nul
+      ⍝ Takes a bare char vector — the ⊂ the C call needs is applied inside
+      ⍝ the wrapper, not by the caller. Without the guard this queries the
+      ⍝ truncated option name and returns a confident 0 or 1.
+      T.Eq 8 ({sqlite3.compileoption_used ('THREADSAFE',(⎕UCS 0),'x')} T.En 0)
+      ⍝ Negative control: a clean name still answers — the only test touching
+      ⍝ this function, so without it a refuse-everything guard passes.
+      T.Ok 'clean option name still answers' ((sqlite3.compileoption_used 'THREADSAFE')∊0 1)
+    ∇
+
     ∇ Test_open_signals_on_unopenable_path
       ⍝ sqlite3_open returns SQLITE_CANTOPEN, which errch must turn into a signal.
       T.Eq 11 ({sqlite3.open '/nonexistent-directory/db.sqlite'} T.En 0)
