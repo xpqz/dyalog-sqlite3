@@ -1,6 +1,6 @@
 :Namespace test_core
-⍝ Tests for the sqlite3 C-API bindings. Every database is :memory:, so the suite
-⍝ leaves nothing behind and needs no fixture files on disk.
+⍝ Tests for the sqlite3 C-API bindings. Databases are :memory: except the
+⍝ open-placement pin, which needs a real path (pre-cleaned, asserted absent).
 ⍝
 ⍝ sqlite3 and T are injected by T.Run — Dyalog does not resolve unqualified
 ⍝ names up the namespace chain.
@@ -74,11 +74,10 @@
       :Else
           msg←⎕DMX.EM
       :EndTrap
+      ⍝ The absence check is its own positive control: an inert exec leaves
+      ⍝ msg empty and fails it, since only a working exec can report
+      ⍝ 'no such table'.
       T.Ok 'g must not exist' (∨/'no such table'⍷msg)
-      ⍝ Positive control: the NUL-free script runs — an inert exec would pass
-      ⍝ the absence check above.
-      sqlite3.exec db 'CREATE TABLE g (i INTEGER)'
-      sqlite3.exec db 'INSERT INTO g VALUES (1)'
       sqlite3.close db
     ∇
 
@@ -102,9 +101,11 @@
       ⍝ the wrapper, not by the caller. Without the guard this queries the
       ⍝ truncated option name and returns a confident 0 or 1.
       T.Eq 8 ({sqlite3.compileoption_used ('THREADSAFE',(⎕UCS 0),'x')} T.En 0)
-      ⍝ Negative control: a clean name still answers — the only test touching
-      ⍝ this function, so without it a refuse-everything guard passes.
-      T.Ok 'clean option name still answers' ((sqlite3.compileoption_used 'THREADSAFE')∊0 1)
+      ⍝ Value pins, not ∊0 1: a control that accepts either answer cannot see
+      ⍝ a truncated or empty name being sent (both return a confident 0).
+      ⍝ THREADSAFE is set in every normal sqlite3 build.
+      T.Eq 1 (sqlite3.compileoption_used 'THREADSAFE')
+      T.Eq 0 (sqlite3.compileoption_used 'NO_SUCH_OPTION_XYZZY')
     ∇
 
     ∇ Test_open_signals_on_unopenable_path

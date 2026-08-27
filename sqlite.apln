@@ -18,7 +18,6 @@
 
     dyalib ← 'dyalog64.dylib'
     'get'⎕NA dyalib,'|STRNCPY >U1[] P U4'
-    'put'⎕NA dyalib,'|STRNCPY I4 <0T[] U4'
     'len'⎕NA 'P ',dyalib,'|STRLEN P'
 
     ∇ init lib
@@ -193,8 +192,11 @@
     ∇
 
     ∇ r ← compileoption_used zOptName
-      ⍝ sqlite3.compileoption_used ⊂'DEFAULT_AUTOVACUUM'
-      r ← sqlite3_compileoption_used zOptName
+      ⍝ sqlite3.compileoption_used 'DEFAULT_AUTOVACUUM'
+      ⍝ The ⊂ the single-string ⎕NA call needs is applied here, not by the
+      ⍝ caller.
+      'option name' chknul zOptName
+      r ← sqlite3_compileoption_used ⊂zOptName
     ∇
 
     ∇ r ← compileoption_get N;l;p
@@ -208,6 +210,7 @@
     ∇
 
     ∇ r ← open filename;err
+      'filename' chknul filename
       (err r) ← sqlite3_open filename 1
       errch err
     ∇
@@ -320,6 +323,7 @@
     ∇ exec(db sql);errmsg;l;msg;rc
       ⍝ The last argument (the returned error message string) must be freed.
       ⍝ Note: we can't use the callback feature without writing C.
+      'SQL' chknul sql
       (rc errmsg) ← sqlite3_exec db sql 0 0 1
       :if rc ≠ 0
           l ← len errmsg
@@ -337,7 +341,8 @@
       ⍝ ⎕NA marshals <0UTF8[] NUL-terminated, so everything past an embedded
       ⍝ ⎕UCS 0 vanishes before sqlite3 sees it — with a clean rc. Only ⎕UCS 0
       ⍝ is refused; other control characters are legal. The noun keeps the
-      ⍝ message accurate per call site (text, SQL, filename).
+      ⍝ message accurate per call site. Depth-blind by design: a non-simple
+      ⍝ argument sails through and fails loudly at the ⎕NA layer instead.
       :if (⎕UCS 0)∊val
           (noun,' may not contain a NUL character')⎕SIGNAL 8
       :endif

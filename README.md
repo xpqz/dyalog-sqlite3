@@ -73,9 +73,9 @@ takes three (the unused index 2 must be supplied), and named parameters
 (`:x`) count the same way. The sqlite3 type is picked from each value: text
 for character data, integer or float for numbers, SQL NULL for `⎕NULL`. A
 lone string is a single text value. Integers beyond 2^53 pass through a
-64-bit float and are stored approximately. Text values and SQL may not
-contain a NUL (`⎕UCS 0`) — NUL-terminated marshalling would silently
-truncate them, so they are refused instead.
+64-bit float and are stored approximately. Text values, SQL, filenames
+and option names may not contain a NUL (`⎕UCS 0`) — NUL-terminated
+marshalling would silently truncate them, so they are refused instead.
 
 ```apl
       db ← sqlite3.open 'stocks.db'
@@ -115,6 +115,15 @@ reset, and clear_bindings alone returns `SQLITE_OK` without lifting that.
       sqlite3.step sh
       sqlite3.finalize sh
 ```
+
+## Strings
+
+Every string argument is a bare character vector — `compileoption_used`
+included — and none may contain a NUL (`⎕UCS 0`): NUL-terminated
+marshalling would silently truncate it, so it is refused. This applies to
+SQL, filenames, option names and bound text alike. The read side does not
+yet enforce the mirror image: TEXT containing NULs written by another tool
+still reads back truncated (tracked as an open issue).
 
 ## NOTE: THIS IS C!
 
