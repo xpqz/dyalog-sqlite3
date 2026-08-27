@@ -379,28 +379,28 @@
       :endif
     ∇
 
-    ∇ r←bind_text(sqlite3_stmt iCol val)
+    ∇ {r}←bind_text(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
       'text' chknul val
       errch r←sqlite3_bind_text sqlite3_stmt iCol val ¯1 SQLITE_TRANSIENT
     ∇
 
-    ∇ r←bind_int(sqlite3_stmt iCol val)
+    ∇ {r}←bind_int(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
       errch r←sqlite3_bind_int sqlite3_stmt iCol val
     ∇
 
-    ∇ r←bind_double(sqlite3_stmt iCol val)
+    ∇ {r}←bind_double(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
       errch r←sqlite3_bind_double sqlite3_stmt iCol val
     ∇
 
-    ∇ r←bind_null(sqlite3_stmt iCol)
+    ∇ {r}←bind_null(sqlite3_stmt iCol)
       chkidx sqlite3_stmt iCol
       errch r←sqlite3_bind_null sqlite3_stmt iCol
     ∇
 
-    ∇ r←bind(sqlite3_stmt vals);col;n;val;⎕IO
+    ∇ {r}←bind(sqlite3_stmt vals);col;n;val;⎕IO
       ⍝ Bind one value per statement parameter (sqlite3_bind_parameter_count,
       ⍝ i.e. the largest parameter index), dispatched on type. A simple char
       ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed. Values

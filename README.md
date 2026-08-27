@@ -85,6 +85,7 @@ marshalling would silently truncate them, so they are refused instead.
       sh ← sqlite3.prepare_v2(db 'SELECT * FROM stocks WHERE symbol = ?')
       sqlite3.bind sh 'DYLG'
       sqlite3.table sh
+ 2024-01-22  BUY  DYLG  100 97.12
       sqlite3.finalize sh
       sqlite3.close db
 ```
@@ -107,13 +108,15 @@ rebinding a completed statement is an error (`SQLITE_MISUSE`) until it is
 reset, and clear_bindings alone returns `SQLITE_OK` without lifting that.
 
 ```apl
+      db ← sqlite3.open 'stocks.db'
       sh ← sqlite3.prepare_v2(db 'INSERT INTO stocks VALUES (?, ?, ?, ?, ?)')
       sqlite3.bind sh ('2024-01-23' 'BUY' 'AAPL' 50 34.9)
-      sqlite3.step sh
+      rc ← sqlite3.step sh
       sqlite3.reset sh
       sqlite3.bind sh ('2024-01-23' 'SELL' 'DYLG' 25 99.1)
-      sqlite3.step sh
+      rc ← sqlite3.step sh
       sqlite3.finalize sh
+      sqlite3.close db
 ```
 
 ## Strings
@@ -128,6 +131,15 @@ trips fail at the write. TEXT that is not valid UTF-8 raises a DOMAIN
 ERROR rather than truncating silently. A SQL NULL reads back from
 `column_text` as `''`, indistinguishable from empty text — use
 `column_type` (as `row` and `table` do) when the difference matters.
+
+## Status results
+
+Functions whose result is a status code — `bind` and the `bind_*`
+family, `finalize`, `reset`, `clear_bindings` — return it shyly: a bare
+call prints nothing, and callers who want the code assign it or prefix
+with `⊢`. `step`'s result is information (`SQLITE_ROW`/`SQLITE_DONE`, or
+a first-hand error code nothing else reports), so it displays; assign it
+as the examples do.
 
 ## NOTE: THIS IS C!
 
