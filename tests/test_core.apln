@@ -165,6 +165,59 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_column_text_reads_embedded_nul;db;sh
+      ⍝ TEXT written by other tools can contain NULs. The length must come
+      ⍝ from sqlite3_column_bytes and the copy must be memcpy: STRLEN stops at
+      ⍝ the NUL and STRNCPY cannot copy past one, so the strlen/strncpy read
+      ⍝ returns 'a' for char(97,0,98).
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (s TEXT)'
+      sqlite3.exec db 'INSERT INTO t VALUES (char(97,0,98))'
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (97 0 98) (⎕UCS sqlite3.column_text sh 0)
+      sqlite3.finalize sh
+      ⍝ the row/table path inherits the fix
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t'
+      T.Eq (1 1⍴⊂'a',(⎕UCS 0),'b') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_text_null_column_is_empty;db;sh
+      ⍝ sqlite3_column_text returns a NULL pointer for a NULL column; the
+      ⍝ read must short-circuit to '' rather than hand NULL to STRLEN, which
+      ⍝ segfaults the interpreter. '' not 0=≢: the match also rejects ⍬ and
+      ⍝ 0⍴0, and the sibling column pins that a real value still reads.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT NULL, ''x'''
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq sqlite3.SQLITE_NULL (sqlite3.column_type sh 0)
+      T.Eq '' (sqlite3.column_text sh 0)
+      T.Eq (,'x') (sqlite3.column_text sh 1)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_name_out_of_range_is_empty;db;sh
+      ⍝ sqlite3_column_name answers an out-of-range index with NULL — same
+      ⍝ segfault class through STRLEN.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 AS a'
+      T.Eq (,'a') (sqlite3.column_name sh 0)
+      T.Eq '' (sqlite3.column_name sh 99)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_compileoption_get_end_is_empty;n
+      ⍝ sqlite3_compileoption_get returns NULL past the last option — the C
+      ⍝ idiom's loop sentinel, so '' is the natural APL end marker, and the
+      ⍝ strlen read must not segfault on it.
+      T.Ok 'first option is non-empty' (0≠≢sqlite3.compileoption_get 0)
+      T.Eq '' (sqlite3.compileoption_get 100000)
+    ∇
+
     ∇ Test_column_name;db;sh
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i, s FROM t'

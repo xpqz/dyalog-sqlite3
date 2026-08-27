@@ -2,7 +2,7 @@
 ⍝ Statement lifecycle: reset and clear_bindings — prepare once, bind and run
 ⍝ many times.
 ⍝
-⍝ Contract mirrors finalize (#13): both return their rc shy and unchecked.
+⍝ Contract mirrors finalize: both return their rc shy and unchecked.
 ⍝ sqlite3_reset repeats the most recent step's error code and resets the
 ⍝ statement regardless, so the rc is data, not a fault; clear_bindings
 ⍝ likewise. All facts below verified live before writing.

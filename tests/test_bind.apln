@@ -4,7 +4,7 @@
 ⍝ These tests assert query RESULTS, not return codes, wherever memory lifetime
 ⍝ is in play: a bind_text that hands sqlite3 a pointer Dyalog has already freed
 ⍝ still returns SQLITE_OK and then silently matches nothing (the
-⍝ SQLITE_STATIC/SQLITE_TRANSIENT distinction — see issue #3).
+⍝ SQLITE_STATIC/SQLITE_TRANSIENT distinction).
 ⍝
 ⍝ sqlite3 and T are injected by T.Run.
 
@@ -298,7 +298,7 @@
     ∇
 
     ∇ Test_bind_rejects_unsupported_value;db;sh
-      ⍝ A value bind cannot represent (a numeric vector — blobs are #8) is a
+      ⍝ A value bind cannot represent (a numeric vector; BLOBs are not implemented) is a
       ⍝ caller fault. The stashed reference bound NULL silently instead, which
       ⍝ turns a typo into corrupt data.
       db←Fixture
