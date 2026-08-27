@@ -402,6 +402,86 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_bind_refusal_binds_nothing;db;sh
+      ⍝ Validation must complete over EVERY value before ANY binds: a
+      ⍝ mid-loop refusal leaves earlier parameters bound, and a caller who
+      ⍝ traps the fault and steps anyway writes them. typeof pins the slot
+      ⍝ state: both parameters must still be unbound (NULL) after refusal.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?), typeof(?)'
+      T.Eq 8 ({sqlite3.bind sh ('good' ('ab',(⎕UCS 0),'cd'))} T.En 0)
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (,'null') (sqlite3.column_text sh 0)
+      T.Eq (,'null') (sqlite3.column_text sh 1)
+      sqlite3.finalize sh
+      ⍝ Same contract on a non-NUL reject branch: hoisting only the NUL check
+      ⍝ would pass the test above and still bind 'good' here.
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?), typeof(?)'
+      T.Eq 8 ({sqlite3.bind sh ('good' (1 2 3))} T.En 0)
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (,'null') (sqlite3.column_text sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_refusal_preserves_prior_bindings;db;sh
+      ⍝ Separates never-bound from bound-then-wiped: a clear_bindings
+      ⍝ rollback satisfies the binds-nothing test on a fresh statement while
+      ⍝ destroying bindings from an earlier bind/reset cycle.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT ?, ?'
+      T.Eq (2⍴sqlite3.SQLITE_OK) (sqlite3.bind sh ('aaa' 'bbb'))
+      T.Eq (1 2⍴'aaa' 'bbb') (sqlite3.table sh)
+      {}sqlite3.reset sh
+      T.Eq 8 ({sqlite3.bind sh ('good' ('ab',(⎕UCS 0),'cd'))} T.En 0)
+      T.Eq (1 2⍴'aaa' 'bbb') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_nul_message_names_the_parameter;db;msg;sh
+      ⍝ Every other bind refusal names the offending parameter; the NUL one
+      ⍝ (raised from inside bind_text) did not.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT ?, ?'
+      msg←''
+      :Trap 8
+          sqlite3.bind sh ('good' ('ab',(⎕UCS 0),'cd'))
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'a message came back at all' (0≠≢msg)
+      T.Ok 'message names parameter 2' (∨/'parameter 2'⍷msg)
+      T.Ok 'message still names the NUL' (∨/'NUL'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_text_shape_faults_named;db;msg;sh
+      ⍝ bind_text singled out: chknul MISDIAGNOSES a rank-2 char array with a
+      ⍝ NUL in it, where the other typed entries' raw ⎕NA faults are at least
+      ⍝ accurate. The guard covers everything that is not simple char rank ≤1:
+      ⍝ rank-2 without a NUL is ⎕EN 4 today, nested char ⎕EN 5, numeric ⎕EN 11
+      ⍝ — all become a named ⎕EN 8.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
+      T.Eq 8 ({sqlite3.bind_text sh 1 (2 2⍴'ab',(⎕UCS 0),'c')} T.En 0)
+      T.Eq 8 ({sqlite3.bind_text sh 1 (2 2⍴'abcd')} T.En 0)
+      T.Eq 8 ({sqlite3.bind_text sh 1 ('ab' 'cd')} T.En 0)
+      T.Eq 8 ({sqlite3.bind_text sh 1 (1 2 3)} T.En 0)
+      msg←''
+      :Trap 8
+          sqlite3.bind_text sh 1 (2 2⍴'ab',(⎕UCS 0),'c')
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'a message came back at all' (0≠≢msg)
+      T.Ok 'shape fault reported' (∨/'scalar or vector'⍷msg)
+      T.Ok 'not misreported as a NUL fault' (~∨/'NUL'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_rejects_unsupported_value;db;sh
       ⍝ A value bind cannot represent (a numeric vector; BLOBs are not implemented) is a
       ⍝ caller fault. The stashed reference bound NULL silently instead, which
