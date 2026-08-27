@@ -135,6 +135,10 @@
       ⍝ https://www.sqlite.org/c3ref/bind_blob.html
       ⎕NA'I4 ',lib,'|sqlite3_bind_double P I4 F8'
 
+      ⍝ int sqlite3_bind_int64(sqlite3_stmt*, int, sqlite3_int64)
+      ⍝ https://www.sqlite.org/c3ref/bind_blob.html
+      ⎕NA'I4 ',lib,'|sqlite3_bind_int64 P I4 I8'
+
       ⍝ int sqlite3_bind_null(sqlite3_stmt*, int)
       ⍝ https://www.sqlite.org/c3ref/bind_blob.html
       ⎕NA'I4 ',lib,'|sqlite3_bind_null P I4'
@@ -390,6 +394,11 @@
       errch r←sqlite3_bind_int sqlite3_stmt iCol val
     ∇
 
+    ∇ {r}←bind_int64(sqlite3_stmt iCol val)
+      chkidx sqlite3_stmt iCol
+      errch r←sqlite3_bind_int64 sqlite3_stmt iCol val
+    ∇
+
     ∇ {r}←bind_double(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
       errch r←sqlite3_bind_double sqlite3_stmt iCol val
@@ -400,7 +409,7 @@
       errch r←sqlite3_bind_null sqlite3_stmt iCol
     ∇
 
-    ∇ {r}←bind(sqlite3_stmt vals);col;n;val;⎕IO
+    ∇ {r}←bind(sqlite3_stmt vals);col;n;val;⎕DCT;⎕FR;⎕IO
       ⍝ Bind one value per statement parameter (sqlite3_bind_parameter_count,
       ⍝ i.e. the largest parameter index), dispatched on type. A simple char
       ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed. Values
@@ -408,6 +417,15 @@
       ⍝ nested values other than ⎕NULL — are caller faults, never a silent
       ⍝ NULL. ⎕IO←1 because parameter indices are.
       ⎕IO←1
+      ⍝ ⎕FR is NAMESPACE-scoped: a caller's local ⎕FR←1287 never reaches this
+      ⍝ function, and under the default 645 the range analysis coerces DECF
+      ⍝ values through F8 — ⌊(2*63)-1 becomes 2*63, and ⌊1E400 is a DOMAIN
+      ⍝ ERROR. DECF holds every integer below 2*63 exactly, which is the
+      ⍝ range this analysis discriminates. ⎕DCT←0 for the same reason —
+      ⍝ under the default tolerance a near-integral value passes val=⌊val
+      ⍝ and its fraction silently vanishes through the I8 route.
+      ⎕FR←1287
+      ⎕DCT←0
       :if 0=10|⎕DR vals    ⍝ char ⎕DR implies simple: nested is always 326
           vals←,⊂vals
       :endif
@@ -425,29 +443,30 @@
               r,←bind_text sqlite3_stmt col val
           :elseif 0≠≢⍴val
               ('parameter ',(⍕col),': array values are not supported')⎕SIGNAL 8
-          :elseif (⎕DR val)∊83 163 323
-              r,←bind_int sqlite3_stmt col val
-          :elseif (⎕DR val)∊645 1287    ⍝ 1287 is DECF — decimal FLOAT, not int64
-              r,←bind_double sqlite3_stmt col val
+          :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF — decimal float
+              ⍝ int64 range is asymmetric: ¯2*63 is legal, 2*63 is not.
+              :if (val=⌊val)∧(val≥-2*63)∧val<2*63
+                  r,←bind_int64 sqlite3_stmt col val
+              :elseif 1.7976931348623157E308≥|val    ⍝ DBL_MAX, exact in DECF
+                  ⍝ (magnitudes below F8's smallest denormal underflow to 0.0)
+                  r,←bind_double sqlite3_stmt col val
+              :else
+                  ('parameter ',(⍕col),': numeric value out of range')⎕SIGNAL 8
+              :endif
           :else
               ('parameter ',(⍕col),': unsupported type')⎕SIGNAL 8
           :endif
       :endfor
     ∇
 
-    ∇ r←row sqlite3_stmt;col;count;size;type
+    ∇ r←row sqlite3_stmt;col;count;type
       count ← sqlite3_column_count sqlite3_stmt
       r ← ⍬
       :for col :in ⍳count
           type ← sqlite3_column_type sqlite3_stmt col
-          size ← sqlite3_column_bytes sqlite3_stmt col
           :select type
           :case SQLITE_INTEGER
-              :if size ≤ 4
-                  r ,← ⊂column_int sqlite3_stmt col
-              :else
-                  r ,← ⊂column_int64 sqlite3_stmt col
-              :endif
+              r ,← ⊂column_int64 sqlite3_stmt col
           :case SQLITE_FLOAT
               r ,← ⊂column_double sqlite3_stmt col
           :case SQLITE_TEXT

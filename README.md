@@ -72,8 +72,10 @@ count is the largest parameter index: `?1, ?1` takes one value, `?1, ?3`
 takes three (the unused index 2 must be supplied), and named parameters
 (`:x`) count the same way. The sqlite3 type is picked from each value: text
 for character data, integer or float for numbers, SQL NULL for `⎕NULL`. A
-lone string is a single text value. Integers beyond 2^53 pass through a
-64-bit float and are stored approximately. Text values, SQL, filenames
+lone string is a single text value. Integral values within int64 store
+exactly as INTEGER (including beyond 2^53 under `⎕FR←1287`); other
+numbers store as REAL, magnitudes beyond either range are refused, and
+magnitudes below the smallest 64-bit float underflow to `0.0`. Text values, SQL, filenames
 and option names may not contain a NUL (`⎕UCS 0`) — NUL-terminated
 marshalling would silently truncate them, so they are refused instead.
 
@@ -97,8 +99,8 @@ the first. Use `exec` to run multi-statement scripts.
 The value count must match the statement's parameter count, and values that
 have no sqlite3 mapping (nested arrays, numeric vectors — BLOBs are not yet
 implemented) are errors rather than silent NULLs. The typed functions
-`bind_text`, `bind_int`, `bind_double` and `bind_null` take an explicit
-1-based parameter index.
+`bind_text`, `bind_int`, `bind_int64`, `bind_double` and `bind_null`
+take an explicit 1-based parameter index.
 
 ## Reusing a statement
 

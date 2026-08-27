@@ -172,9 +172,11 @@
       T.Eq sqlite3.SQLITE_OK (sqlite3.bind_int64 sh 2 (1+2*53))
       T.Eq (1 2⍴'integer' '9007199254740993') (sqlite3.table sh)
       sqlite3.finalize sh
-      ⍝ Non-integral values are a ⎕NA DOMAIN ERROR, as for bind_int.
+      ⍝ Non-integral and over-I8 values are a ⎕NA DOMAIN ERROR, as for
+      ⍝ bind_int's over-I4 pin.
       sh←sqlite3.prepare_v2 db 'SELECT ?'
       T.Eq 11 ({sqlite3.bind_int64 sh 1 (1×2.5)} T.En 0)
+      T.Eq 11 ({sqlite3.bind_int64 sh 1 (1×2*70)} T.En 0)
       sqlite3.finalize sh
       sqlite3.close db
     ∇
@@ -196,10 +198,20 @@
       T.Eq (1 2⍴'integer' '-9223372036854775808') (sqlite3.table sh)
       {}sqlite3.reset sh
       {}sqlite3.bind sh ((1×2*63) (1×2*63))
-      T.Eq (⊂'real') (⊃sqlite3.table sh)
+      T.Eq 'real' (⊃sqlite3.table sh)
       {}sqlite3.reset sh
       {}sqlite3.bind sh ((1×2*70) (1×2*70))
-      T.Eq (⊂'real') (⊃sqlite3.table sh)
+      T.Eq 'real' (⊃sqlite3.table sh)
+      ⍝ the NEGATIVE side of the asymmetric range, and tolerance: a value one
+      ⍝ below the minimum stays double, and a NEAR-integral value must keep
+      ⍝ its fraction out of the I8 route (⎕DCT-tolerant = would store it as
+      ⍝ an exact integer, silently).
+      {}sqlite3.reset sh
+      {}sqlite3.bind sh ((¯1-2*63) (¯1-2*63))
+      T.Eq 'real' (⊃sqlite3.table sh)
+      {}sqlite3.reset sh
+      {}sqlite3.bind sh (((2*62)+÷1E14) ((2*62)+÷1E14))
+      T.Eq 'real' (⊃sqlite3.table sh)
       sqlite3.finalize sh
       sqlite3.close db
     ∇
@@ -239,6 +251,7 @@
       sh←sqlite3.prepare_v2 db 'SELECT ?'
       T.Eq 8 ({sqlite3.bind sh (,1×1E400)} T.En 0)
       T.Eq 8 ({sqlite3.bind sh (,1×1.5E400)} T.En 0)
+      T.Eq 8 ({sqlite3.bind sh (,1×¯1E400)} T.En 0)
       ⍝ Message pinned deliberately: the defect being fixed was an EMPTY
       ⍝ message, so emptiness is the one wording regression that matters.
       msg←''
