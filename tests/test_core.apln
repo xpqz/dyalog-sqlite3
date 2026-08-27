@@ -318,12 +318,12 @@
       ⍝ sqlite3_finalize repeats the most recent step's error code, and frees
       ⍝ the statement regardless — so the rc is a duplicate of an error the
       ⍝ caller already saw from step, about a handle that no longer exists.
-      ⍝ finalize therefore returns it as DATA, exactly as step does, rather
-      ⍝ than signalling in the middle of teardown.
+      ⍝ finalize therefore returns it as DATA rather than signalling in the
+      ⍝ middle of teardown. (step itself SIGNALS the error first-hand.)
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (i INTEGER NOT NULL)'
       sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (NULL)'
-      T.Eq sqlite3.SQLITE_CONSTRAINT (sqlite3.step sh)
+      T.Eq 11 ({sqlite3.step sh} T.En 0)
       rc←sqlite3.finalize sh
       T.Eq sqlite3.SQLITE_CONSTRAINT rc
       sqlite3.close db
@@ -352,6 +352,128 @@
       ⍝ Extended result codes (SQLITE_IOERR_READ is 266) are not tabulated.
       ⍝ Reporting the number beats an INDEX ERROR out of the lookup.
       T.Ok 'untabulated code reports its number' (∨/'266'⍷sqlite3.rcsym 266)
+    ∇
+
+    ∇ Test_prepare_error_names_the_fault;db;msg
+      ⍝ sqlite3_errmsg knows WHAT went wrong; rcsym only knows the code.
+      ⍝ The message carries both: 'Sqlite3 error: SQLITE_ERROR: no such
+      ⍝ table: nope'.
+      db←sqlite3.open ':memory:'
+      msg←''
+      :Trap 11
+          {}sqlite3.prepare_v2 db 'SELECT * FROM nope'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'prepare signalled' (0≠≢msg)
+      T.Ok 'rcsym half survives' (∨/'SQLITE_ERROR'⍷msg)
+      T.Ok 'message names the missing table' (∨/'no such table: nope'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_open_error_names_the_fault;msg
+      ⍝ A failed open still returns a live handle whose errmsg explains the
+      ⍝ failure; the binding reads it, closes the handle, then signals.
+      msg←''
+      :Trap 11
+          {}sqlite3.open '/nonexistent-directory/db.sqlite'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'open signalled' (0≠≢msg)
+      T.Ok 'message explains the failure' (∨/'unable to open'⍷msg)
+    ∇
+
+    ∇ Test_step_signals_on_error;db;en;msg;sh
+      ⍝ Decision for the step contract: OK/ROW/DONE are information and stay
+      ⍝ returned; any other rc is a first-hand error no other call reports
+      ⍝ (finalize and reset merely repeat it) and now signals, with errmsg
+      ⍝ reached through sqlite3_db_handle.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE nn (i INTEGER NOT NULL)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO nn VALUES (?)'
+      {}sqlite3.bind_null sh 1
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.step sh
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'message names the constraint' (∨/'NOT NULL constraint failed'⍷msg)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_double_nonfinite_is_named;db;msg;sh;v
+      ⍝ SQLite REAL holds ±Inf; Dyalog's conversion of the ⎕NA F8 result to an
+      ⍝ APL number refuses it, and the raw fault's ⎕DMX.EM was the bare
+      ⍝ 'DOMAIN ERROR' (Message empty — EM is never empty, so only the
+      ⍝ CONTENT pin below discriminates). Still ⎕EN 11 — a data-domain limit,
+      ⍝ not a caller fault — but named, for BOTH signs.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE inf (r REAL)'
+      sqlite3.exec db 'INSERT INTO inf VALUES (9e999), (-9e999)'
+      :for v :in 1 2
+          sh←sqlite3.prepare_v2 db ('SELECT r FROM inf LIMIT 1 OFFSET ',⍕v-1)
+          T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+          msg←''
+          :Trap 11
+              {}sqlite3.column_double sh 0
+          :Else
+              msg←⎕DMX.EM
+          :EndTrap
+          T.Ok 'message says non-finite' (∨/'non-finite'⍷msg)
+          {}sqlite3.finalize sh
+      :endfor
+      ⍝ the table path inherits it (via row)
+      sh←sqlite3.prepare_v2 db 'SELECT r FROM inf'
+      msg←''
+      :Trap 11
+          {}sqlite3.table sh
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'table names it too' (∨/'non-finite'⍷msg)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_table_step_error_names_the_fault;db;msg;sh
+      ⍝ table's step loop is its own error path; it must carry errmsg like
+      ⍝ everything else, not a bare rcsym.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE nn (i INTEGER NOT NULL)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO nn VALUES (NULL)'
+      msg←''
+      :Trap 11
+          {}sqlite3.table sh
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'table signalled' (0≠≢msg)
+      T.Ok 'message names the constraint' (∨/'NOT NULL constraint failed'⍷msg)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_close_busy_names_the_fault;db;msg;sh
+      ⍝ close's BUSY is the rc a caller most needs explained: the db did NOT
+      ⍝ close. Both halves pinned — the rcsym survives (an errmsg-only
+      ⍝ message would drop the code) and errmsg explains it.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1'
+      msg←''
+      :Trap 11
+          sqlite3.close db
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'close signalled' (0≠≢msg)
+      T.Ok 'rcsym half survives' (∨/'SQLITE_BUSY'⍷msg)
+      T.Ok 'errmsg half explains' (∨/'unable to close'⍷msg)
+      {}sqlite3.finalize sh
+      sqlite3.close db
     ∇
 
     ∇ Test_prepare_signals_on_bad_sql;db

@@ -144,7 +144,7 @@
       sqlite3.exec db 'CREATE TABLE nn (i INTEGER NOT NULL)'
       sh←sqlite3.prepare_v2 db 'INSERT INTO nn VALUES (?)'
       T.Eq sqlite3.SQLITE_OK (sqlite3.bind_null sh 1)
-      T.Eq sqlite3.SQLITE_CONSTRAINT (sqlite3.step sh)
+      T.Eq 11 ({sqlite3.step sh} T.En 0)    ⍝ step signals the error first-hand
       rc←sqlite3.reset sh
       T.Eq sqlite3.SQLITE_CONSTRAINT rc
       ⍝ "resets REGARDLESS": the statement is reusable after the error.
