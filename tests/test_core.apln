@@ -287,12 +287,31 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_finalize_result_is_shy
-      ⍝ finalize is overwhelmingly a statement-position call; a non-shy rc
-      ⍝ prints on every one of them in the session. ⎕AT: ¯1 shy, 1 non-shy,
-      ⍝ 0 none — the only in-harness observable that separates the three.
-      ⍝ The full triple also pins monadic, non-operator.
-      T.Eq (¯1 1 0) (⊃sqlite3.⎕AT'finalize')
+    ∇ Test_rc_wrappers_are_shy;fn;fns
+      ⍝ The convention, complete: a wrapper whose result is a STATUS CODE
+      ⍝ returns it shy — callers who want it assign it (or ⊢), and bare
+      ⍝ statement-position calls print nothing on the session route. step is
+      ⍝ NOT here: its rc is first-hand, unchecked information (ROW/DONE/a
+      ⍝ real error), and shying it would silence the only report of a failed
+      ⍝ step. exec and close check-and-discard via errch and return nothing.
+      ⍝ ⎕AT first item: ¯1 shy, 1 non-shy, 0 none (also what an undefined
+      ⍝ name reports); the triple additionally pins monadic non-operator.
+      fns←'bind_text' 'bind_int' 'bind_double' 'bind_null' 'bind' 'finalize' 'reset' 'clear_bindings'
+      T.Ok 'shy set is complete' (8=≢fns)
+      :for fn :in fns
+          T.Eq (fn (¯1 1 0)) (fn (⊃sqlite3.⎕AT fn))
+      :endfor
+    ∇
+
+    ∇ Test_value_wrappers_are_not_shy;fn;fns
+      ⍝ The other half of the contract: a result that IS the requested value
+      ⍝ displays. Without this pin, shy-ifying table or column_text — which
+      ⍝ blanks every README transcript that shows output — passes the suite.
+      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid'
+      T.Ok 'non-shy set is non-trivial' (5=≢fns)
+      :for fn :in fns
+          T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
+      :endfor
     ∇
 
     ∇ Test_finalize_returns_deferred_step_error;db;rc;sh

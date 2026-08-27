@@ -157,12 +157,4 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_reset_result_is_shy
-      T.Eq (¯1 1 0) (⊃sqlite3.⎕AT'reset')
-    ∇
-
-    ∇ Test_clear_bindings_result_is_shy
-      T.Eq (¯1 1 0) (⊃sqlite3.⎕AT'clear_bindings')
-    ∇
-
 :EndNamespace
