@@ -98,7 +98,9 @@ the first. Use `exec` to run multi-statement scripts.
 
 The value count must match the statement's parameter count, and values that
 have no sqlite3 mapping (nested arrays, numeric vectors — BLOBs are not yet
-implemented) are errors rather than silent NULLs. The typed functions
+implemented) are errors rather than silent NULLs. A refused `bind` binds
+nothing: every value is validated before any is bound, and bindings from an
+earlier `bind`/`reset` cycle survive the refusal. The typed functions
 `bind_text`, `bind_int`, `bind_int64`, `bind_double` and `bind_null`
 take an explicit 1-based parameter index.
 

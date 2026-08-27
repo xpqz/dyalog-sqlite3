@@ -393,8 +393,8 @@
     ∇
 
     ∇ Test_bind_dispatcher_rejects_embedded_nul;db;sh
-      ⍝ Route-regression pin: passes as long as bind routes text through
-      ⍝ bind_text, where the NUL guard lives. Not an independent guard.
+      ⍝ Pins that the dispatcher refuses NUL text at all; since
+      ⍝ pre-validation, the refusal happens in bind's own validation loop.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
       T.Eq 8 ({sqlite3.bind sh ('ab',(⎕UCS 0),'cd')} T.En 0)
@@ -414,10 +414,20 @@
       T.Eq (,'null') (sqlite3.column_text sh 0)
       T.Eq (,'null') (sqlite3.column_text sh 1)
       sqlite3.finalize sh
-      ⍝ Same contract on a non-NUL reject branch: hoisting only the NUL check
-      ⍝ would pass the test above and still bind 'good' here.
+      ⍝ Same contract on EVERY reject branch: hoisting only some checks
+      ⍝ passes the NUL case and still binds 'good' on the others.
       sh←sqlite3.prepare_v2 db 'SELECT typeof(?), typeof(?)'
       T.Eq 8 ({sqlite3.bind sh ('good' (1 2 3))} T.En 0)
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (,'null') (sqlite3.column_text sh 0)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?), typeof(?)'
+      T.Eq 8 ({⎕FR←1287 ⋄ sqlite3.bind sh ('good' (1×1E400))} T.En 0)
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (,'null') (sqlite3.column_text sh 0)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?), typeof(?)'
+      T.Eq 8 ({sqlite3.bind sh ('good' (⎕NS''))} T.En 0)
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
       T.Eq (,'null') (sqlite3.column_text sh 0)
       sqlite3.finalize sh
@@ -453,6 +463,14 @@
       T.Ok 'a message came back at all' (0≠≢msg)
       T.Ok 'message names parameter 2' (∨/'parameter 2'⍷msg)
       T.Ok 'message still names the NUL' (∨/'NUL'⍷msg)
+      ⍝ Second position probe: a hardcoded 'parameter 2' passes the above.
+      msg←''
+      :Trap 8
+          sqlite3.bind sh ((('x',(⎕UCS 0),'y')) 5)
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'message names parameter 1' (∨/'parameter 1'⍷msg)
       sqlite3.finalize sh
       sqlite3.close db
     ∇
@@ -476,7 +494,7 @@
           msg←⎕DMX.EM
       :EndTrap
       T.Ok 'a message came back at all' (0≠≢msg)
-      T.Ok 'shape fault reported' (∨/'scalar or vector'⍷msg)
+      T.Ok 'shape fault reported' (∨/'character scalar or vector'⍷msg)
       T.Ok 'not misreported as a NUL fault' (~∨/'NUL'⍷msg)
       sqlite3.finalize sh
       sqlite3.close db

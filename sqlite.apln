@@ -362,6 +362,13 @@
       :endif
     ∇
 
+    ∇ r←istext val
+      ⍝ THE definition of a bindable text value. bind's routing and
+      ⍝ bind_text's refusal both use it: two hand-written complements here
+      ⍝ once drifted apart is how a mid-loop refusal binds a prefix.
+      r←(0=10|⎕DR val)∧1≥≢⍴val
+    ∇
+
     ∇ noun chknul val
       ⍝ ⎕NA marshals <0UTF8[] NUL-terminated, so everything past an embedded
       ⍝ ⎕UCS 0 vanishes before sqlite3 sees it — with a clean rc. Only ⎕UCS 0
@@ -385,6 +392,12 @@
 
     ∇ {r}←bind_text(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
+      ⍝ Shape guard singled out for text: chknul would misdiagnose a
+      ⍝ NUL-bearing matrix, where the other typed entries' raw ⎕NA faults
+      ⍝ are at least accurate.
+      :if ~istext val
+          'text must be a character scalar or vector'⎕SIGNAL 8
+      :endif
       'text' chknul val
       errch r←sqlite3_bind_text sqlite3_stmt iCol val ¯1 SQLITE_TRANSIENT
     ∇
@@ -409,7 +422,7 @@
       errch r←sqlite3_bind_null sqlite3_stmt iCol
     ∇
 
-    ∇ {r}←bind(sqlite3_stmt vals);col;n;val;⎕DCT;⎕FR;⎕IO
+    ∇ {r}←bind(sqlite3_stmt vals);codes;col;n;val;⎕DCT;⎕FR;⎕IO
       ⍝ Bind one value per statement parameter (sqlite3_bind_parameter_count,
       ⍝ i.e. the largest parameter index), dispatched on type. A simple char
       ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed. Values
@@ -434,28 +447,49 @@
       :if n≠≢vals
           ('statement has ',(⍕n),' parameters, got ',(⍕≢vals),' values')⎕SIGNAL 8
       :endif
-      r←⍬
+      ⍝ Validate EVERY value before binding ANY: a mid-vector refusal must
+      ⍝ not leave earlier parameters bound for a caller who traps the fault
+      ⍝ and steps anyway. Atomic against caller faults only — a library
+      ⍝ fault from sqlite3 inside the bind loop can still bind a prefix.
+      codes←⍬
       :for col :in ⍳≢vals
           val←col⊃vals
           :if val≡⎕NULL
-              r,←bind_null sqlite3_stmt col
-          :elseif (0=10|⎕DR val)∧1≥≢⍴val
-              r,←bind_text sqlite3_stmt col val
+              codes,←0
+          :elseif istext val
+              ('parameter ',(⍕col),': text') chknul val
+              codes,←1
           :elseif 0≠≢⍴val
               ('parameter ',(⍕col),': array values are not supported')⎕SIGNAL 8
           :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF — decimal float
               ⍝ int64 range is asymmetric: ¯2*63 is legal, 2*63 is not.
               :if (val=⌊val)∧(val≥-2*63)∧val<2*63
-                  r,←bind_int64 sqlite3_stmt col val
+                  codes,←2
               :elseif 1.7976931348623157E308≥|val    ⍝ DBL_MAX, exact in DECF
                   ⍝ (magnitudes below F8's smallest denormal underflow to 0.0)
-                  r,←bind_double sqlite3_stmt col val
+                  codes,←3
               :else
                   ('parameter ',(⍕col),': numeric value out of range')⎕SIGNAL 8
               :endif
           :else
               ('parameter ',(⍕col),': unsupported type')⎕SIGNAL 8
           :endif
+      :endfor
+      r←⍬
+      :for col :in ⍳≢vals
+          val←col⊃vals
+          :select col⊃codes
+          :case 0
+              r,←bind_null sqlite3_stmt col
+          :case 1
+              r,←bind_text sqlite3_stmt col val
+          :case 2
+              r,←bind_int64 sqlite3_stmt col val
+          :case 3
+              r,←bind_double sqlite3_stmt col val
+          :else
+              ('parameter ',(⍕col),': internal dispatch error')⎕SIGNAL 11
+          :endselect
       :endfor
     ∇
 
