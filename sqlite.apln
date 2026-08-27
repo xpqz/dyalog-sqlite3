@@ -18,6 +18,7 @@
 
     dyalib ← 'dyalog64.dylib'
     'get'⎕NA dyalib,'|STRNCPY >U1[] P U4'
+    'memcpy'⎕NA dyalib,'|MEMCPY >U1[] P U4'
     'len'⎕NA 'P ',dyalib,'|STRLEN P'
 
     ∇ init lib
@@ -179,16 +180,12 @@
       r ← sqlite3_libversion_number
     ∇
 
-    ∇ r ← sourcecid;l;p
-      p ← sqlite3_sourceid
-      l ← len p
-      r ← 'UTF-8'⎕UCS get l p l
+    ∇ r ← sourcecid
+      r ← cstr sqlite3_sourceid
     ∇
 
-    ∇ r ← libversion;l;p
-      p ← sqlite3_libversion
-      l ← len p
-      r ← 'UTF-8'⎕UCS get l p l
+    ∇ r ← libversion
+      r ← cstr sqlite3_libversion
     ∇
 
     ∇ r ← compileoption_used zOptName
@@ -199,10 +196,9 @@
       r ← sqlite3_compileoption_used ⊂zOptName
     ∇
 
-    ∇ r ← compileoption_get N;l;p
-      p ← sqlite3_compileoption_get N
-      l ← len p
-      r ← 'UTF-8'⎕UCS get l p l
+    ∇ r ← compileoption_get N
+      ⍝ '' past the last option — NULL is the C API's end-of-list sentinel.
+      r ← cstr sqlite3_compileoption_get N
     ∇
 
     ∇ r ← threadsafe
@@ -235,6 +231,8 @@
       ⍝ when the call returns — never dereference it. sqlite3_sql gives the
       ⍝ consumed prefix (leading trivia included), so its byte LENGTH is all
       ⍝ that is needed to split off the tail.
+      ⍝ len (STRLEN) is safe here: r was checked non-zero above, and
+      ⍝ sqlite3_sql on a v2-prepared statement never returns NULL.
       l ← len sqlite3_sql r
       tail ← 'UTF-8'⎕UCS l↓'UTF-8'⎕UCS zSql
       :if ~∧/tail∊' ;',⎕UCS 9 10 13
@@ -262,9 +260,17 @@
     ∇
 
     ∇ r ← column_text(sqlite3_stmt iCol);l;p
+      ⍝ TEXT may contain NULs, which STRLEN and STRNCPY both stop at: length
+      ⍝ from column_bytes, copy via memcpy. Text pointer first, then bytes —
+      ⍝ the documented safest policy (only mixing 8- and 16-bit variants is
+      ⍝ actually unsafe). A NULL column is a NULL pointer with zero bytes.
       p ← sqlite3_column_text sqlite3_stmt iCol
-      l ← len p
-      r ← 'UTF-8'⎕UCS get l p l
+      l ← sqlite3_column_bytes sqlite3_stmt iCol
+      :if (p = 0) ∨ l = 0
+          r ← ''
+      :else
+          r ← 'UTF-8'⎕UCS memcpy l p l
+      :endif
     ∇
 
     ∇ r ← column_int(sqlite3_stmt iCol)
@@ -287,10 +293,8 @@
       r ← sqlite3_column_double sqlite3_stmt iCol
     ∇
 
-    ∇ r ← column_name(sqlite3_stmt iCol);l;p
-      p ← sqlite3_column_name sqlite3_stmt iCol
-      l ← len p
-      r ← 'UTF-8'⎕UCS get l p l
+    ∇ r ← column_name(sqlite3_stmt iCol)
+      r ← cstr sqlite3_column_name sqlite3_stmt iCol
     ∇
 
     ∇ r ← column_type(sqlite3_stmt iCol)
@@ -320,21 +324,38 @@
       r ← sqlite3_finalize sqlite3_stmt
     ∇
 
-    ∇ exec(db sql);errmsg;l;msg;rc
+    ∇ exec(db sql);errmsg;msg;rc
       ⍝ The last argument (the returned error message string) must be freed.
       ⍝ Note: we can't use the callback feature without writing C.
       'SQL' chknul sql
       (rc errmsg) ← sqlite3_exec db sql 0 0 1
       :if rc ≠ 0
-          l ← len errmsg
-          msg ← 'UTF-8'⎕UCS get l errmsg l
+          ⍝ errmsg is NULL when sqlite3 bails before writing it (e.g. MISUSE
+          ⍝ on a closed handle) — cstr keeps that from being a segfault, and
+          ⍝ the rc symbol keeps the message from being empty.
+          msg ← cstr errmsg
           sqlite3_free errmsg
+          :if 0 = ≢msg
+              msg ← rcsym rc
+          :endif
           ('Sqlite3 error: ',msg)⎕SIGNAL 11
       :endif
     ∇
 
     ∇ r←last_insert_rowid db
       r←sqlite3_last_insert_rowid db
+    ∇
+
+    ∇ r←cstr p;l
+      ⍝ Copy a NUL-terminated C string into an APL vector. NULL is a valid
+      ⍝ sqlite3 answer (missing column, end of an option list) and must
+      ⍝ short-circuit: STRLEN on a NULL pointer segfaults the interpreter.
+      :if p=0
+          r←''
+      :else
+          l←len p
+          r←'UTF-8'⎕UCS get l p l
+      :endif
     ∇
 
     ∇ noun chknul val

@@ -121,9 +121,13 @@ reset, and clear_bindings alone returns `SQLITE_OK` without lifting that.
 Every string argument is a bare character vector — `compileoption_used`
 included — and none may contain a NUL (`⎕UCS 0`): NUL-terminated
 marshalling would silently truncate it, so it is refused. This applies to
-SQL, filenames, option names and bound text alike. The read side does not
-yet enforce the mirror image: TEXT containing NULs written by another tool
-still reads back truncated (tracked as an open issue).
+SQL, filenames, option names and bound text alike. Reads of well-formed
+UTF-8 are byte-exact — TEXT containing NULs written by another tool comes
+back intact, though it cannot be re-bound through this API, so such round
+trips fail at the write. TEXT that is not valid UTF-8 raises a DOMAIN
+ERROR rather than truncating silently. A SQL NULL reads back from
+`column_text` as `''`, indistinguishable from empty text — use
+`column_type` (as `row` and `table` do) when the difference matters.
 
 ## NOTE: THIS IS C!
 

@@ -187,8 +187,8 @@
     ∇ Test_column_text_null_column_is_empty;db;sh
       ⍝ sqlite3_column_text returns a NULL pointer for a NULL column; the
       ⍝ read must short-circuit to '' rather than hand NULL to STRLEN, which
-      ⍝ segfaults the interpreter. '' not 0=≢: the match also rejects ⍬ and
-      ⍝ 0⍴0, and the sibling column pins that a real value still reads.
+      ⍝ segfaults the interpreter. '' by match, not 0=≢: the match rejects a
+      ⍝ numeric empty, and the sibling column pins that a real value reads.
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT NULL, ''x'''
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
@@ -216,6 +216,30 @@
       ⍝ strlen read must not segfault on it.
       T.Ok 'first option is non-empty' (0≠≢sqlite3.compileoption_get 0)
       T.Eq '' (sqlite3.compileoption_get 100000)
+    ∇
+
+    ∇ Test_cstr_null_pointer_is_empty
+      ⍝ cstr is the guard between sqlite3's NULL answers and STRLEN, which
+      ⍝ segfaults on them. Pinned at the unit level: every probe that reaches
+      ⍝ the NULL branch through exec's errmsg requires handing sqlite3 a dead
+      ⍝ handle, which is undefined behaviour that has crashed two different
+      ⍝ live-session environments. exec's rcsym fallback for an empty errmsg
+      ⍝ is inspection-verified only, for the same reason.
+      T.Eq '' (sqlite3.cstr 0)
+    ∇
+
+    ∇ Test_column_text_invalid_utf8_is_loud;db;sh
+      ⍝ SQLite does not validate TEXT encoding. Bytes that are not UTF-8 must
+      ⍝ raise, not silently truncate at the first bad byte as the strlen read
+      ⍝ did (x'6100ff' read back as 'a').
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (s TEXT)'
+      sqlite3.exec db 'INSERT INTO t VALUES (CAST(x''6100ff'' AS TEXT))'
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 11 ({sqlite3.column_text sh 0} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
     ∇
 
     ∇ Test_column_name;db;sh
