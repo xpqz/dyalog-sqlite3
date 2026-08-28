@@ -182,6 +182,14 @@
       ⍝ https://www.sqlite.org/c3ref/bind_parameter_count.html
       ⎕NA'I4 ',lib,'|sqlite3_bind_parameter_count P'
 
+      ⍝ const char *sqlite3_bind_parameter_name(sqlite3_stmt*, int)
+      ⍝ https://www.sqlite.org/c3ref/bind_parameter_name.html
+      ⎕NA'P ',lib,'|sqlite3_bind_parameter_name P I4'
+
+      ⍝ int sqlite3_bind_parameter_index(sqlite3_stmt*, const char *zName)
+      ⍝ https://www.sqlite.org/c3ref/bind_parameter_index.html
+      ⎕NA'I4 ',lib,'|sqlite3_bind_parameter_index P <0UTF8[]'
+
       ⍝ int sqlite3_reset(sqlite3_stmt*)
       ⍝ https://www.sqlite.org/c3ref/reset.html
       ⎕NA'I4 ',lib,'|sqlite3_reset P'
@@ -527,6 +535,19 @@
       :if (iCol<1)∨iCol>n
           ('SQL parameter index ',(⍕iCol),' outside 1…',⍕n)⎕SIGNAL 8
       :endif
+    ∇
+
+    ∇ r←bind_parameter_count sqlite3_stmt
+      r←sqlite3_bind_parameter_count sqlite3_stmt
+    ∇
+
+    ∇ r←bind_parameter_name(sqlite3_stmt iCol)
+      r←cstr sqlite3_bind_parameter_name sqlite3_stmt iCol
+    ∇
+
+    ∇ r←bind_parameter_index(sqlite3_stmt name)
+      'parameter name' chknul name
+      r←sqlite3_bind_parameter_index sqlite3_stmt name
     ∇
 
     ∇ {r}←bind_text(sqlite3_stmt iCol val)
