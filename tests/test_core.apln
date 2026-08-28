@@ -296,8 +296,8 @@
       ⍝ step. exec and close check-and-discard via errch and return nothing.
       ⍝ ⎕AT first item: ¯1 shy, 1 non-shy, 0 none (also what an undefined
       ⍝ name reports); the triple additionally pins monadic non-operator.
-      fns←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings'
-      T.Ok 'shy set is complete' (10=≢fns)
+      fns←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings' 'busy_timeout'
+      T.Ok 'shy set is complete' (11=≢fns)
       :for fn :in fns
           T.Eq (fn (¯1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
@@ -375,6 +375,60 @@
       sqlite3.exec db 'INSERT INTO t VALUES (2)'
       T.Eq 1 (sqlite3.changes db)
       T.Eq 2 (sqlite3.total_changes db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_busy_timeout_sets_value;db;sh
+      ⍝ PRAGMA busy_timeout independently reads back what the C API
+      ⍝ stores, via a code path wholly separate from busy_timeout's own
+      ⍝ return value — a no-op stub returning a fixed rc cannot pass this.
+      ⍝
+      ⍝ Not tested: wall-clock retry behaviour. Verified live (two
+      ⍝ same-process connections, real on-disk file, BEGIN IMMEDIATE
+      ⍝ holding a RESERVED lock): a contending write from a SECOND
+      ⍝ connection driven by the SAME single-threaded caller returns
+      ⍝ BUSY in single-digit ms regardless of whether the timeout is
+      ⍝ 300, 2000, or 3000 — SQLite will not sleep-and-retry when doing
+      ⍝ so cannot help (nothing else can run to release the lock while
+      ⍝ this thread blocks). A wall-clock assertion would therefore
+      ⍝ measure APL's single-threadedness, not this wrapper.
+      db←sqlite3.open ':memory:'
+      sqlite3.busy_timeout db 5000
+      sh←sqlite3.prepare_v2 db 'PRAGMA busy_timeout'
+      T.Eq (1 1⍴5000) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_busy_timeout_zero_disables_it;db;sh
+      ⍝ Self-contained positive control: proves the wrapper can SET a
+      ⍝ nonzero value (ruling out a total no-op that never reaches the C
+      ⍝ call — :memory:'s own default is 0, so without this intermediate
+      ⍝ read a no-op stub would pass vacuously) before proving a second
+      ⍝ call changes it back to 0, rather than being latched or ignored.
+      db←sqlite3.open ':memory:'
+      sqlite3.busy_timeout db 5000
+      sh←sqlite3.prepare_v2 db 'PRAGMA busy_timeout'
+      T.Eq (1 1⍴5000) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.busy_timeout db 0
+      sh←sqlite3.prepare_v2 db 'PRAGMA busy_timeout'
+      T.Eq (1 1⍴0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_busy_timeout_negative_also_disables;db;sh
+      ⍝ sqlite3 documents ms≤0 as disabling the handler, not just ms=0 —
+      ⍝ the reason the wrapper adds no range validation of its own. This
+      ⍝ backs that design decision with a live-verified assertion rather
+      ⍝ than leaving it as an unchecked claim in the PR doc.
+      db←sqlite3.open ':memory:'
+      sqlite3.busy_timeout db 5000
+      sqlite3.busy_timeout db ¯1
+      sh←sqlite3.prepare_v2 db 'PRAGMA busy_timeout'
+      T.Eq (1 1⍴0) (sqlite3.table sh)
+      sqlite3.finalize sh
       sqlite3.close db
     ∇
 
