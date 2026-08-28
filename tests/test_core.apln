@@ -296,8 +296,8 @@
       ⍝ step. exec and close check-and-discard via errch and return nothing.
       ⍝ ⎕AT first item: ¯1 shy, 1 non-shy, 0 none (also what an undefined
       ⍝ name reports); the triple additionally pins monadic non-operator.
-      fns←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind' 'finalize' 'reset' 'clear_bindings'
-      T.Ok 'shy set is complete' (9=≢fns)
+      fns←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings'
+      T.Ok 'shy set is complete' (10=≢fns)
       :for fn :in fns
           T.Eq (fn (¯1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor

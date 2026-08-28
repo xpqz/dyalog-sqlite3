@@ -435,9 +435,10 @@
       T.Eq (,'null') (sqlite3.column_text sh 1)
       sqlite3.finalize sh
       ⍝ Same contract on EVERY reject branch: hoisting only some checks
-      ⍝ passes the NUL case and still binds 'good' on the others.
+      ⍝ passes the NUL case and still binds 'good' on the others. The blob
+      ⍝ range check (#8) is its own reject branch and needs the same proof.
       sh←sqlite3.prepare_v2 db 'SELECT typeof(?), typeof(?)'
-      T.Eq 8 ({sqlite3.bind sh ('good' (1 2 3))} T.En 0)
+      T.Eq 8 ({sqlite3.bind sh ('good' (1 2 256))} T.En 0)
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
       T.Eq (,'null') (sqlite3.column_text sh 0)
       sqlite3.finalize sh
@@ -521,12 +522,16 @@
     ∇
 
     ∇ Test_bind_rejects_unsupported_value;db;sh
-      ⍝ A value bind cannot represent (a numeric vector; BLOBs are not implemented) is a
-      ⍝ caller fault. The stashed reference bound NULL silently instead, which
-      ⍝ turns a typo into corrupt data.
+      ⍝ A value bind cannot represent is a caller fault. The stashed reference
+      ⍝ bound NULL silently instead, which turns a typo into corrupt data.
+      ⍝ Operand is a genuinely NESTED rank-1 value — (⊂1 2)(⊂3 4), each
+      ⍝ element itself enclosing a vector, ⎕DR 326 — not a numeric-vector
+      ⍝ blob candidate (⊂1 2 alone would be one now: #8 legalises exactly
+      ⍝ that shape). Also pins that isblob's shape guard, not a bare ⎕NA
+      ⍝ marshalling failure, is what rejects it.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
-      T.Eq 8 ({sqlite3.bind sh (⊂1 2)} T.En 0)
+      T.Eq 8 ({sqlite3.bind sh (⊂(⊂1 2)(⊂3 4))} T.En 0)
       sqlite3.finalize sh
       sqlite3.close db
     ∇

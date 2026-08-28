@@ -1,0 +1,303 @@
+:Namespace test_blob
+⍝ BLOB support: bind_blob, column_blob, and row/table returning bytes
+⍝ instead of ⎕NULL.
+⍝
+⍝ Representation: a BLOB is a simple numeric VECTOR (rank exactly 1),
+⍝ elements integers 0…255 — never a scalar (rank 0 numeric is already
+⍝ claimed by int/double dispatch) and never a matrix.
+⍝
+⍝ To bind ONE blob as the SOLE value, an explicit ⊂ is REQUIRED:
+⍝ bind sh (⊂bytevec). This is the OPPOSITE of text's rule — bind
+⍝ auto-encloses a bare char array (bind sh 'DYLG' is already one value) —
+⍝ because unenclosed (1 2 3) as the whole vals argument must go on
+⍝ meaning three int parameters, unchanged (regression-pinned below).
+⍝
+⍝ At a STRAND position alongside other values, no explicit ⊂ is needed:
+⍝ bind sh ('x' (1 2 3)) — verified live before writing that stranding
+⍝ encloses each item once and pick discloses once, netting to the bare
+⍝ disclosed vector at that position regardless of how it got there.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE b (v BLOB, s TEXT)'
+    ∇
+
+    ⍝ ─── typed entry point ───────────────────────────────────────────────────
+
+    ∇ Test_bind_blob_typed;bytes;db;sh
+      db←Fixture
+      bytes←137 80 78 71 13 10 26 10    ⍝ PNG magic
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh 1 bytes)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(v), length(v) FROM b'
+      T.Eq (1 2⍴'blob' 8) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_roundtrips_bytes;bytes;db;sh
+      ⍝ Every byte value 0…255 survives, including ones that would truncate
+      ⍝ text (0) or that a signed-byte bug would corrupt (128…255). ⍳256
+      ⍝ under this file's ⎕IO←0 is exactly 0…255 — 0,255,(⍳254) is the
+      ⍝ ⎕IO←1 spelling and silently omits 254 and duplicates 0.
+      db←Fixture
+      bytes←⍳256
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh 1 bytes)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq bytes (sqlite3.column_blob sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_empty;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh 1 ⍬)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(v), length(v) FROM b'
+      T.Eq (1 2⍴'blob' 0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq ⍬ (sqlite3.column_blob sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_rejects_out_of_range_bytes;db;msg;sh
+      ⍝ Passes today's suite unmodified for an unrelated reason (rank-1
+      ⍝ numerics are unconditionally 'array values are not supported' on
+      ⍝ main) — the message content is what actually discriminates the new
+      ⍝ blob-range guard from that older, broader rejection.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq 8 ({sqlite3.bind_blob sh 1 (1 2 256)} T.En 0)
+      T.Eq 8 ({sqlite3.bind_blob sh 1 (1 2 ¯1)} T.En 0)
+      T.Eq 8 ({sqlite3.bind_blob sh 1 (1 2.5 3)} T.En 0)
+      msg←''
+      :Trap 8
+          sqlite3.bind_blob sh 1 (1 2 256)
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'message names the byte range' (∨/'0…255'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_rejects_near_integral_bytes;db;sh
+      ⍝ ⎕DCT is DYNAMICALLY scoped: bind_blob calls the SAME isbytes
+      ⍝ predicate bind's dispatcher uses, but does not itself localise
+      ⍝ ⎕DCT — so isbytes must localise it, or a near-integral value's
+      ⍝ fraction silently vanishes through the tolerant val=⌊val comparison
+      ⍝ (exactly the #17 class of bug, through a fresh predicate).
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq 8 ({sqlite3.bind_blob sh 1 (1 (1+1E¯15) 3)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_rejects_near_integral_blob_element;db;sh
+      ⍝ The dispatcher path localises ⎕DCT for ITS OWN numeric branches
+      ⍝ (#17); this pins that a shared, self-contained isbytes rejects the
+      ⍝ same near-integral value reached through bind, not just bind_blob —
+      ⍝ proving the two callers cannot drift (the #20 lesson, applied here).
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v, s) VALUES (?, ?)'
+      T.Eq 8 ({sqlite3.bind sh ((1 (1+1E¯15) 3) 'tag')} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_accepts_boolean_vector;db;sh
+      ⍝ ⎕DR 1 0 1 0 is 11 (Boolean/bit-packed) — absent from the numeric
+      ⍝ allowlist bind's other branches use, but <U1[] marshals it fine
+      ⍝ (verified live) and 0/1 is trivially in byte range. Both entry
+      ⍝ points must accept it.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh 1 (1 0 1 0))
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (1 0 1 0) (sqlite3.column_blob sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_dispatches_boolean_vector_to_blob;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (⊂1 0 1 0))
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (1 0 1 0) (sqlite3.column_blob sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_rejects_scalar_and_matrix;db;sh
+      ⍝ Rank exactly 1: a scalar is a 1-byte value with no natural blob
+      ⍝ meaning here, and a matrix has no flat byte-sequence interpretation.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq 8 ({sqlite3.bind_blob sh 1 137} T.En 0)
+      T.Eq 8 ({sqlite3.bind_blob sh 1 (2 2⍴1 2 3 4)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_index_guards;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT ?'
+      T.Eq 8 ({sqlite3.bind_blob sh 0 (1 2 3)} T.En 0)
+      T.Eq 8 ({sqlite3.bind_blob sh 2 (1 2 3)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── the bind convenience ────────────────────────────────────────────────
+
+    ∇ Test_bind_dispatches_numeric_vector_to_blob;bytes;db;sh
+      ⍝ A bare numeric vector strand position dispatches to blob — no
+      ⍝ explicit ⊂ needed there; only a SOLE unenclosed vector still means
+      ⍝ N separate int params (Test_bind_lone_vector_is_still_n_int_params).
+      db←Fixture
+      bytes←1 2 3 4 5
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v, s) VALUES (?, ?)'
+      T.Eq (2⍴sqlite3.SQLITE_OK) (sqlite3.bind sh (bytes 'tag'))
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq bytes (sqlite3.column_blob sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_sole_empty_blob;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (⊂⍬))
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(v), length(v) FROM b'
+      T.Eq (1 2⍴'blob' 0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_blob_direct_call_on_nested_value_signals_shape;db;sh
+      ⍝ Calling bind_blob directly (bypassing the dispatcher) with a
+      ⍝ genuinely nested value must fail on isblob's shape guard — ⎕EN 8 —
+      ⍝ not fall through into raw ⎕NA marshalling (⎕EN 5/11).
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq 8 ({sqlite3.bind_blob sh 1 ((⊂1 2)(⊂3 4))} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_sole_blob_needs_explicit_enclose;bytes;db;sh
+      db←Fixture
+      bytes←9 8 7
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (⊂bytes))
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq bytes (sqlite3.column_blob sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_lone_vector_is_still_n_int_params;db;sh
+      ⍝ Regression guard: adding blob support must NOT change what an
+      ⍝ unenclosed bare vector means as the WHOLE vals argument.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT ? + ? + ?'
+      T.Eq (3⍴sqlite3.SQLITE_OK) (sqlite3.bind sh (1 2 3))
+      T.Eq (1 1⍴6) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_rejects_out_of_range_blob_element;db;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v, s) VALUES (?, ?)'
+      T.Eq 8 ({sqlite3.bind sh ((1 2 256) 'tag')} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_still_rejects_matrix;db;sh
+      ⍝ Rank ≥2 stays "array values are not supported" — blob claims only
+      ⍝ rank exactly 1.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT ?'
+      T.Eq 8 ({sqlite3.bind sh (,⊂2 2⍴1 2 3 4)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── reading ──────────────────────────────────────────────────────────────
+
+    ∇ Test_column_blob_null_column_is_empty;db;sh
+      db←Fixture
+      sqlite3.exec db 'INSERT INTO b (v) VALUES (NULL)'
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq sqlite3.SQLITE_NULL (sqlite3.column_type sh 0)
+      T.Eq ⍬ (sqlite3.column_blob sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_row_returns_blob_bytes;bytes;db;sh
+      ⍝ The TODO this issue closes: row's :else branch silently returned
+      ⍝ ⎕NULL for every BLOB. Called directly, not just through table.
+      db←Fixture
+      bytes←10 20 30
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh 1 bytes)
+      {}sqlite3.step sh
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (,⊂bytes) (sqlite3.row sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_table_mixed_blob_null_empty_and_text;db;sh
+      ⍝ One scan across every type row can hold: a non-empty blob, an empty
+      ⍝ blob, a NULL blob, and text that happens to look byte-like. Pins the
+      ⍝ pointer-lifetime property the issue text names (row 0's bytes must
+      ⍝ survive later steps, not alias a buffer the next row overwrites) and
+      ⍝ that a BLOB never gets confused with TEXT despite sharing a column.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE m (v BLOB)'
+      sqlite3.exec db 'INSERT INTO m VALUES (x''00ff10''), (x''414243''), (NULL), (x'''')'
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM m'
+      T.Eq (4 1⍴(0 255 16)(65 66 67)(⎕NULL)(⍬)) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+:EndNamespace
