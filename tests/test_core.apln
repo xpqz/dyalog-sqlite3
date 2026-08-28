@@ -385,8 +385,8 @@
       ⍝ step. exec and close check-and-discard via errch and return nothing.
       ⍝ ⎕AT first item: ¯1 shy, 1 non-shy, 0 none (also what an undefined
       ⍝ name reports); the triple additionally pins monadic non-operator.
-      fns←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings' 'busy_timeout'
-      T.Ok 'shy set is complete' (11=≢fns)
+      fns←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings' 'busy_timeout' 'extended_result_codes'
+      T.Ok 'shy set is complete' (12=≢fns)
       :for fn :in fns
           T.Eq (fn (¯1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
@@ -534,6 +534,67 @@
       ⍝ Extended result codes (SQLITE_IOERR_READ is 266) are not tabulated.
       ⍝ Reporting the number beats an INDEX ERROR out of the lookup.
       T.Ok 'untabulated code reports its number' (∨/'266'⍷sqlite3.rcsym 266)
+    ∇
+
+    ∇ Test_extended_result_codes_default_is_primary;db;msg;sh
+      ⍝ Off by default (sqlite3's own default, unchanged by this wrapper):
+      ⍝ a UNIQUE violation reports the tabulated primary symbol. step
+      ⍝ always signals ⎕EN 11 regardless of rc, so the code itself is
+      ⍝ only observable through the message text — same technique as
+      ⍝ Test_rcsym_falls_back_for_untabulated_codes.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER UNIQUE)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (1)'
+      msg←''
+      :Trap 11
+          sqlite3.step sh
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'primary symbol reported' (∨/'SQLITE_CONSTRAINT:'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_extended_result_codes_reveals_finer_code;db;msg;sh
+      ⍝ Once requested, the SAME violation reports the untabulated
+      ⍝ extended code (2067, SQLITE_CONSTRAINT_UNIQUE) via rcsym's
+      ⍝ numeric fallback — verified live.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER UNIQUE)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1)'
+      sqlite3.extended_result_codes db 1
+      sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (1)'
+      msg←''
+      :Trap 11
+          sqlite3.step sh
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'extended code reported' (∨/'2067'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_extended_result_codes_can_be_turned_back_off;db;msg;sh
+      ⍝ Not a one-way switch: explicitly disabling reverts to the
+      ⍝ primary symbol, ruling out a wrapper that only ever turns it on.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER UNIQUE)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1)'
+      sqlite3.extended_result_codes db 1
+      sqlite3.extended_result_codes db 0
+      sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (1)'
+      msg←''
+      :Trap 11
+          sqlite3.step sh
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'primary symbol reported again' (∨/'SQLITE_CONSTRAINT:'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
     ∇
 
     ∇ Test_prepare_error_names_the_fault;db;msg
