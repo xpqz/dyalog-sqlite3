@@ -121,6 +121,14 @@
       ⍝ https://www.sqlite.org/c3ref/last_insert_rowid.html
       ⎕NA'I8 ',lib,'|sqlite3_last_insert_rowid P'
 
+      ⍝ int sqlite3_changes(sqlite3*)
+      ⍝ https://www.sqlite.org/c3ref/changes.html
+      ⎕NA'I4 ',lib,'|sqlite3_changes P'
+
+      ⍝ int sqlite3_total_changes(sqlite3*)
+      ⍝ https://www.sqlite.org/c3ref/total_changes.html
+      ⎕NA'I4 ',lib,'|sqlite3_total_changes P'
+
       ⍝ const char *sqlite3_errmsg(sqlite3*)
       ⍝ https://www.sqlite.org/c3ref/errcode.html
       ⍝ Owned by sqlite3, do not free; copy before the next call on the db.
@@ -430,6 +438,14 @@
 
     ∇ r←last_insert_rowid db
       r←sqlite3_last_insert_rowid db
+    ∇
+
+    ∇ r←changes db
+      r←sqlite3_changes db
+    ∇
+
+    ∇ r←total_changes db
+      r←sqlite3_total_changes db
     ∇
 
     ∇ r←cstr p;l
