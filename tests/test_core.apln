@@ -396,8 +396,8 @@
       ⍝ The other half of the contract: a result that IS the requested value
       ⍝ displays. Without this pin, shy-ifying table or column_text — which
       ⍝ blanks every README transcript that shows output — passes the suite.
-      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index' 'column_decltype' 'stmt_readonly'
-      T.Ok 'non-shy set is non-trivial' (13=≢fns)
+      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index' 'column_decltype' 'stmt_readonly' 'limit'
+      T.Ok 'non-shy set is non-trivial' (14=≢fns)
       :for fn :in fns
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
@@ -528,6 +528,36 @@
       T.Eq 'SQLITE_CANTOPEN' (sqlite3.rcsym sqlite3.SQLITE_CANTOPEN)
       T.Eq 'SQLITE_ROW' (sqlite3.rcsym sqlite3.SQLITE_ROW)
       T.Eq 'SQLITE_DONE' (sqlite3.rcsym sqlite3.SQLITE_DONE)
+    ∇
+
+    ∇ Test_limit_reads_and_sets_returning_previous;afterSecondSet;db;firstSet;secondSet
+      ⍝ Self-contained: proves the round trip without depending on
+      ⍝ SQLite's compiled-in default for any limit category — the
+      ⍝ default is not part of the documented contract (sqlite3.h
+      ⍝ documents the id constants, not their defaults) and does drift
+      ⍝ across builds: this session's SQLITE_LIMIT_VARIABLE_NUMBER
+      ⍝ default is 250000, not the commonly-cited 32766. Same
+      ⍝ self-contained-positive-control shape as the busy_timeout tests.
+      ⍝ sqlite3_limit returns the PRIOR value on a set: setting once to
+      ⍝ establish a known baseline, then setting again, must return the
+      ⍝ FIRST value, not the second — a wrapper that returns the new
+      ⍝ value instead, or never actually sets, cannot pass both checks.
+      db←sqlite3.open ':memory:'
+      firstSet←sqlite3.limit db sqlite3.SQLITE_LIMIT_ATTACHED 5
+      secondSet←sqlite3.limit db sqlite3.SQLITE_LIMIT_ATTACHED 3
+      T.Eq 5 secondSet
+      afterSecondSet←sqlite3.limit db sqlite3.SQLITE_LIMIT_ATTACHED ¯1
+      T.Eq 3 afterSecondSet
+      sqlite3.close db
+    ∇
+
+    ∇ Test_limit_invalid_id_is_negative;db
+      ⍝ sqlite3 answers an id outside the documented list with a
+      ⍝ negative number, not an error — matches the plain-call,
+      ⍝ no-validation design.
+      db←sqlite3.open ':memory:'
+      T.Ok 'negative for unknown id' (0>sqlite3.limit db 999 ¯1)
+      sqlite3.close db
     ∇
 
     ∇ Test_rcsym_falls_back_for_untabulated_codes
