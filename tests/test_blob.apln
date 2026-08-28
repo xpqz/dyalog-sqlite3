@@ -59,6 +59,29 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_bind_blob_roundtrips_one_byte;db;sh
+      ⍝ ⎕NA's >U1[] output collapses a length-1 result to a SCALAR, not the
+      ⍝ vector every other length gets — verified live: rank 0, ⎕DR 163.
+      ⍝ Left unfixed, isblob then refuses to rebind it: a 1-byte blob read
+      ⍝ back could never be written back, breaking the one thing this issue
+      ⍝ exists for.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh 1 (,137))
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (,137) (sqlite3.column_blob sh 0)
+      ⍝ round-trip: bind what was just read, on a FRESH statement — sh has
+      ⍝ zero parameters, it's the SELECT.
+      sh2←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh2 1 (sqlite3.column_blob sh 0))
+      sqlite3.finalize sh2
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_blob_empty;db;sh
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
@@ -96,12 +119,31 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_bind_blob_rejects_decf_near_integral_directly;db;sh;⎕FR
+      ⍝ isblob's allowlist admits DECF (⎕FR←1287); bind_blob itself does
+      ⍝ NOT localise ⎕FR the way bind's dispatcher does — so isbytes
+      ⍝ must localise it, or a near-integral DECF value silently drops its
+      ⍝ fraction through THIS entry point specifically, while bind (which
+      ⍝ does localise ⎕FR, for its own numeric branches) correctly refuses
+      ⍝ the identical value. Verified live before the fix: bind_blob stored
+      ⍝ 010203 with rc SQLITE_OK; bind signalled ⎕EN 8.
+      ⎕FR←1287
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq 8 ({sqlite3.bind_blob sh 1 ((1+1E¯20) 2 3)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_blob_rejects_near_integral_bytes;db;sh
-      ⍝ ⎕DCT is DYNAMICALLY scoped: bind_blob calls the SAME isbytes
-      ⍝ predicate bind's dispatcher uses, but does not itself localise
-      ⍝ ⎕DCT — so isbytes must localise it, or a near-integral value's
-      ⍝ fraction silently vanishes through the tolerant val=⌊val comparison
-      ⍝ (exactly the #17 class of bug, through a fresh predicate).
+      ⍝ Blob elements are ordinary F8 numbers, governed by ⎕CT (default
+      ⍝ 1E¯14) — NOT ⎕DCT, which is DECF-specific and does nothing for
+      ⍝ them (verified live: 1+1E¯15 compares equal to 1 under ⎕DCT←0
+      ⍝ alone). ⎕CT is DYNAMICALLY scoped and bind never localises it, so
+      ⍝ isbytes must — or this fraction silently vanishes through the
+      ⍝ tolerant val=⌊val comparison — the same class of bug ⎕FR-locali-
+      ⍝ sation guards against elsewhere, through a fresh predicate, and a
+      ⍝ fresh wrong variable on the first attempt at fixing it here.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
       T.Eq 8 ({sqlite3.bind_blob sh 1 (1 (1+1E¯15) 3)} T.En 0)
@@ -110,10 +152,10 @@
     ∇
 
     ∇ Test_bind_rejects_near_integral_blob_element;db;sh
-      ⍝ The dispatcher path localises ⎕DCT for ITS OWN numeric branches
-      ⍝ (#17); this pins that a shared, self-contained isbytes rejects the
-      ⍝ same near-integral value reached through bind, not just bind_blob —
-      ⍝ proving the two callers cannot drift (the #20 lesson, applied here).
+      ⍝ bind localises ⎕DCT and ⎕FR for its OWN numeric branches but never
+      ⍝ ⎕CT; this pins that a shared, self-contained isbytes rejects
+      ⍝ the same near-integral value reached through bind, not just
+      ⍝ bind_blob directly — proving the two callers cannot drift.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v, s) VALUES (?, ?)'
       T.Eq 8 ({sqlite3.bind sh ((1 (1+1E¯15) 3) 'tag')} T.En 0)
@@ -292,10 +334,10 @@
       ⍝ survive later steps, not alias a buffer the next row overwrites) and
       ⍝ that a BLOB never gets confused with TEXT despite sharing a column.
       db←sqlite3.open ':memory:'
-      sqlite3.exec db 'CREATE TABLE m (v BLOB)'
-      sqlite3.exec db 'INSERT INTO m VALUES (x''00ff10''), (x''414243''), (NULL), (x'''')'
+      sqlite3.exec db 'CREATE TABLE m (v)'
+      sqlite3.exec db 'INSERT INTO m VALUES (x''00ff10''), (x''414243''), (NULL), (x''''), (''ABC'')'
       sh←sqlite3.prepare_v2 db 'SELECT v FROM m'
-      T.Eq (4 1⍴(0 255 16)(65 66 67)(⎕NULL)(⍬)) (sqlite3.table sh)
+      T.Eq (5 1⍴(0 255 16)(65 66 67)(⎕NULL)(⍬)('ABC')) (sqlite3.table sh)
       sqlite3.finalize sh
       sqlite3.close db
     ∇

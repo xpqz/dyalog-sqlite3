@@ -62,8 +62,10 @@ returns the contents as an APL array:
 ```
 
 `row` fetches the current row as a vector after a `step` that returns
-`SQLITE_ROW`, typed per column. SQL NULL comes back as `⎕NULL` — and so, for
-now, do BLOBs, which are not yet implemented on the read side either.
+`SQLITE_ROW`, typed per column. SQL NULL comes back as `⎕NULL`; BLOB comes
+back as a byte vector (see Binding parameters below) — NULL and an empty
+BLOB are indistinguishable from the value alone, so check the column's
+type if the difference matters.
 
 ## Binding parameters
 
@@ -96,13 +98,19 @@ marshalling would silently truncate them, so they are refused instead.
 statement (or none at all) is an error rather than a silent truncation to
 the first. Use `exec` to run multi-statement scripts.
 
-The value count must match the statement's parameter count, and values that
-have no sqlite3 mapping (nested arrays, numeric vectors — BLOBs are not yet
-implemented) are errors rather than silent NULLs. A refused `bind` binds
-nothing: every value is validated before any is bound, and bindings from an
-earlier `bind`/`reset` cycle survive the refusal. The typed functions
-`bind_text`, `bind_int`, `bind_int64`, `bind_double` and `bind_null`
-take an explicit 1-based parameter index.
+A BLOB is a numeric VECTOR, every element an integer 0…255 — never a
+scalar (a bare number is always INTEGER/REAL) and never a matrix. Unlike
+text, binding ONE blob as the sole value needs an explicit `⊂`:
+`bind sh (⊂bytevec)`, since an unenclosed vector already means "one int
+parameter per element" and that meaning does not change. Alongside other
+values no `⊂` is needed — `bind sh ('tag' bytevec)` binds the vector as
+one blob parameter at the second `?`. Values that have no sqlite3 mapping
+(numeric matrices, nested arrays) are errors rather than silent NULLs. A
+refused `bind` binds nothing: every value is validated before any is
+bound, and bindings from an earlier `bind`/`reset` cycle survive the
+refusal. The typed functions `bind_text`, `bind_int`, `bind_int64`,
+`bind_double`, `bind_blob` and `bind_null` take an explicit 1-based
+parameter index.
 
 ## Reusing a statement
 

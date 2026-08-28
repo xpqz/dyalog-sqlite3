@@ -148,6 +148,16 @@
       ⍝ https://www.sqlite.org/c3ref/bind_blob.html
       ⎕NA'I4 ',lib,'|sqlite3_bind_int64 P I4 I8'
 
+      ⍝ int sqlite3_bind_blob(sqlite3_stmt*,int,const void*,int,void(*)(void*))
+      ⍝ https://www.sqlite.org/c3ref/bind_blob.html
+      ⍝ Same SQLITE_TRANSIENT requirement as bind_text: Dyalog frees
+      ⍝ the marshalled buffer when the call returns.
+      ⎕NA'I4 ',lib,'|sqlite3_bind_blob P I4 <U1[] I4 I8'
+
+      ⍝ const void *sqlite3_column_blob(sqlite3_stmt*, int iCol)
+      ⍝ https://www.sqlite.org/c3ref/column_blob.html
+      ⎕NA'P ',lib,'|sqlite3_column_blob P I4'
+
       ⍝ int sqlite3_bind_null(sqlite3_stmt*, int)
       ⍝ https://www.sqlite.org/c3ref/bind_blob.html
       ⎕NA'I4 ',lib,'|sqlite3_bind_null P I4'
@@ -355,6 +365,24 @@
       :EndTrap
     ∇
 
+    ∇ r ← column_blob(sqlite3_stmt iCol);l;p
+      ⍝ Mirrors column_text: pointer first, then bytes — sqlite's
+      ⍝ documented safe ordering. NULL column and a zero-length blob are
+      ⍝ indistinguishable via pointer/length alone (both p=0, l=0); use
+      ⍝ column_type when it matters. No ⎕UCS decode — raw bytes, not text.
+      p ← sqlite3_column_blob sqlite3_stmt iCol
+      l ← sqlite3_column_bytes sqlite3_stmt iCol
+      :if (p=0)∨l=0
+          r ← ⍬
+      :else
+          ⍝ ⎕NA's >U1[] collapses a length-1 result to a SCALAR — ,  forces
+          ⍝ the vector every other length already gets, so a 1-byte blob
+          ⍝ round-trips through isblob/bind_blob instead of being silently
+          ⍝ un-rebindable.
+          r ← ,memcpy l p l
+      :endif
+    ∇
+
     ∇ r ← column_name(sqlite3_stmt iCol)
       r ← cstr sqlite3_column_name sqlite3_stmt iCol
     ∇
@@ -414,6 +442,30 @@
           l←len p
           r←'UTF-8'⎕UCS get l p l
       :endif
+    ∇
+
+    ∇ r←isblob val
+      ⍝ Shape/type test only — content validation is isbytes. A blob is
+      ⍝ always a vector, never a scalar: rank 0 numeric is already claimed
+      ⍝ by int/double dispatch. 11 is Boolean (bit-packed); <U1[] marshals
+      ⍝ it correctly and 0/1 is trivially in byte range.
+      r←(1=≢⍴val)∧(⎕DR val)∊83 163 323 645 1287 11
+    ∇
+
+    ∇ r←isbytes val;⎕CT;⎕FR
+      ⍝ Every element an integer 0…255. Two independent tolerances, BOTH
+      ⍝ dynamically scoped, BOTH localised here so correctness never depends
+      ⍝ on the caller: ⎕CT (default 1E¯14) governs ordinary F8 comparisons —
+      ⍝ ⎕DCT does NOT (verified live: 1+1E¯15 still compares equal to 1
+      ⍝ under ⎕DCT←0 alone). isblob's allowlist admits DECF (⎕FR←1287)
+      ⍝ values too, and bind_blob does not localise ⎕FR the way bind does
+      ⍝ for its own numeric branches — verified live: a DECF value
+      ⍝ (1+1E¯20) 2 3 bound through bind_blob directly stored 010203 with
+      ⍝ rc SQLITE_OK, silently dropping the fraction, while bind's
+      ⍝ ⎕FR-localised dispatcher correctly refused the identical value.
+      ⎕CT←0
+      ⎕FR←1287
+      r←∧/(val=⌊val)∧(0≤val)∧val≤255
     ∇
 
     ∇ r←istext val
@@ -481,13 +533,28 @@
       (sqlite3_db_handle sqlite3_stmt) errdb r
     ∇
 
+    ∇ {r}←bind_blob(sqlite3_stmt iCol val)
+      chkidx sqlite3_stmt iCol
+      :if ~isblob val
+          'blob must be a numeric vector'⎕SIGNAL 8
+      :endif
+      :if ~isbytes val
+          'blob elements must be integers 0…255'⎕SIGNAL 8
+      :endif
+      r←sqlite3_bind_blob sqlite3_stmt iCol val (≢val) SQLITE_TRANSIENT
+      (sqlite3_db_handle sqlite3_stmt) errdb r
+    ∇
+
     ∇ {r}←bind(sqlite3_stmt vals);codes;col;n;val;⎕DCT;⎕FR;⎕IO
       ⍝ Bind one value per statement parameter (sqlite3_bind_parameter_count,
       ⍝ i.e. the largest parameter index), dispatched on type. A simple char
-      ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed. Values
-      ⍝ bind cannot represent — numeric arrays (blobs are not implemented),
-      ⍝ nested values other than ⎕NULL — are caller faults, never a silent
-      ⍝ NULL. ⎕IO←1 because parameter indices are.
+      ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed; a
+      ⍝ numeric VECTOR is one blob value, and — unlike text — needs an
+      ⍝ explicit ⊂ to be the SOLE value (bind sh (1 2 3) unenclosed still
+      ⍝ means three int parameters, unchanged). Values bind cannot
+      ⍝ represent — numeric matrices, nested values other than ⎕NULL — are
+      ⍝ caller faults, never a silent NULL. ⎕IO←1 because parameter indices
+      ⍝ are.
       ⎕IO←1
       ⍝ ⎕FR is NAMESPACE-scoped: a caller's local ⎕FR←1287 never reaches this
       ⍝ function, and under the default 645 the range analysis coerces DECF
@@ -518,6 +585,11 @@
           :elseif istext val
               ('parameter ',(⍕col),': text') chknul val
               codes,←1
+          :elseif isblob val
+              :if ~isbytes val
+                  ('parameter ',(⍕col),': blob elements must be integers 0…255')⎕SIGNAL 8
+              :endif
+              codes,←4
           :elseif 0≠≢⍴val
               ('parameter ',(⍕col),': array values are not supported')⎕SIGNAL 8
           :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF — decimal float
@@ -546,6 +618,8 @@
               r,←bind_int64 sqlite3_stmt col val
           :case 3
               r,←bind_double sqlite3_stmt col val
+          :case 4
+              r,←bind_blob sqlite3_stmt col val
           :else
               ('parameter ',(⍕col),': internal dispatch error')⎕SIGNAL 11
           :endselect
@@ -566,8 +640,10 @@
               r ,← ⊂column_text sqlite3_stmt col
           :case SQLITE_NULL
               r ,← ⊂⎕NULL
-          :else ⍝ TODO: SQLITE_BLOB should not be NULL
-              r ,← ⊂⎕NULL
+          :case SQLITE_BLOB
+              r ,← ⊂column_blob sqlite3_stmt col
+          :else
+              ('column ',(⍕col),': unknown sqlite3 column type ',⍕type)⎕SIGNAL 11
           :endselect
       :endfor
     ∇
