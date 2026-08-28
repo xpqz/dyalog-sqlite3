@@ -283,6 +283,28 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_stmt_readonly_true_for_select;db;sh
+      ⍝ A SELECT cannot modify the database. sqlite3's own contract is
+      ⍝ "true (non-zero)", not specifically 1 — same hedge as
+      ⍝ Test_threadsafe — so this checks non-zero, not exact equality.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t'
+      T.Ok 'stmt_readonly is truthy for SELECT' (0≠sqlite3.stmt_readonly sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_stmt_readonly_false_for_insert;db;sh
+      ⍝ Paired with the SELECT case: a stub hardcoding constant-truthy or
+      ⍝ constant-zero fails one of the two. False is unambiguously 0 —
+      ⍝ no hedge needed on this side.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO t (i) VALUES (99)'
+      T.Eq 0 (sqlite3.stmt_readonly sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_column_count_takes_a_scalar_handle;db;sh
       ⍝ Every other entry point accepts a bare handle; column_count must too.
       db←Fixture
@@ -374,8 +396,8 @@
       ⍝ The other half of the contract: a result that IS the requested value
       ⍝ displays. Without this pin, shy-ifying table or column_text — which
       ⍝ blanks every README transcript that shows output — passes the suite.
-      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index' 'column_decltype'
-      T.Ok 'non-shy set is non-trivial' (12=≢fns)
+      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index' 'column_decltype' 'stmt_readonly'
+      T.Ok 'non-shy set is non-trivial' (13=≢fns)
       :for fn :in fns
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
