@@ -145,6 +145,10 @@
       ⍝ https://www.sqlite.org/c3ref/busy_timeout.html
       ⎕NA'I4 ',lib,'|sqlite3_busy_timeout P I4'
 
+      ⍝ int sqlite3_extended_result_codes(sqlite3*, int onoff)
+      ⍝ https://www.sqlite.org/c3ref/extended_result_codes.html
+      ⎕NA'I4 ',lib,'|sqlite3_extended_result_codes P I4'
+
       ⍝ const char *sqlite3_errmsg(sqlite3*)
       ⍝ https://www.sqlite.org/c3ref/errcode.html
       ⍝ Owned by sqlite3, do not free; copy before the next call on the db.
@@ -487,6 +491,11 @@
     ∇ {r}←busy_timeout(db ms)
       ⍝ Always returns SQLITE_OK — no caller ever needs the rc.
       r←sqlite3_busy_timeout db ms
+    ∇
+
+    ∇ {r}←extended_result_codes(db onoff)
+      ⍝ Always returns SQLITE_OK — no caller ever needs the rc.
+      r←sqlite3_extended_result_codes db onoff
     ∇
 
     ∇ r←cstr p;l
