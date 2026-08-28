@@ -251,6 +251,38 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_column_decltype_returns_declared_type;db;sh
+      ⍝ Three distinct declared types in one statement: a hardcoded or
+      ⍝ single-type stub fails at least two of three.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, r, s FROM t'
+      T.Eq 'INTEGER' (sqlite3.column_decltype sh 0)
+      T.Eq 'REAL' (sqlite3.column_decltype sh 1)
+      T.Eq 'TEXT' (sqlite3.column_decltype sh 2)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_decltype_computed_column_is_empty;db;sh
+      ⍝ decltype answers NULL for an expression with no declared type.
+      ⍝ column_type (runtime) would call this 'integer' — decltype must
+      ⍝ not be confused with it.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i+1 FROM t'
+      T.Eq '' (sqlite3.column_decltype sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_decltype_out_of_range_is_empty;db;sh
+      ⍝ Same no-validation, NULL-safe contract as column_name.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t'
+      T.Eq '' (sqlite3.column_decltype sh 99)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_column_count_takes_a_scalar_handle;db;sh
       ⍝ Every other entry point accepts a bare handle; column_count must too.
       db←Fixture
@@ -342,8 +374,8 @@
       ⍝ The other half of the contract: a result that IS the requested value
       ⍝ displays. Without this pin, shy-ifying table or column_text — which
       ⍝ blanks every README transcript that shows output — passes the suite.
-      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index'
-      T.Ok 'non-shy set is non-trivial' (11=≢fns)
+      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index' 'column_decltype'
+      T.Ok 'non-shy set is non-trivial' (12=≢fns)
       :for fn :in fns
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
