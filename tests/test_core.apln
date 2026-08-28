@@ -260,6 +260,41 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_data_count_zero_before_first_step;db;sh
+      ⍝ column_count is schema-level (columns the SELECT declares) and is
+      ⍝ available before ever stepping; data_count is row-level and is 0
+      ⍝ until a row exists — the exact contrast this wrapper exists for.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1, 2, 3'
+      T.Eq 3 (sqlite3.column_count sh)
+      T.Eq 0 (sqlite3.data_count sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_data_count_matches_column_count_on_a_row;db;sh
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1, 2, 3'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 3 (sqlite3.data_count sh)
+      T.Eq 3 (sqlite3.column_count sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_data_count_zero_after_done;db;sh
+      ⍝ Exhausting the result set clears the current row; column_count is
+      ⍝ unaffected (still schema-level) but data_count returns to 0.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1, 2, 3'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      T.Eq 0 (sqlite3.data_count sh)
+      T.Eq 3 (sqlite3.column_count sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_column_type;db;sh
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i, r, s, n FROM t WHERE i = 1'
@@ -307,8 +342,8 @@
       ⍝ The other half of the contract: a result that IS the requested value
       ⍝ displays. Without this pin, shy-ifying table or column_text — which
       ⍝ blanks every README transcript that shows output — passes the suite.
-      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes'
-      T.Ok 'non-shy set is non-trivial' (7=≢fns)
+      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count'
+      T.Ok 'non-shy set is non-trivial' (8=≢fns)
       :for fn :in fns
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
