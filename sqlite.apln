@@ -75,6 +75,10 @@
       ⍝ https://www.sqlite.org/c3ref/data_count.html
       ⎕NA'I4 ',lib,'|sqlite3_data_count P'
 
+      ⍝ int sqlite3_stmt_readonly(sqlite3_stmt *pStmt)
+      ⍝ https://www.sqlite.org/c3ref/stmt_readonly.html
+      ⎕NA'I4 ',lib,'|sqlite3_stmt_readonly P'
+
       ⍝ const unsigned char *sqlite3_column_text(sqlite3_stmt*, int iCol)
       ⍝ https://www.sqlite.org/c3ref/column_blob.html
       ⎕NA'P ',lib,'|sqlite3_column_text P I4'
@@ -373,6 +377,10 @@
 
     ∇ r←data_count sqlite3_stmt
       r←sqlite3_data_count sqlite3_stmt
+    ∇
+
+    ∇ r←stmt_readonly sqlite3_stmt
+      r←sqlite3_stmt_readonly sqlite3_stmt
     ∇
 
     ∇ r ← column_bytes(sqlite3_stmt iCol)
