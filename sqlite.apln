@@ -99,6 +99,10 @@
       ⍝ https://www.sqlite.org/c3ref/column_name.html
       ⎕NA'P ',lib,'|sqlite3_column_name P I4'
 
+      ⍝ const char *sqlite3_column_decltype(sqlite3_stmt*, int N)
+      ⍝ https://www.sqlite.org/c3ref/column_decltype.html
+      ⎕NA'P ',lib,'|sqlite3_column_decltype P I4'
+
       ⍝ int sqlite3_column_type(sqlite3_stmt*, int iCol)
       ⍝ https://www.sqlite.org/c3ref/column_blob.html
       ⎕NA'I4 ',lib,'|sqlite3_column_type P I4'
@@ -413,6 +417,10 @@
 
     ∇ r ← column_name(sqlite3_stmt iCol)
       r ← cstr sqlite3_column_name sqlite3_stmt iCol
+    ∇
+
+    ∇ r←column_decltype(sqlite3_stmt iCol)
+      r←cstr sqlite3_column_decltype sqlite3_stmt iCol
     ∇
 
     ∇ r ← column_type(sqlite3_stmt iCol)
