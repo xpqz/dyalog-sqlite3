@@ -96,6 +96,26 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_bind_int_errmsg_names_the_fault;db;msg;sh
+      ⍝ #10: bind_* now reaches the db's errmsg through sqlite3_db_handle,
+      ⍝ not just the bare rcsym. MISUSE on a completed statement is the
+      ⍝ reachable case (chkidx and chknul already cover the caller faults).
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE i = ?'
+      T.Eq sqlite3.SQLITE_OK (sqlite3.bind_int sh 1 1)
+      {}sqlite3.table sh
+      msg←''
+      :Trap 11
+          sqlite3.bind_int sh 1 2
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'rcsym half survives' (∨/'SQLITE_MISUSE'⍷msg)
+      T.Ok 'errmsg half explains' (∨/'bad parameter or other API misuse'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_zero_index_signals;db;sh
       ⍝ SQL parameter indices are 1-based even in C. sqlite3 answers 0 with a
       ⍝ quiet SQLITE_RANGE, so the wrappers must refuse it as a caller fault.

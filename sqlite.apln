@@ -121,6 +121,15 @@
       ⍝ https://www.sqlite.org/c3ref/last_insert_rowid.html
       ⎕NA'I8 ',lib,'|sqlite3_last_insert_rowid P'
 
+      ⍝ const char *sqlite3_errmsg(sqlite3*)
+      ⍝ https://www.sqlite.org/c3ref/errcode.html
+      ⍝ Owned by sqlite3, do not free; copy before the next call on the db.
+      ⎕NA'P ',lib,'|sqlite3_errmsg P'
+
+      ⍝ sqlite3 *sqlite3_db_handle(sqlite3_stmt*)
+      ⍝ https://www.sqlite.org/c3ref/db_handle.html
+      ⎕NA'P ',lib,'|sqlite3_db_handle P'
+
       ⍝ int sqlite3_bind_text(sqlite3_stmt*, int, const char*, int, void(*)(void*))
       ⍝ https://www.sqlite.org/c3ref/bind_blob.html
       ⍝ The destructor argument is declared I8, not P: it must carry the
@@ -173,6 +182,24 @@
       :endif
     ∇
 
+    ∇ r←sqlmsg(rc msg)
+      ⍝ THE message shape for every sqlite3 fault: 'Sqlite3 error: SYM' or
+      ⍝ 'Sqlite3 error: SYM: errmsg text'. rcsym comes FIRST — errmsg reports
+      ⍝ the db's most recent error, so a stale or absent string must never be
+      ⍝ the entire diagnostic.
+      r←'Sqlite3 error: ',rcsym rc
+      :if 0≠≢msg
+          r←r,': ',msg
+      :endif
+    ∇
+
+    ∇ db errdb rc
+      ⍝ errch with the db's own explanation, reached through the live handle.
+      :if rc ≠ SQLITE_OK
+          (sqlmsg rc (cstr sqlite3_errmsg db))⎕SIGNAL 11
+      :endif
+    ∇
+
     ∇ errch rc
       ⍝ Check an API-function's return code, raise an error if not SQLITE_OK
       :if rc ≠ SQLITE_OK
@@ -209,15 +236,26 @@
       r ← sqlite3_threadsafe
     ∇
 
-    ∇ r ← open filename;err
+    ∇ r ← open filename;err;msg
       'filename' chknul filename
       (err r) ← sqlite3_open filename 1
-      errch err
+      :if err ≠ SQLITE_OK
+          ⍝ A failed open still returns a live handle whose errmsg explains
+          ⍝ the failure; read it, close the handle (otherwise it leaks —
+          ⍝ unobservable from APL but real — since the caller never sees it),
+          ⍝ then signal. Can't route through errdb: the handle must close
+          ⍝ BEFORE the signal, not after.
+          msg ← cstr sqlite3_errmsg r
+          {}sqlite3_close r
+          (sqlmsg err msg)⎕SIGNAL 11
+      :endif
     ∇
 
     ∇ close db;err
+      ⍝ BUSY means the db did NOT close; errmsg (still readable — the handle
+      ⍝ survives a failed close) says why.
       err ← sqlite3_close db
-      errch err
+      db errdb err
     ∇
 
     ∇ r ← prepare_v2(db zSql);_;err;l;probe;tail
@@ -227,7 +265,7 @@
       ⍝ both are refused here. exec runs multi-statement scripts.
       'SQL' chknul zSql
       (err r _) ← sqlite3_prepare_v2 db zSql ¯1 1 1
-      errch err
+      db errdb err
       :if r = 0
           'no SQL statement in input'⎕SIGNAL 8
       :endif
@@ -254,13 +292,23 @@
           :elseif err ≠ SQLITE_OK
               ⍝ BUSY, LOCKED, …: an environment fault, not a second statement.
               _ ← sqlite3_finalize r
-              errch err
+              db errdb err
           :endif
       :endif
     ∇
 
     ∇ r ← step sqlite3_stmt
+      ⍝ OK/ROW/DONE are information and are returned; any other rc is a
+      ⍝ first-hand error no other call reports (finalize and reset merely
+      ⍝ repeat it) and signals, with errmsg reached through the statement's
+      ⍝ own db handle.
+      ⍝ sqlite3_step never actually returns SQLITE_OK (only ROW, DONE, or an
+      ⍝ error code) — the allowlist names only what is real, so table's
+      ⍝ residual check has exactly one live case to guard.
       r ← sqlite3_step sqlite3_stmt
+      :if ~r∊SQLITE_ROW SQLITE_DONE
+          (sqlite3_db_handle sqlite3_stmt) errdb r
+      :endif
     ∇
 
     ∇ r ← column_text(sqlite3_stmt iCol);l;p
@@ -294,7 +342,17 @@
     ∇
 
     ∇ r ← column_double(sqlite3_stmt iCol)
-      r ← sqlite3_column_double sqlite3_stmt iCol
+      ⍝ SQLite REAL holds ±Inf; Dyalog's conversion of the F8 result refuses
+      ⍝ it with a bare DOMAIN ERROR. That conversion has exactly one cause —
+      ⍝ NaN is unreachable through SQLite's REAL storage — so every trapped
+      ⍝ fault here IS non-finite; no confirmation read is needed or possible
+      ⍝ (a non-Inf cause would fault column_text identically, before this
+      ⍝ handler could ever compare the two).
+      :Trap 11
+          r ← sqlite3_column_double sqlite3_stmt iCol
+      :Else
+          'Sqlite3 error: non-finite REAL value (read it with CAST(x AS TEXT))'⎕SIGNAL 11
+      :EndTrap
     ∇
 
     ∇ r ← column_name(sqlite3_stmt iCol)
@@ -328,21 +386,17 @@
       r ← sqlite3_finalize sqlite3_stmt
     ∇
 
-    ∇ exec(db sql);errmsg;msg;rc
+    ∇ exec(db sql);errmsg;rc
       ⍝ The last argument (the returned error message string) must be freed.
       ⍝ Note: we can't use the callback feature without writing C.
       'SQL' chknul sql
       (rc errmsg) ← sqlite3_exec db sql 0 0 1
       :if rc ≠ 0
           ⍝ errmsg is NULL when sqlite3 bails before writing it (e.g. MISUSE
-          ⍝ on a closed handle) — cstr keeps that from being a segfault, and
-          ⍝ the rc symbol keeps the message from being empty.
+          ⍝ on a closed handle) — cstr keeps that from being a segfault.
           msg ← cstr errmsg
           sqlite3_free errmsg
-          :if 0 = ≢msg
-              msg ← rcsym rc
-          :endif
-          ('Sqlite3 error: ',msg)⎕SIGNAL 11
+          (sqlmsg rc msg)⎕SIGNAL 11
       :endif
     ∇
 
@@ -399,27 +453,32 @@
           'text must be a character scalar or vector'⎕SIGNAL 8
       :endif
       'text' chknul val
-      errch r←sqlite3_bind_text sqlite3_stmt iCol val ¯1 SQLITE_TRANSIENT
+      r←sqlite3_bind_text sqlite3_stmt iCol val ¯1 SQLITE_TRANSIENT
+      (sqlite3_db_handle sqlite3_stmt) errdb r
     ∇
 
     ∇ {r}←bind_int(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
-      errch r←sqlite3_bind_int sqlite3_stmt iCol val
+      r←sqlite3_bind_int sqlite3_stmt iCol val
+      (sqlite3_db_handle sqlite3_stmt) errdb r
     ∇
 
     ∇ {r}←bind_int64(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
-      errch r←sqlite3_bind_int64 sqlite3_stmt iCol val
+      r←sqlite3_bind_int64 sqlite3_stmt iCol val
+      (sqlite3_db_handle sqlite3_stmt) errdb r
     ∇
 
     ∇ {r}←bind_double(sqlite3_stmt iCol val)
       chkidx sqlite3_stmt iCol
-      errch r←sqlite3_bind_double sqlite3_stmt iCol val
+      r←sqlite3_bind_double sqlite3_stmt iCol val
+      (sqlite3_db_handle sqlite3_stmt) errdb r
     ∇
 
     ∇ {r}←bind_null(sqlite3_stmt iCol)
       chkidx sqlite3_stmt iCol
-      errch r←sqlite3_bind_null sqlite3_stmt iCol
+      r←sqlite3_bind_null sqlite3_stmt iCol
+      (sqlite3_db_handle sqlite3_stmt) errdb r
     ∇
 
     ∇ {r}←bind(sqlite3_stmt vals);codes;col;n;val;⎕DCT;⎕FR;⎕IO
@@ -513,15 +572,14 @@
       :endfor
     ∇
 
-    ∇ r←table sqlite3_stmt;rc
-      ⍝ Consume the rows returned by sqlite3_stmt and return as an APL array
+    ∇ r←table sqlite3_stmt
+      ⍝ Consume the rows returned by sqlite3_stmt and return as an APL array.
+      ⍝ step (the wrapper) signals every non-ROW/DONE rc itself, message
+      ⍝ included, so the loop can only end at DONE — nothing left to check.
       r ← ⍬
-      :while SQLITE_ROW = rc ← sqlite3_step sqlite3_stmt
+      :while SQLITE_ROW = step sqlite3_stmt
           r ,← ⊂row sqlite3_stmt
       :endwhile
-      :if rc ≠ SQLITE_DONE
-          ('Sqlite3 error: ',rcsym rc)⎕SIGNAL 11
-      :endif
       r ← ↑r
     ∇
 

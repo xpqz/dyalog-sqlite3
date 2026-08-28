@@ -488,6 +488,27 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_exec_and_prepare_error_shapes_match;db;msg1;msg2
+      ⍝ #10's stated model: exec and prepare_v2 must produce the SAME
+      ⍝ 'Sqlite3 error: SYM: errmsg' shape for the identical fault, via the
+      ⍝ shared sqlmsg builder — not two independently hand-written strings.
+      db←sqlite3.open ':memory:'
+      msg1←'' ⋄ msg2←''
+      :Trap 11
+          {}sqlite3.exec db 'SELECT * FROM nope'
+      :Else
+          msg1←⎕DMX.EM
+      :EndTrap
+      :Trap 11
+          {}sqlite3.prepare_v2 db 'SELECT * FROM nope'
+      :Else
+          msg2←⎕DMX.EM
+      :EndTrap
+      T.Ok 'both signalled' (0≠(≢msg1)×≢msg2)
+      T.Eq msg1 msg2
+      sqlite3.close db
+    ∇
+
     ∇ Test_exec_error_message_names_the_fault;db;msg
       ⍝ The point of routing sqlite3's errmsg through ⎕SIGNAL is that the APL
       ⍝ caller sees what sqlite3 objected to.

@@ -55,7 +55,16 @@
     ∇ r←Brief v
       ⍝ ⍕ of a matrix is a matrix; ravel before catenating, or the message
       ⍝ construction itself raises LENGTH ERROR.
+      ⍝
+      ⍝ Control characters are shown as ⌷ rather than emitted raw: the VS
+      ⍝ Code eval protocol is NUL-TERMINATED, so a ⎕UCS 0 in a failure
+      ⍝ message truncates the reply at that byte — the client loses the rest
+      ⍝ INCLUDING the TESTS-RESULT sentinel, then closes its socket while
+      ⍝ the interpreter is still running, which desynchronises the server.
+      ⍝ This suite tests NUL handling, so its messages carry NULs by
+      ⍝ construction.
       r←,⍕v
+      ((r∊⎕UCS ⍳32)/r)←'⌷'    ⍝ ⎕IO←0: ⍳32 is 0…31, all C0 control codes
       r←'⟨',((60⌊≢r)↑r),'⟩'
     ∇
 

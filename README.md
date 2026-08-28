@@ -141,9 +141,11 @@ ERROR rather than truncating silently. A SQL NULL reads back from
 Functions whose result is a status code — `bind` and the `bind_*`
 family, `finalize`, `reset`, `clear_bindings` — return it shyly: a bare
 call prints nothing, and callers who want the code assign it or prefix
-with `⊢`. `step`'s result is information (`SQLITE_ROW`/`SQLITE_DONE`, or
-a first-hand error code nothing else reports), so it displays; assign it
-as the examples do.
+with `⊢`. `step` returns `SQLITE_ROW`/`SQLITE_DONE` (displayed; assign it
+as the examples do) and signals any error rc — a first-hand fault nothing
+else reports — with sqlite3's own explanation in the message. A REAL
+column holding `±Inf` cannot become an APL number; the error names it,
+and `CAST(x AS TEXT)` reads it.
 
 ## NOTE: THIS IS C!
 
