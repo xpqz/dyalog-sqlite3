@@ -588,4 +588,89 @@
       sqlite3.close db
     ∇
 
+    ⍝ ─── parameter name/index discovery ─────────────────────────────────────
+
+    ∇ Test_bind_parameter_name_returns_sigil_and_name;db;sh
+      ⍝ The name INCLUDES its sigil (: @ $) — the same string a caller
+      ⍝ writes in SQL and passes back into bind_parameter_index. One
+      ⍝ statement mixes all three sigils plus an anonymous ? so a
+      ⍝ hardcoded or one-sigil implementation cannot pass by accident.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
+      T.Eq ':a' (sqlite3.bind_parameter_name sh 1)
+      T.Eq '@b' (sqlite3.bind_parameter_name sh 3)
+      T.Eq '$c' (sqlite3.bind_parameter_name sh 4)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_parameter_name_anonymous_is_empty;db;sh
+      ⍝ A bare ? has an index but no name — NULL from sqlite3, empty
+      ⍝ through cstr. Distinguishes a real wrapper from one that echoes
+      ⍝ back "?" or invents a placeholder name.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
+      T.Eq '' (sqlite3.bind_parameter_name sh 2)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_parameter_name_out_of_range_is_empty;db;sh
+      ⍝ Same no-validation contract as column_name: sqlite3 answers NULL
+      ⍝ for an out-of-range index, including 0 — cstr turns that into ''.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
+      T.Eq '' (sqlite3.bind_parameter_name sh 0)
+      T.Eq '' (sqlite3.bind_parameter_name sh 99)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_parameter_index_finds_named_parameter;db;sh
+      ⍝ Name round-trips to the same 1-based index bind_text/bind_int/etc
+      ⍝ already use. Three distinct names at three distinct indices: a
+      ⍝ hardcoded return value fails at least two of three.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
+      T.Eq 1 (sqlite3.bind_parameter_index sh ':a')
+      T.Eq 3 (sqlite3.bind_parameter_index sh '@b')
+      T.Eq 4 (sqlite3.bind_parameter_index sh '$c')
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_parameter_index_missing_name_is_zero;db;sh
+      ⍝ sqlite3's own not-found sentinel is 0 — data, not a caller fault
+      ⍝ (unlike chkidx's 1…n refusal for the numeric bind_* family).
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
+      T.Eq 0 (sqlite3.bind_parameter_index sh ':zzz')
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_parameter_index_rejects_embedded_nul;db;sh
+      ⍝ Same <0UTF8[] truncation trap as prepare_v2/bind_text/
+      ⍝ compileoption_used. Verified live before this guard existed:
+      ⍝ unguarded, ':a',NUL,'zzz' silently matches parameter 1 instead of
+      ⍝ failing loudly.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
+      T.Eq 8 ({sqlite3.bind_parameter_index sh (':a',(⎕UCS 0),'zzz')} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_parameter_count_is_highest_index;db;sh
+      ⍝ Exposes the same sqlite3_bind_parameter_count chkidx/bind already
+      ⍝ use internally. The statement selects ONE column but has FOUR
+      ⍝ parameters, so a wrapper wired to column_count instead cannot pass
+      ⍝ by coincidence.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
+      T.Eq 4 (sqlite3.bind_parameter_count sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
 :EndNamespace

@@ -342,8 +342,8 @@
       ⍝ The other half of the contract: a result that IS the requested value
       ⍝ displays. Without this pin, shy-ifying table or column_text — which
       ⍝ blanks every README transcript that shows output — passes the suite.
-      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count'
-      T.Ok 'non-shy set is non-trivial' (8=≢fns)
+      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index'
+      T.Ok 'non-shy set is non-trivial' (11=≢fns)
       :for fn :in fns
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
