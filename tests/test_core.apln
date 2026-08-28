@@ -307,8 +307,8 @@
       ⍝ The other half of the contract: a result that IS the requested value
       ⍝ displays. Without this pin, shy-ifying table or column_text — which
       ⍝ blanks every README transcript that shows output — passes the suite.
-      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid'
-      T.Ok 'non-shy set is non-trivial' (5=≢fns)
+      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes'
+      T.Ok 'non-shy set is non-trivial' (7=≢fns)
       :for fn :in fns
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
@@ -336,6 +336,45 @@
       T.Eq 1 (sqlite3.last_insert_rowid db)
       sqlite3.exec db 'INSERT INTO t (s) VALUES (''b'')'
       T.Eq 2 (sqlite3.last_insert_rowid db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_changes_counts_last_statement;db
+      ⍝ One INSERT of three rows, then an UPDATE and a DELETE each touching a
+      ⍝ different count — changes must track the MOST RECENT statement only,
+      ⍝ so three distinct non-equal values discriminate a hardcoded answer.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1), (2), (3)'
+      T.Eq 3 (sqlite3.changes db)
+      sqlite3.exec db 'UPDATE t SET i = i + 10 WHERE i > 1'
+      T.Eq 2 (sqlite3.changes db)
+      sqlite3.exec db 'DELETE FROM t WHERE i = 1'
+      T.Eq 1 (sqlite3.changes db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_changes_zero_when_nothing_matches;db
+      ⍝ A wrapper that always answers non-zero, or repeats an earlier call's
+      ⍝ count, is caught by a statement that touches no rows at all.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1)'
+      sqlite3.exec db 'UPDATE t SET i = 99 WHERE i = 999'
+      T.Eq 0 (sqlite3.changes db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_total_changes_differs_from_changes;db
+      ⍝ The distinguishing behaviour from changes: cumulative across the
+      ⍝ connection's lifetime, not just the last statement. A copy-paste
+      ⍝ binding of one onto the other cannot pass both assertions at once.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1)'
+      sqlite3.exec db 'INSERT INTO t VALUES (2)'
+      T.Eq 1 (sqlite3.changes db)
+      T.Eq 2 (sqlite3.total_changes db)
       sqlite3.close db
     ∇
 
