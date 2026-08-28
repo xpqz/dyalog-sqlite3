@@ -147,11 +147,12 @@ ERROR rather than truncating silently. A SQL NULL reads back from
 ## Status results
 
 Functions whose result is a status code — `bind` and the `bind_*`
-family, `finalize`, `reset`, `clear_bindings` — return it shyly: a bare
-call prints nothing, and callers who want the code assign it or prefix
-with `⊢`. `step` returns `SQLITE_ROW`/`SQLITE_DONE` (displayed; assign it
-as the examples do) and signals any error rc — a first-hand fault nothing
-else reports — with sqlite3's own explanation in the message. A REAL
+family, `finalize`, `reset`, `clear_bindings`, `busy_timeout` — return
+it shyly: a bare call prints nothing, and callers who want the code
+assign it or prefix with `⊢`. `step` returns `SQLITE_ROW`/`SQLITE_DONE`
+(displayed; assign it as the examples do) and signals any error rc — a
+first-hand fault nothing else reports — with sqlite3's own explanation
+in the message. A REAL
 column holding `±Inf` cannot become an APL number; the error names it,
 and `CAST(x AS TEXT)` reads it.
 

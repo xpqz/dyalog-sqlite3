@@ -129,6 +129,10 @@
       ⍝ https://www.sqlite.org/c3ref/total_changes.html
       ⎕NA'I4 ',lib,'|sqlite3_total_changes P'
 
+      ⍝ int sqlite3_busy_timeout(sqlite3*, int ms)
+      ⍝ https://www.sqlite.org/c3ref/busy_timeout.html
+      ⎕NA'I4 ',lib,'|sqlite3_busy_timeout P I4'
+
       ⍝ const char *sqlite3_errmsg(sqlite3*)
       ⍝ https://www.sqlite.org/c3ref/errcode.html
       ⍝ Owned by sqlite3, do not free; copy before the next call on the db.
@@ -446,6 +450,11 @@
 
     ∇ r←total_changes db
       r←sqlite3_total_changes db
+    ∇
+
+    ∇ {r}←busy_timeout(db ms)
+      ⍝ Always returns SQLITE_OK — no caller ever needs the rc.
+      r←sqlite3_busy_timeout db ms
     ∇
 
     ∇ r←cstr p;l
