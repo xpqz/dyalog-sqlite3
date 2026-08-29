@@ -16,6 +16,9 @@
     sqlite_rc_syms ← 'SQLITE_OK' 'SQLITE_ERROR' 'SQLITE_INTERNAL' 'SQLITE_PERM' 'SQLITE_ABORT' 'SQLITE_BUSY' 'SQLITE_LOCKED' 'SQLITE_NOMEM' 'SQLITE_READONLY' 'SQLITE_INTERRUPT' 'SQLITE_IOERR' 'SQLITE_CORRUPT' 'SQLITE_NOTFOUND' 'SQLITE_FULL' 'SQLITE_CANTOPEN' 'SQLITE_PROTOCOL' 'SQLITE_EMPTY' 'SQLITE_SCHEMA' 'SQLITE_TOOBIG' 'SQLITE_CONSTRAINT' 'SQLITE_MISMATCH' 'SQLITE_MISUSE' 'SQLITE_NOLFS' 'SQLITE_AUTH' 'SQLITE_FORMAT' 'SQLITE_RANGE' 'SQLITE_NOTADB' 'SQLITE_NOTICE' 'SQLITE_WARNING' 'SQLITE_ROW' 'SQLITE_DONE'
     sqlite_rc ← (SQLITE_OK SQLITE_ERROR SQLITE_INTERNAL SQLITE_PERM SQLITE_ABORT SQLITE_BUSY SQLITE_LOCKED SQLITE_NOMEM SQLITE_READONLY SQLITE_INTERRUPT SQLITE_IOERR SQLITE_CORRUPT SQLITE_NOTFOUND SQLITE_FULL SQLITE_CANTOPEN SQLITE_PROTOCOL SQLITE_EMPTY SQLITE_SCHEMA SQLITE_TOOBIG SQLITE_CONSTRAINT SQLITE_MISMATCH SQLITE_MISUSE SQLITE_NOLFS SQLITE_AUTH SQLITE_FORMAT SQLITE_RANGE SQLITE_NOTADB SQLITE_NOTICE SQLITE_WARNING SQLITE_ROW SQLITE_DONE) ← (⍳29),100,101
 
+    ⍝ Runtime limit categories; see https://www.sqlite.org/c3ref/c_limit_attached.html
+    (SQLITE_LIMIT_LENGTH SQLITE_LIMIT_SQL_LENGTH SQLITE_LIMIT_COLUMN SQLITE_LIMIT_EXPR_DEPTH SQLITE_LIMIT_COMPOUND_SELECT SQLITE_LIMIT_VDBE_OP SQLITE_LIMIT_FUNCTION_ARG SQLITE_LIMIT_ATTACHED SQLITE_LIMIT_LIKE_PATTERN_LENGTH SQLITE_LIMIT_VARIABLE_NUMBER SQLITE_LIMIT_TRIGGER_DEPTH SQLITE_LIMIT_WORKER_THREADS SQLITE_LIMIT_PARSER_DEPTH) ← ⍳13
+
     dyalib ← 'dyalog64.dylib'
     'get'⎕NA dyalib,'|STRNCPY >U1[] P U4'
     'memcpy'⎕NA dyalib,'|MEMCPY >U1[] P U4'
@@ -148,6 +151,10 @@
       ⍝ int sqlite3_extended_result_codes(sqlite3*, int onoff)
       ⍝ https://www.sqlite.org/c3ref/extended_result_codes.html
       ⎕NA'I4 ',lib,'|sqlite3_extended_result_codes P I4'
+
+      ⍝ int sqlite3_limit(sqlite3*, int id, int newVal)
+      ⍝ https://www.sqlite.org/c3ref/limit.html
+      ⎕NA'I4 ',lib,'|sqlite3_limit P I4 I4'
 
       ⍝ const char *sqlite3_errmsg(sqlite3*)
       ⍝ https://www.sqlite.org/c3ref/errcode.html
@@ -496,6 +503,10 @@
     ∇ {r}←extended_result_codes(db onoff)
       ⍝ Always returns SQLITE_OK — no caller ever needs the rc.
       r←sqlite3_extended_result_codes db onoff
+    ∇
+
+    ∇ r←limit(db id newVal)
+      r←sqlite3_limit db id newVal
     ∇
 
     ∇ r←cstr p;l
