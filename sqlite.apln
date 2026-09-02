@@ -530,13 +530,19 @@
     ∇
 
     ∇ {r}←busy_timeout(db ms)
-      ⍝ Returns SQLITE_OK for any ms on a live handle, so the rc is shy.
+      ⍝ SQLITE_OK for any ms on a live handle, so the result is shy. A
+      ⍝ handle sqlite3 rejects answers SQLITE_MISUSE instead, which is a
+      ⍝ first-hand error nothing else reports and so goes through errdb
+      ⍝ (coderules 3), exactly as the bind_* family's rcs do.
       r←sqlite3_busy_timeout db ms
+      db errdb r
     ∇
 
     ∇ {r}←extended_result_codes(db onoff)
-      ⍝ Returns SQLITE_OK on a live handle, so the rc is shy.
+      ⍝ Same contract as busy_timeout: shy on a live handle, and the
+      ⍝ SQLITE_MISUSE from a rejected handle is not swallowed.
       r←sqlite3_extended_result_codes db onoff
+      db errdb r
     ∇
 
     ∇ r←limit(db id newVal)
