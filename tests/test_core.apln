@@ -724,6 +724,52 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_busy_timeout_and_extended_result_codes_check_their_rc;db;en;fn;msg
+      ⍝ These two, not the whole shy set: finalize, reset and clear_bindings
+      ⍝ deliberately leave their rc unchecked under the coderules 3
+      ⍝ carve-out, and Test_finalize_returns_deferred_step_error pins that.
+      ⍝
+      ⍝ Both return SQLITE_OK for every argument on a live handle, which is
+      ⍝ why their rcs were left unchecked. They do not on a handle sqlite3
+      ⍝ rejects: both answer SQLITE_MISUSE, a first-hand error nothing else
+      ⍝ reports, and coderules 3 admits no carve-out for it. Measured on main
+      ⍝ before the fix: rc 21 from both raw calls, no signal from either
+      ⍝ wrapper.
+      ⍝
+      ⍝ Rejecting a NULL handle is well defined only where
+      ⍝ SQLITE_ENABLE_API_ARMOR is compiled in; without it NULL is undefined
+      ⍝ behaviour and this probe would take the interpreter down rather than
+      ⍝ fail. The build is therefore checked BEFORE the probe rather than
+      ⍝ around it, so an unarmoured build gets a red test naming the reason
+      ⍝ and never reaches the call. Both libraries this repo can bind report
+      ⍝ the option: Homebrew 3.53.4 and the macOS system library T.Lib falls
+      ⍝ back to.
+      T.Ok 'this probe needs SQLITE_ENABLE_API_ARMOR' (1=sqlite3.compileoption_used 'ENABLE_API_ARMOR')
+      ⍝ Live handle first. A wrapper that signalled unconditionally would
+      ⍝ satisfy the bad-handle assertions below, and this is the path every
+      ⍝ caller takes. Other tests in this file would also catch that mutant,
+      ⍝ so what these two lines add is self-containment: this test states its
+      ⍝ own positive control instead of borrowing one.
+      db←sqlite3.open ':memory:'
+      T.Eq 0 ({sqlite3.busy_timeout db 5000} T.En 0)
+      T.Eq 0 ({sqlite3.extended_result_codes db 1} T.En 0)
+      sqlite3.close db
+      ⍝ A NULL handle needs no fixture and leaves nothing behind. :Trap, not
+      ⍝ T.En, because the message is asserted as well as the event number. ⍎
+      ⍝ against the library namespace carries literals only, since a name
+      ⍝ from this one would not resolve there.
+      :For fn :In 'busy_timeout' 'extended_result_codes'
+          en←0 ⋄ msg←''
+          :Trap 0
+              sqlite3.⍎fn,' 0 1'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq (fn 11) (fn en)
+          T.Ok (fn,': message names SQLITE_MISUSE') (∨/'SQLITE_MISUSE'⍷msg)
+      :EndFor
+    ∇
+
     ⍝ ─── error reporting ─────────────────────────────────────────────────────
 
     ∇ Test_rcsym_names_known_codes
