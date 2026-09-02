@@ -1,7 +1,7 @@
 :Namespace sqlite3
     ⎕ML←1 ⋄ ⎕IO←0
 
-    ⍝ See: https://www.sqlite.org/cintro.html — usage in README.md.
+    ⍝ See: https://www.sqlite.org/cintro.html. Usage in README.md.
 
     ⍝ Fundamental data types; see https://www.sqlite.org/c3ref/c_blob.html
     (SQLITE_INTEGER SQLITE_FLOAT SQLITE_TEXT SQLITE_BLOB SQLITE_NULL) ← 1 2 3 4 5
@@ -19,7 +19,22 @@
     ⍝ Runtime limit categories; see https://www.sqlite.org/c3ref/c_limit_attached.html
     (SQLITE_LIMIT_LENGTH SQLITE_LIMIT_SQL_LENGTH SQLITE_LIMIT_COLUMN SQLITE_LIMIT_EXPR_DEPTH SQLITE_LIMIT_COMPOUND_SELECT SQLITE_LIMIT_VDBE_OP SQLITE_LIMIT_FUNCTION_ARG SQLITE_LIMIT_ATTACHED SQLITE_LIMIT_LIKE_PATTERN_LENGTH SQLITE_LIMIT_VARIABLE_NUMBER SQLITE_LIMIT_TRIGGER_DEPTH SQLITE_LIMIT_WORKER_THREADS SQLITE_LIMIT_PARSER_DEPTH) ← ⍳13
 
-    dyalib ← 'dyalog64.dylib'
+    ∇ r←dylibext plat
+      ⍝ ⎕NA adds no extension of its own, and the Dyalog helper library
+      ⍝ carrying MEMCPY, STRLEN and STRNCPY is named differently on every
+      ⍝ platform. The platform is an argument, not read from ⎕WG here, so
+      ⍝ that every platform's answer is checkable from any one of them.
+      :Select 3↑plat
+      :Case 'Win'
+          r←'.dll'
+      :Case 'Mac'
+          r←'.dylib'
+      :Else
+          r←'.so'
+      :EndSelect
+    ∇
+
+    dyalib ← 'dyalog64',dylibext ⊃'.'⎕WG'APLVersion'
     'get'⎕NA dyalib,'|STRNCPY >U1[] P U4'
     'memcpy'⎕NA dyalib,'|MEMCPY >U1[] P U4'
     'len'⎕NA 'P ',dyalib,'|STRLEN P'
@@ -224,22 +239,30 @@
       ⎕NA'P ',lib,'|sqlite3_sql P'
     ∇
 
-    ∇ r ← rcsym rc;idx
-      ⍝ Symbol for a result code. Extended result codes are not tabulated, so
-      ⍝ report the number rather than letting the lookup INDEX ERROR.
+    ∇ r ← rcsym rc;idx;prim
+      ⍝ Symbol for a result code. An extended result code is
+      ⍝ primary | (subcode<<8) and is not tabulated, but 256|rc recovers the
+      ⍝ primary half, which is the part a caller can act on: report both
+      ⍝ rather than a bare number. Only the number is left when neither half
+      ⍝ is known, which still beats letting the lookup INDEX ERROR.
       idx ← sqlite_rc⍳rc
       :if idx < ≢sqlite_rc_syms
           r ← idx⊃sqlite_rc_syms
       :else
-          r ← 'result code ',⍕rc
+          prim ← sqlite_rc⍳256|rc
+          :if prim < ≢sqlite_rc_syms
+              r ← (prim⊃sqlite_rc_syms),' (',(⍕rc),')'
+          :else
+              r ← 'result code ',⍕rc
+          :endif
       :endif
     ∇
 
     ∇ r←sqlmsg(rc msg)
       ⍝ THE message shape for every sqlite3 fault: 'Sqlite3 error: SYM' or
-      ⍝ 'Sqlite3 error: SYM: errmsg text'. rcsym comes FIRST — errmsg reports
-      ⍝ the db's most recent error, so a stale or absent string must never be
-      ⍝ the entire diagnostic.
+      ⍝ 'Sqlite3 error: SYM: errmsg text'. rcsym comes FIRST because
+      ⍝ errmsg reports the db's most recent error, so a stale or absent
+      ⍝ string must never be the entire diagnostic.
       r←'Sqlite3 error: ',rcsym rc
       :if 0≠≢msg
           r←r,': ',msg
@@ -253,18 +276,11 @@
       :endif
     ∇
 
-    ∇ errch rc
-      ⍝ Check an API-function's return code, raise an error if not SQLITE_OK
-      :if rc ≠ SQLITE_OK
-          ('Sqlite3 error: ',rcsym rc)⎕SIGNAL 11
-      :endif
-    ∇
-    
     ∇ r ← libversion_number
       r ← sqlite3_libversion_number
     ∇
 
-    ∇ r ← sourcecid
+    ∇ r ← sourceid
       r ← cstr sqlite3_sourceid
     ∇
 
@@ -281,7 +297,7 @@
     ∇
 
     ∇ r ← compileoption_get N
-      ⍝ '' past the last option — NULL is the C API's end-of-list sentinel.
+      ⍝ '' past the last option: NULL is the C API's end-of-list sentinel.
       r ← cstr sqlite3_compileoption_get N
     ∇
 
@@ -294,9 +310,9 @@
       (err r) ← sqlite3_open filename 1
       :if err ≠ SQLITE_OK
           ⍝ A failed open still returns a live handle whose errmsg explains
-          ⍝ the failure; read it, close the handle (otherwise it leaks —
-          ⍝ unobservable from APL but real — since the caller never sees it),
-          ⍝ then signal. Can't route through errdb: the handle must close
+          ⍝ the failure; read it, close the handle (otherwise it leaks,
+          ⍝ unobservably from APL but really, since the caller never sees
+          ⍝ it), then signal. Can't route through errdb: the handle must close
           ⍝ BEFORE the signal, not after.
           msg ← cstr sqlite3_errmsg r
           {}sqlite3_close r
@@ -305,8 +321,8 @@
     ∇
 
     ∇ close db;err
-      ⍝ BUSY means the db did NOT close; errmsg (still readable — the handle
-      ⍝ survives a failed close) says why.
+      ⍝ BUSY means the db did NOT close; errmsg (still readable, since
+      ⍝ the handle survives a failed close) says why.
       err ← sqlite3_close db
       db errdb err
     ∇
@@ -314,7 +330,7 @@
     ∇ r ← prepare_v2(db zSql);_;err;l;probe;tail
       ⍝ Compile exactly one statement. sqlite3 quietly compiles only the first
       ⍝ statement of its input, and answers no-statement input with SQLITE_OK
-      ⍝ and a NULL handle — both silent wrong answers to an APL caller, so
+      ⍝ and a NULL handle. Both are silent wrong answers to an APL caller, so
       ⍝ both are refused here. exec runs multi-statement scripts.
       'SQL' chknul zSql
       (err r _) ← sqlite3_prepare_v2 db zSql ¯1 1 1
@@ -323,7 +339,7 @@
           'no SQL statement in input'⎕SIGNAL 8
       :endif
       ⍝ pzTail points into the ⎕NA-marshalled copy of zSql, which is freed
-      ⍝ when the call returns — never dereference it. sqlite3_sql gives the
+      ⍝ when the call returns, so never dereference it. sqlite3_sql gives the
       ⍝ consumed prefix (leading trivia included), so its byte LENGTH is all
       ⍝ that is needed to split off the tail.
       ⍝ len (STRLEN) is safe here: r was checked non-zero above, and
@@ -356,7 +372,7 @@
       ⍝ repeat it) and signals, with errmsg reached through the statement's
       ⍝ own db handle.
       ⍝ sqlite3_step never actually returns SQLITE_OK (only ROW, DONE, or an
-      ⍝ error code) — the allowlist names only what is real, so table's
+      ⍝ error code), so the allowlist names only what is real and table's
       ⍝ residual check has exactly one live case to guard.
       r ← sqlite3_step sqlite3_stmt
       :if ~r∊SQLITE_ROW SQLITE_DONE
@@ -366,7 +382,7 @@
 
     ∇ r ← column_text(sqlite3_stmt iCol);l;p
       ⍝ TEXT may contain NULs, which STRLEN and STRNCPY both stop at: length
-      ⍝ from column_bytes, copy via memcpy. Text pointer first, then bytes —
+      ⍝ from column_bytes, copy via memcpy. Text pointer first, then bytes,
       ⍝ the documented safest policy (only mixing 8- and 16-bit variants is
       ⍝ actually unsafe). A NULL column is a NULL pointer with zero bytes.
       p ← sqlite3_column_text sqlite3_stmt iCol
@@ -402,31 +418,49 @@
       r ← sqlite3_column_int64 sqlite3_stmt iCol
     ∇
 
-    ∇ r ← column_double(sqlite3_stmt iCol)
-      ⍝ SQLite REAL holds ±Inf; Dyalog's conversion of the F8 result refuses
-      ⍝ it with a bare DOMAIN ERROR. That conversion has exactly one cause —
-      ⍝ NaN is unreachable through SQLite's REAL storage — so every trapped
-      ⍝ fault here IS non-finite; no confirmation read is needed or possible
-      ⍝ (a non-Inf cause would fault column_text identically, before this
-      ⍝ handler could ever compare the two).
+    ∇ r←nonfinite(sqlite3_stmt iCol)
+      ⍝ Whether the column really does hold a REAL that APL cannot represent.
+      ⍝ Its own trap for two reasons: the :Else branch of a :Trap is not
+      ⍝ covered by that :Trap, and the arguments that get here are exactly the
+      ⍝ ones that may fault again, so an unusable one must answer 0 rather
+      ⍝ than hijack the caller's diagnosis. ±Inf is the only unrepresentable
+      ⍝ REAL sqlite3 can store; NaN is not reachable through it.
+      r←0
+      :Trap 0
+          :if SQLITE_FLOAT = sqlite3_column_type sqlite3_stmt iCol
+              r←(⊂cstr sqlite3_column_text sqlite3_stmt iCol)∊'Inf' '-Inf'
+          :endif
+      :EndTrap
+    ∇
+
+    ∇ r ← column_double(sqlite3_stmt iCol);dmx
+      ⍝ SQLite REAL holds ±Inf, and Dyalog's conversion of the F8 result
+      ⍝ refuses it with a bare DOMAIN ERROR. So does a column index that will
+      ⍝ not marshal as I4, before the C function is reached at all, so the
+      ⍝ event number alone does not identify the fault: confirm it against
+      ⍝ the column, and re-signal the original otherwise.
       :Trap 11
           r ← sqlite3_column_double sqlite3_stmt iCol
       :Else
-          'Sqlite3 error: non-finite REAL value (read it with CAST(x AS TEXT))'⎕SIGNAL 11
+          dmx ← ⎕DMX
+          :if nonfinite sqlite3_stmt iCol
+              'Sqlite3 error: non-finite REAL value (read it with CAST(x AS TEXT))'⎕SIGNAL 11
+          :endif
+          (dmx.EM)⎕SIGNAL dmx.EN
       :EndTrap
     ∇
 
     ∇ r ← column_blob(sqlite3_stmt iCol);l;p
-      ⍝ Mirrors column_text: pointer first, then bytes — sqlite's
+      ⍝ Mirrors column_text: pointer first, then bytes, sqlite's
       ⍝ documented safe ordering. NULL column and a zero-length blob are
       ⍝ indistinguishable via pointer/length alone (both p=0, l=0); use
-      ⍝ column_type when it matters. No ⎕UCS decode — raw bytes, not text.
+      ⍝ column_type when it matters. No ⎕UCS decode: raw bytes, not text.
       p ← sqlite3_column_blob sqlite3_stmt iCol
       l ← sqlite3_column_bytes sqlite3_stmt iCol
       :if (p=0)∨l=0
           r ← ⍬
       :else
-          ⍝ ⎕NA's >U1[] collapses a length-1 result to a SCALAR — ,  forces
+          ⍝ ⎕NA's >U1[] collapses a length-1 result to a SCALAR, so , forces
           ⍝ the vector every other length already gets, so a 1-byte blob
           ⍝ round-trips through isblob/bind_blob instead of being silently
           ⍝ un-rebindable.
@@ -449,34 +483,34 @@
 
     ∇ {r} ← reset sqlite3_stmt
       ⍝ Rewind for reuse; bindings survive. The rc repeats the most recent
-      ⍝ step's error code and the statement is reset regardless — data, like
+      ⍝ step's error code and the statement is reset regardless: data, like
       ⍝ step and finalize.
       r ← sqlite3_reset sqlite3_stmt
     ∇
 
     ∇ {r} ← clear_bindings sqlite3_stmt
-      ⍝ Parameters only — does NOT rewind execution; reset is still required
-      ⍝ before rebinding. The rc follows finalize's data-not-fault shape by
+      ⍝ Parameters only, and does NOT rewind execution; reset is still
+      ⍝ required before rebinding. The rc follows finalize's data-not-fault shape by
       ⍝ convention: sqlite initialises it to OK and never assigns it.
       r ← sqlite3_clear_bindings sqlite3_stmt
     ∇
 
     ∇ {r} ← finalize sqlite3_stmt
       ⍝ The rc repeats the most recent step's error code, and sqlite3 frees
-      ⍝ the statement regardless — a duplicate of an error the caller already
-      ⍝ saw, about a handle that no longer exists. Returned as data, like
+      ⍝ the statement regardless, so it is a duplicate of an error the
+      ⍝ caller already saw, about a handle that no longer exists. Returned as data, like
       ⍝ step; shy, because finalize is normally a statement-position call.
       r ← sqlite3_finalize sqlite3_stmt
     ∇
 
-    ∇ exec(db sql);errmsg;rc
+    ∇ exec(db sql);errmsg;msg;rc
       ⍝ The last argument (the returned error message string) must be freed.
       ⍝ Note: we can't use the callback feature without writing C.
       'SQL' chknul sql
       (rc errmsg) ← sqlite3_exec db sql 0 0 1
       :if rc ≠ 0
           ⍝ errmsg is NULL when sqlite3 bails before writing it (e.g. MISUSE
-          ⍝ on a closed handle) — cstr keeps that from being a segfault.
+          ⍝ on a closed handle); cstr keeps that from being a segfault.
           msg ← cstr errmsg
           sqlite3_free errmsg
           (sqlmsg rc msg)⎕SIGNAL 11
@@ -496,12 +530,12 @@
     ∇
 
     ∇ {r}←busy_timeout(db ms)
-      ⍝ Always returns SQLITE_OK — no caller ever needs the rc.
+      ⍝ Returns SQLITE_OK for any ms on a live handle, so the rc is shy.
       r←sqlite3_busy_timeout db ms
     ∇
 
     ∇ {r}←extended_result_codes(db onoff)
-      ⍝ Always returns SQLITE_OK — no caller ever needs the rc.
+      ⍝ Returns SQLITE_OK on a live handle, so the rc is shy.
       r←sqlite3_extended_result_codes db onoff
     ∇
 
@@ -522,25 +556,27 @@
     ∇
 
     ∇ r←isblob val
-      ⍝ Shape/type test only — content validation is isbytes. A blob is
+      ⍝ Shape/type test only; content validation is isbytes. A blob is
       ⍝ always a vector, never a scalar: rank 0 numeric is already claimed
       ⍝ by int/double dispatch. 11 is Boolean (bit-packed); <U1[] marshals
       ⍝ it correctly and 0/1 is trivially in byte range.
       r←(1=≢⍴val)∧(⎕DR val)∊83 163 323 645 1287 11
     ∇
 
-    ∇ r←isbytes val;⎕CT;⎕FR
-      ⍝ Every element an integer 0…255. Two independent tolerances, BOTH
-      ⍝ dynamically scoped, BOTH localised here so correctness never depends
-      ⍝ on the caller: ⎕CT (default 1E¯14) governs ordinary F8 comparisons —
-      ⍝ ⎕DCT does NOT (verified live: 1+1E¯15 still compares equal to 1
-      ⍝ under ⎕DCT←0 alone). isblob's allowlist admits DECF (⎕FR←1287)
-      ⍝ values too, and bind_blob does not localise ⎕FR the way bind does
-      ⍝ for its own numeric branches — verified live: a DECF value
-      ⍝ (1+1E¯20) 2 3 bound through bind_blob directly stored 010203 with
-      ⍝ rc SQLITE_OK, silently dropping the fraction, while bind's
-      ⍝ ⎕FR-localised dispatcher correctly refused the identical value.
-      ⎕CT←0
+    ∇ r←isbytes val;⎕DCT;⎕FR
+      ⍝ Every element an integer 0…255, on a comparison that is tolerant by
+      ⍝ default and whose tolerance is dynamically scoped, so neither guard
+      ⍝ below may be left to the caller.
+      ⍝
+      ⍝ ⎕FR←1287 does two jobs. It stops a DECF argument, which isblob's
+      ⍝ allowlist admits, being coerced to F8 first, where a fraction below
+      ⍝ F8's precision vanishes with no tolerance involved at all; and it puts
+      ⍝ the surviving comparison under ⎕DCT rather than ⎕CT, whatever the
+      ⍝ argument's own type. ⎕CT therefore never governs here and is not
+      ⍝ localised. Measured across six variants: with ⎕DCT←0 alone,
+      ⍝ (1+1E¯30) 2 3 passes as 1 2 3 and bind_blob stores 010203 with rc
+      ⍝ SQLITE_OK; with ⎕FR←1287 alone, so does 1 (1+1E¯15) 3.
+      ⎕DCT←0
       ⎕FR←1287
       r←∧/(val=⌊val)∧(0≤val)∧val≤255
     ∇
@@ -554,8 +590,8 @@
 
     ∇ noun chknul val
       ⍝ ⎕NA marshals <0UTF8[] NUL-terminated, so everything past an embedded
-      ⍝ ⎕UCS 0 vanishes before sqlite3 sees it — with a clean rc. Only ⎕UCS 0
-      ⍝ is refused; other control characters are legal. The noun keeps the
+      ⍝ ⎕UCS 0 vanishes before sqlite3 sees it, with a clean rc. Only
+      ⍝ ⎕UCS 0 is refused; other control characters are legal. The noun keeps the
       ⍝ message accurate per call site. Depth-blind by design: a non-simple
       ⍝ argument sails through and fails loudly at the ⎕NA layer instead.
       :if (⎕UCS 0)∊val
@@ -565,7 +601,7 @@
 
     ∇ chkidx(sqlite3_stmt iCol);n
       ⍝ SQL parameter indices are 1-based even in C, and sqlite3 answers an
-      ⍝ out-of-range index with a quiet SQLITE_RANGE — nothing bound, query
+      ⍝ out-of-range index with a quiet SQLITE_RANGE: nothing bound, query
       ⍝ runs unparameterised. A caller fault, so refuse it here.
       n←sqlite3_bind_parameter_count sqlite3_stmt
       :if (iCol<1)∨iCol>n
@@ -639,18 +675,18 @@
       ⍝ Bind one value per statement parameter (sqlite3_bind_parameter_count,
       ⍝ i.e. the largest parameter index), dispatched on type. A simple char
       ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed; a
-      ⍝ numeric VECTOR is one blob value, and — unlike text — needs an
+      ⍝ numeric VECTOR is one blob value and, unlike text, needs an
       ⍝ explicit ⊂ to be the SOLE value (bind sh (1 2 3) unenclosed still
       ⍝ means three int parameters, unchanged). Values bind cannot
-      ⍝ represent — numeric matrices, nested values other than ⎕NULL — are
-      ⍝ caller faults, never a silent NULL. ⎕IO←1 because parameter indices
-      ⍝ are.
+      ⍝ represent, meaning numeric matrices and nested values other than
+      ⍝ ⎕NULL, are caller faults, never a silent NULL. ⎕IO←1 because
+      ⍝ parameter indices are.
       ⎕IO←1
       ⍝ ⎕FR is NAMESPACE-scoped: a caller's local ⎕FR←1287 never reaches this
       ⍝ function, and under the default 645 the range analysis coerces DECF
-      ⍝ values through F8 — ⌊(2*63)-1 becomes 2*63, and ⌊1E400 is a DOMAIN
+      ⍝ values through F8: ⌊(2*63)-1 becomes 2*63, and ⌊1E400 is a DOMAIN
       ⍝ ERROR. DECF holds every integer below 2*63 exactly, which is the
-      ⍝ range this analysis discriminates. ⎕DCT←0 for the same reason —
+      ⍝ range this analysis discriminates. ⎕DCT←0 for the same reason:
       ⍝ under the default tolerance a near-integral value passes val=⌊val
       ⍝ and its fraction silently vanishes through the I8 route.
       ⎕FR←1287
@@ -665,7 +701,7 @@
       :endif
       ⍝ Validate EVERY value before binding ANY: a mid-vector refusal must
       ⍝ not leave earlier parameters bound for a caller who traps the fault
-      ⍝ and steps anyway. Atomic against caller faults only — a library
+      ⍝ and steps anyway. Atomic against caller faults only: a library
       ⍝ fault from sqlite3 inside the bind loop can still bind a prefix.
       codes←⍬
       :for col :in ⍳≢vals
@@ -682,7 +718,7 @@
               codes,←4
           :elseif 0≠≢⍴val
               ('parameter ',(⍕col),': array values are not supported')⎕SIGNAL 8
-          :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF — decimal float
+          :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF, decimal float
               ⍝ int64 range is asymmetric: ¯2*63 is legal, 2*63 is not.
               :if (val=⌊val)∧(val≥-2*63)∧val<2*63
                   codes,←2
@@ -741,12 +777,21 @@
     ∇ r←table sqlite3_stmt
       ⍝ Consume the rows returned by sqlite3_stmt and return as an APL array.
       ⍝ step (the wrapper) signals every non-ROW/DONE rc itself, message
-      ⍝ included, so the loop can only end at DONE — nothing left to check.
+      ⍝ included, so the loop can only end at DONE and nothing is left to
+      ⍝ check.
       r ← ⍬
       :while SQLITE_ROW = step sqlite3_stmt
           r ,← ⊂row sqlite3_stmt
       :endwhile
-      r ← ↑r
+      :if 0=≢r
+          ⍝ Rank is part of the answer: ↑⍬ is a rank-1 ⍬, which would make
+          ⍝ r[;0] a RANK ERROR on exactly the result a caller is least likely
+          ⍝ to have tried. No row arrived to take a width from, so the column
+          ⍝ count supplies it.
+          r ← (0,sqlite3_column_count sqlite3_stmt)⍴⍬
+      :else
+          r ← ↑r
+      :endif
     ∇
 
 :EndNamespace

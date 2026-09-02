@@ -1,4 +1,4 @@
-# Claude Code tooling and process-internal state — stay out of the repo
+# Claude Code tooling and process-internal state: stays out of the repo
 .claude/
 CLAUDE.md
 CLAUDE.local.md

@@ -2,8 +2,8 @@
 
 This repository contains a Dyalog namespace providing bindings to the [sqlite3](https://www.sqlite.org/) embedded database. 
 
-To use it, you need a sqlite3 library. On macOS the bare name works —
-the system ships libsqlite3 in the dyld shared cache:
+To use it, you need a sqlite3 library. On macOS the bare name works,
+because the system ships libsqlite3 in the dyld shared cache:
 
 ```apl
 lib ← 'libsqlite3.dylib'
@@ -26,7 +26,7 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
     ]create # work/dyalog-sqlite3 ⍝ Modify to match your path
     ```
 1. Initialise the sqlite3 bindings. `init` maps the C API with `⎕NA`;
-   call it before any of the wrappers — using one first gives a bare
+   call it before any of the wrappers, since using one first gives a bare
    `VALUE ERROR` on the unmapped C name:
     ```
     sqlite3.init lib
@@ -51,7 +51,7 @@ returns the contents as an APL array:
 ```apl
       db ← sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE Cars (Id INTEGER PRIMARY KEY, Name TEXT, Price INTEGER)'
-      sqlite3.exec db 'INSERT INTO Cars (Name, Price) VALUES ("Audi", 52642), ("Mercedes", 57127), ("Skoda", 9000)'
+      sqlite3.exec db 'INSERT INTO Cars (Name, Price) VALUES (''Audi'', 52642), (''Mercedes'', 57127), (''Skoda'', 9000)'
 
       sh ← sqlite3.prepare_v2(db 'SELECT * FROM Cars')
       sqlite3.table sh
@@ -61,9 +61,13 @@ returns the contents as an APL array:
 3  Skoda      9000
 ```
 
+`table` always returns a matrix. With no rows that is a 0-row matrix
+with one column per column of the statement, so indexing such as `r[;0]`
+works on an empty result too.
+
 `row` fetches the current row as a vector after a `step` that returns
 `SQLITE_ROW`, typed per column. SQL NULL comes back as `⎕NULL`; BLOB comes
-back as a byte vector (see Binding parameters below) — NULL and an empty
+back as a byte vector (see Binding parameters below). NULL and an empty
 BLOB are indistinguishable from the value alone, so check the column's
 type if the difference matters.
 
@@ -78,13 +82,13 @@ lone string is a single text value. Integral values within int64 store
 exactly as INTEGER (including beyond 2^53 under `⎕FR←1287`); other
 numbers store as REAL, magnitudes beyond either range are refused, and
 magnitudes below the smallest 64-bit float underflow to `0.0`. Text values, SQL, filenames
-and option names may not contain a NUL (`⎕UCS 0`) — NUL-terminated
+and option names may not contain a NUL (`⎕UCS 0`): NUL-terminated
 marshalling would silently truncate them, so they are refused instead.
 
 ```apl
       db ← sqlite3.open 'stocks.db'
       sqlite3.exec db 'CREATE TABLE IF NOT EXISTS stocks (date TEXT, trans TEXT, symbol TEXT, qty REAL, price REAL)'
-      sqlite3.exec db 'INSERT INTO stocks VALUES ("2024-01-22", "BUY", "AAPL", 100, 35.14), ("2024-01-22", "BUY", "DYLG", 100, 97.12)'
+      sqlite3.exec db 'INSERT INTO stocks VALUES (''2024-01-22'', ''BUY'', ''AAPL'', 100, 35.14), (''2024-01-22'', ''BUY'', ''DYLG'', 100, 97.12)'
 
       sh ← sqlite3.prepare_v2(db 'SELECT * FROM stocks WHERE symbol = ?')
       sqlite3.bind sh 'DYLG'
@@ -98,12 +102,12 @@ marshalling would silently truncate them, so they are refused instead.
 statement (or none at all) is an error rather than a silent truncation to
 the first. Use `exec` to run multi-statement scripts.
 
-A BLOB is a numeric VECTOR, every element an integer 0…255 — never a
+A BLOB is a numeric VECTOR, every element an integer 0…255, never a
 scalar (a bare number is always INTEGER/REAL) and never a matrix. Unlike
 text, binding ONE blob as the sole value needs an explicit `⊂`:
 `bind sh (⊂bytevec)`, since an unenclosed vector already means "one int
 parameter per element" and that meaning does not change. Alongside other
-values no `⊂` is needed — `bind sh ('tag' bytevec)` binds the vector as
+values no `⊂` is needed, and `bind sh ('tag' bytevec)` binds the vector as
 one blob parameter at the second `?`. Values that have no sqlite3 mapping
 (numeric matrices, nested arrays) are errors rather than silent NULLs. A
 refused `bind` binds nothing: every value is validated before any is
@@ -114,7 +118,7 @@ parameter index.
 
 ## Reusing a statement
 
-`sqlite3.reset` rewinds a statement for another run — bindings survive.
+`sqlite3.reset` rewinds a statement for another run, and bindings survive.
 `sqlite3.clear_bindings` sets all parameters to NULL but does NOT rewind:
 rebinding a completed statement is an error (`SQLITE_MISUSE`) until it is
 reset, and clear_bindings alone returns `SQLITE_OK` without lifting that.
@@ -133,28 +137,33 @@ reset, and clear_bindings alone returns `SQLITE_OK` without lifting that.
 
 ## Strings
 
-Every string argument is a bare character vector — `compileoption_used`
-included — and none may contain a NUL (`⎕UCS 0`): NUL-terminated
+Every string argument is a bare character vector, `compileoption_used`
+included, and none may contain a NUL (`⎕UCS 0`): NUL-terminated
 marshalling would silently truncate it, so it is refused. This applies to
 SQL, filenames, option names and bound text alike. Reads of well-formed
-UTF-8 are byte-exact — TEXT containing NULs written by another tool comes
+UTF-8 are byte-exact, so TEXT containing NULs written by another tool comes
 back intact, though it cannot be re-bound through this API, so such round
 trips fail at the write. TEXT that is not valid UTF-8 raises a DOMAIN
 ERROR rather than truncating silently. A SQL NULL reads back from
-`column_text` as `''`, indistinguishable from empty text — use
+`column_text` as `''`, indistinguishable from empty text, so use
 `column_type` (as `row` and `table` do) when the difference matters.
 
 ## Status results
 
-Functions whose result is a status code — `bind` and the `bind_*`
-family, `finalize`, `reset`, `clear_bindings`, `busy_timeout` — return
-it shyly: a bare call prints nothing, and callers who want the code
-assign it or prefix with `⊢`. `step` returns `SQLITE_ROW`/`SQLITE_DONE`
-(displayed; assign it as the examples do) and signals any error rc — a
-first-hand fault nothing else reports — with sqlite3's own explanation
-in the message. A REAL
-column holding `±Inf` cannot become an APL number; the error names it,
-and `CAST(x AS TEXT)` reads it.
+Functions whose result is a status code return it shyly: a bare call
+prints nothing, and callers who want the code assign it or prefix with
+`⊢`. They are `bind` and the `bind_*` family, `finalize`, `reset`,
+`clear_bindings`, `busy_timeout` and `extended_result_codes`. `step`
+returns `SQLITE_ROW`/`SQLITE_DONE` (displayed; assign it as the examples
+do) and signals any error rc, a first-hand fault nothing else reports,
+with sqlite3's own explanation in the message. A REAL column holding
+`±Inf` cannot become an APL number; the error names it, and
+`CAST(x AS TEXT)` reads it.
+
+An error message names the `SQLITE_*` symbol for the result code. When
+extended result codes are enabled the symbol is the primary code's, with
+the extended number after it, as in
+`SQLITE_CONSTRAINT (2067): UNIQUE constraint failed: t.i`.
 
 ## NOTE: THIS IS C!
 
