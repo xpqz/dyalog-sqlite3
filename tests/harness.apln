@@ -12,7 +12,7 @@
 ⍝ for poking at afterwards.
 ⍝
 ⍝ scripts/test.sh drives the same entry point under dyalogscript for the
-⍝ pre-commit hook. dyalogscript always exits 0 — even on an uncaught APL error —
+⍝ pre-commit hook. dyalogscript always exits 0, even on an uncaught APL error,
 ⍝ so the verdict goes to stdout as a TESTS-RESULT sentinel and the shell turns
 ⍝ that into an exit code.
 
@@ -45,7 +45,7 @@
 
     ∇ Eq(expected actual)
       ⍝ Match (≡), so shape and depth count, not just values. Built under :If,
-      ⍝ not as ⎕SIGNAL's eager left argument — formatting the operands on every
+      ⍝ not as ⎕SIGNAL's eager left argument: formatting the operands on every
       ⍝ passing comparison is how a broken formatter fails working tests.
       :If expected≢actual
           ('expected ',(Brief expected),' but got ',Brief actual)⎕SIGNAL 8
@@ -58,13 +58,28 @@
       ⍝
       ⍝ Control characters are shown as ⌷ rather than emitted raw: the VS
       ⍝ Code eval protocol is NUL-TERMINATED, so a ⎕UCS 0 in a failure
-      ⍝ message truncates the reply at that byte — the client loses the rest
-      ⍝ INCLUDING the TESTS-RESULT sentinel, then closes its socket while
+      ⍝ message truncates the reply at that byte, the client loses the rest
+      ⍝ INCLUDING the TESTS-RESULT sentinel, and then closes its socket while
       ⍝ the interpreter is still running, which desynchronises the server.
       ⍝ This suite tests NUL handling, so its messages carry NULs by
       ⍝ construction.
-      r←,⍕v
-      ((r∊⎕UCS ⍳32)/r)←'⌷'    ⍝ ⎕IO←0: ⍳32 is 0…31, all C0 control codes
+      :If 0=≢,v
+          ⍝ ⍕ renders '', ⍬, an empty nested array and a 0-row matrix
+          ⍝ identically, as nothing, so a mismatch between two of them would
+          ⍝ report "expected ⟨⟩ but got ⟨⟩". Eq compares with ≡, which
+          ⍝ separates them, so the message has to as well: shape, then which
+          ⍝ empty it is. Three-way, not two: an empty NESTED array is ⎕DR
+          ⍝ 326, whose residue 6 is neither char nor a numeric type, and
+          ⍝ calling it ⍬ would reintroduce the confusion one type over.
+          :If 326=⎕DR v
+              r←(⍕⍴v),'⍴⊂⍬'
+          :Else
+              r←(⍕⍴v),'⍴',(0=10|⎕DR v)⊃'⍬' ''''''
+          :EndIf
+      :Else
+          r←,⍕v
+          ((r∊⎕UCS ⍳32)/r)←'⌷'    ⍝ ⎕IO←0: ⍳32 is 0…31, all C0 control codes
+      :EndIf
       r←'⟨',((60⌊≢r)↑r),'⟩'
     ∇
 
@@ -74,7 +89,7 @@
     ⍝ interesting outcome: a result-less call inside a dfn raises VALUE ERROR
     ⍝ after the operand signals nothing, so En reports 6 where it should
     ⍝ report 0. (When the operand DOES signal, the signal wins and En is
-    ⍝ accurate — Test_exec_signals_on_bad_sql relies on that.) Use :Trap.
+    ⍝ accurate, and Test_exec_signals_on_bad_sql relies on that.) Use :Trap.
     ⍝ Pinning the specific ⎕EN matters: "it errored" passes just as well when a
     ⍝ typo raises VALUE ERROR as when the guard under test raises DOMAIN ERROR.
     En←{0::⎕EN ⋄ 0⊣⍺⍺ ⍵}
@@ -82,6 +97,10 @@
     ∇ n←Run root;file;files;name;ns
       Sqlite←⎕FIX'file://',root,'/sqlite.apln'
       Sqlite.init Lib
+      ⍝ The library's variables immediately after init, against which the
+      ⍝ sweep below compares. init only declares ⎕NA names, which are
+      ⍝ functions, so this is exactly the script's own constants.
+      Clean←Vars Sqlite
       files←⊃⎕NINFO⍠1⊢root,'/tests/test_*.apln'
       ⍝ An empty test set would otherwise report "0 failed" and read as green.
       'no tests/test_*.apln files found'⎕SIGNAL 11/⍨0=≢files
@@ -97,8 +116,30 @@
               One ns name
           :EndFor
       :EndFor
+      ⍝ Runs last, and from here rather than from a test file, because it can
+      ⍝ only see a leak left by tests that have ALREADY run and ⎕NINFO's file
+      ⍝ order is not something a test file should have to rely on.
+      One ⎕THIS 'Test_no_stray_globals'
       ⎕←'TESTS-RESULT total=',(⍕Total),' failed=',⍕Failures
       n←Failures
+    ∇
+
+    ∇ r←Vars ns
+      ⍝ ⎕NL answers a blank-padded character matrix whose width tracks the
+      ⍝ longest name, so two snapshots taken at different times are only
+      ⍝ comparable once the padding is gone. Names cannot contain a blank.
+      r←{⍵~' '}¨↓ns.⎕NL 2
+    ∇
+
+    ∇ Test_no_stray_globals;stray
+      ⍝ An unlocalised name in a tradfn becomes a variable in the library
+      ⍝ namespace and is invisible until it collides (coderules 7). exec left
+      ⍝ its error text in one for the lifetime of the workspace and no test
+      ⍝ could see it, because nothing looked.
+      stray←(Vars Sqlite)~Clean
+      :If 0≠≢stray
+          ('library namespace gained globals: ',⊃{⍺,', ',⍵}/stray)⎕SIGNAL 8
+      :EndIf
     ∇
 
     ∇ One(ns name);label
@@ -109,7 +150,7 @@
           ⎕←'pass  ',label
       :Else
           Failures+←1
-          ⎕←'FAIL  ',label,' — ',⎕DMX.EM,' ',⎕DMX.Message
+          ⎕←'FAIL  ',label,': ',⎕DMX.EM,' ',⎕DMX.Message
       :EndTrap
     ∇
 

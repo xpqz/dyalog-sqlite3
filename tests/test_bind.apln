@@ -60,7 +60,8 @@
       sh←sqlite3.prepare_v2 db 'SELECT s FROM rt'
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
       T.Eq sqlite3.SQLITE_TEXT (sqlite3.column_type sh 0)
-      T.Eq 0 (≢sqlite3.column_text sh 0)
+      ⍝ Match against '', not 0=≢: the count is also 0 for ⍬.
+      T.Eq '' (sqlite3.column_text sh 0)
       sqlite3.finalize sh
       sqlite3.close db
     ∇
@@ -97,8 +98,8 @@
     ∇
 
     ∇ Test_bind_int_errmsg_names_the_fault;db;msg;sh
-      ⍝ #10: bind_* now reaches the db's errmsg through sqlite3_db_handle,
-      ⍝ not just the bare rcsym. MISUSE on a completed statement is the
+      ⍝ bind_* reaches the db's errmsg through sqlite3_db_handle, not just
+      ⍝ the bare rcsym. MISUSE on a completed statement is the
       ⍝ reachable case (chkidx and chknul already cover the caller faults).
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE i = ?'
@@ -144,8 +145,7 @@
     ∇ Test_bind_covers_all_int_widths
       ⍝ Picks squeeze: 2→⎕DR 83, 1000→163, 100000→323, so all three widths in
       ⍝ the dispatch list are produced. A dispatcher keyed on ⎕DR 83 alone
-      ⍝ routes the rest to bind_null and sqlite stores NULL — silently.
-      ⍝ (Verified: the stashed reference implementation did exactly this.)
+      ⍝ routes the rest to bind_null and sqlite stores NULL, silently.
       T.Eq (1 3⍴2 1000 100000) (RoundTrip 'a INTEGER, b INTEGER, c INTEGER' (2 1000 100000))
     ∇
 
@@ -158,7 +158,7 @@
     ∇ Test_bind_null_element;db;sh
       ⍝ ⎕NULL in the value vector must actively bind NULL: rebind over a
       ⍝ non-NULL, since a dispatcher that silently skips ⎕NULL slots leaves the
-      ⍝ parameter unbound — which is NULL anyway and indistinguishable here.
+      ⍝ parameter unbound, which is NULL anyway and indistinguishable here.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE n IS ?'
       T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,7))
@@ -167,8 +167,37 @@
       sqlite3.finalize sh
       sqlite3.close db
       ⍝ Write path: ⎕NULL round-trips through stored data. Does NOT discriminate
-      ⍝ the skip-mutant on its own (see above) — regression guard only.
+      ⍝ the skip-mutant on its own (see above); regression guard only.
       T.Eq (1 2⍴7 ⎕NULL) (RoundTrip 'a INTEGER, b INTEGER' (7 ⎕NULL))
+    ∇
+
+    ∇ Test_bind_sole_null_is_one_value;db;sh
+      ⍝ ⎕NULL is ⎕DR 326, so the lone-string enclose does not apply to it,
+      ⍝ and it is already a scalar, so the ravel leaves exactly one value.
+      ⍝ The two rules meeting on the same argument is what makes this worth
+      ⍝ pinning: a dispatcher that enclosed every scalar, or ravelled ⎕NULL
+      ⍝ into its parts, turns this into a count mismatch.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?)'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh ⎕NULL)
+      T.Eq (1 1⍴⊂'null') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_char_scalar_is_one_text_value;db;sh
+      ⍝ A char SCALAR is simple character data of rank 0, so istext accepts
+      ⍝ it and the lone-string rule makes it ONE text value of one character.
+      ⍝ The boundary case of the lone-string rule, which is otherwise only
+      ⍝ exercised by vectors.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(?1), ?1'
+      T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh 'x')
+      ⍝ (,'x'), not 'x': the readback is a one-element vector and ≡ separates
+      ⍝ the two.
+      T.Eq (1 2⍴('text')(,'x')) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
     ∇
 
     ∇ Test_bind_lone_string_is_one_value;db;sh
@@ -202,11 +231,11 @@
     ∇
 
     ∇ Test_bind_int64_boundaries;db;sh;⎕FR
-      ⍝ int64 is asymmetric: ¯2*63 is legal, (2*63)-1 is the max — and the
+      ⍝ int64 is asymmetric: ¯2*63 is legal, (2*63)-1 is the max, and the
       ⍝ max is off by one through the double route (…807 stored as …808),
       ⍝ the issue's silent corruption AT the boundary. Exactly 2*63 must
       ⍝ fall back to double (I8 would DOMAIN ERROR), and 2*70 must keep
-      ⍝ binding as double — a range check that refuses everything past 2*63
+      ⍝ binding as double. A range check that refuses everything past 2*63
       ⍝ passes every other test here.
       ⎕FR←1287
       db←sqlite3.open ':memory:'
@@ -249,8 +278,9 @@
 
     ∇ Test_bind_decf_above_2p53_is_exact;db;sh;⎕FR
       ⍝ DECF holds integers beyond 2*53 exactly, and ⎕NA I8 carries them
-      ⍝ exactly (verified live: (2*53)+1 → …993). The old double route
-      ⍝ rounded to …992 silently. Readback via CAST AS TEXT so no APL float
+      ⍝ exactly, and ⎕NA I8 carries them exactly (verified live: (2*53)+1
+      ⍝ reads …993). A double route rounds to …992 silently. Readback via
+      ⍝ CAST AS TEXT so no APL float
       ⍝ conversion can mask the stored value.
       ⎕FR←1287
       db←sqlite3.open ':memory:'
@@ -262,9 +292,9 @@
     ∇
 
     ∇ Test_bind_rejects_numeric_out_of_range;db;msg;sh;⎕FR
-      ⍝ A DECF value beyond both int64 and F8 cannot be bound at all; the old
-      ⍝ route raised ⎕EN 11 with an EMPTY message from the ⎕NA marshalling.
-      ⍝ Both branches: integral (1E400) and non-integral (1.5E400) — a range
+      ⍝ A DECF value beyond both int64 and F8 cannot be bound at all. Left to
+      ⍝ the ⎕NA marshalling it raises ⎕EN 11 with an EMPTY message.
+      ⍝ Both branches: integral (1E400) and non-integral (1.5E400). A range
       ⍝ check that lives only on the int64 path leaves the second one raw.
       ⎕FR←1287
       db←sqlite3.open ':memory:'
@@ -287,13 +317,13 @@
     ∇
 
     ∇ Test_bind_decf_values_dispatch_to_double;db;sh;⎕FR
-      ⍝ Under ⎕FR←1287, computed numbers are ⎕DR 1287 — 128-bit DECIMAL float,
+      ⍝ Under ⎕FR←1287, computed numbers are ⎕DR 1287, a 128-bit DECIMAL float,
       ⍝ not an integer width; there is no integer 1287. NON-INTEGRAL values
       ⍝ route to bind_double (which accepts DECF), never to the I4 bind_int;
       ⍝ integral ones go to bind_int64 (see the above-2*53 test).
       ⎕FR←1287
       db←Fixture
-      ⍝ typeof separates the four routes — a ⍕-then-bind_text implementation
+      ⍝ typeof separates the four routes; a ⍕-then-bind_text implementation
       ⍝ would satisfy a WHERE-match through SQLite's affinity conversions.
       sh←sqlite3.prepare_v2 db 'SELECT typeof(?)'
       T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,1×2.5))
@@ -323,7 +353,7 @@
     ∇
 
     ∇ Test_bind_rejects_nested_nonnull_element;db;sh
-      ⍝ ⎕DR ⊂1 2 is 326 — the same as ⎕NULL — so NULL dispatch must be by
+      ⍝ ⎕DR ⊂1 2 is 326, the same as ⎕NULL, so NULL dispatch must be by
       ⍝ identity. Note the operand shape: as the SOLE value, (⊂1 2) picks to
       ⍝ the vector 1 2 (⎕DR 83) and never reaches the 326 path; alongside a
       ⍝ second value it picks to ⊂1 2 itself, which does.
@@ -347,8 +377,8 @@
 
     ∇ Test_bind_numbered_parameter_reuse;db;sh
       ⍝ Regression pin on SQLite semantics (no bind mutant can kill it): the
-      ⍝ count contract is sqlite3_bind_parameter_count — the LARGEST parameter
-      ⍝ index, not the number of ?s — so 'SELECT ?1, ?1' takes ONE value,
+      ⍝ count contract is sqlite3_bind_parameter_count, the LARGEST parameter
+      ⍝ index rather than the number of ?s, so 'SELECT ?1, ?1' takes ONE value,
       ⍝ bound to both sites.
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT ?1, ?1'
@@ -360,7 +390,7 @@
 
     ∇ Test_bind_text_rejects_embedded_nul;db;sh
       ⍝ <0UTF8[] marshalling NUL-terminates and nBytes ¯1 makes sqlite strlen,
-      ⍝ so everything past ⎕UCS 0 vanishes with rc SQLITE_OK — verified: 'ab',
+      ⍝ so everything past ⎕UCS 0 vanishes with rc SQLITE_OK. Verified: 'ab',
       ⍝ NUL,'cd' stored hex 6162. Same contract as prepare_v2: refuse the NUL.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
@@ -371,7 +401,7 @@
 
     ∇ Test_bind_text_rejects_leading_nul;db;sh
       ⍝ Worst case: a leading NUL truncates to EMPTY TEXT, which
-      ⍝ Test_bind_text_empty_string declares legal — total loss, valid-looking.
+      ⍝ Test_bind_text_empty_string declares legal: total loss, valid-looking.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
       T.Eq 8 ({sqlite3.bind_text sh 1 ((⎕UCS 0),'abc')} T.En 0)
@@ -436,7 +466,7 @@
       sqlite3.finalize sh
       ⍝ Same contract on EVERY reject branch: hoisting only some checks
       ⍝ passes the NUL case and still binds 'good' on the others. The blob
-      ⍝ range check (#8) is its own reject branch and needs the same proof.
+      ⍝ range check is its own reject branch and needs the same proof.
       sh←sqlite3.prepare_v2 db 'SELECT typeof(?), typeof(?)'
       T.Eq 8 ({sqlite3.bind sh ('good' (1 2 256))} T.En 0)
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
@@ -500,8 +530,8 @@
       ⍝ bind_text singled out: chknul MISDIAGNOSES a rank-2 char array with a
       ⍝ NUL in it, where the other typed entries' raw ⎕NA faults are at least
       ⍝ accurate. The guard covers everything that is not simple char rank ≤1:
-      ⍝ rank-2 without a NUL is ⎕EN 4 today, nested char ⎕EN 5, numeric ⎕EN 11
-      ⍝ — all become a named ⎕EN 8.
+      ⍝ rank-2 without a NUL is ⎕EN 4 today, nested char ⎕EN 5, numeric ⎕EN 11.
+      ⍝ All become a named ⎕EN 8.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
       T.Eq 8 ({sqlite3.bind_text sh 1 (2 2⍴'ab',(⎕UCS 0),'c')} T.En 0)
@@ -522,12 +552,11 @@
     ∇
 
     ∇ Test_bind_rejects_unsupported_value;db;sh
-      ⍝ A value bind cannot represent is a caller fault. The stashed reference
-      ⍝ bound NULL silently instead, which turns a typo into corrupt data.
-      ⍝ Operand is a genuinely NESTED rank-1 value — (⊂1 2)(⊂3 4), each
-      ⍝ element itself enclosing a vector, ⎕DR 326 — not a numeric-vector
-      ⍝ blob candidate (⊂1 2 alone would be one now: #8 legalises exactly
-      ⍝ that shape). Also pins that isblob's shape guard, not a bare ⎕NA
+      ⍝ A value bind cannot represent is a caller fault; binding NULL instead
+      ⍝ would turn a typo into corrupt data. Operand is a genuinely NESTED
+      ⍝ rank-1 value, (⊂1 2)(⊂3 4), each element itself enclosing a vector,
+      ⍝ ⎕DR 326, and not a numeric-vector blob candidate (⊂1 2 alone would be
+      ⍝ one, since a numeric vector is exactly the blob shape). Also pins that isblob's shape guard, not a bare ⎕NA
       ⍝ marshalling failure, is what rejects it.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE s = ?'
@@ -563,7 +592,7 @@
 
     ∇ Test_bind_lone_empty_string_is_one_value;db;sh
       ⍝ '' is a simple char vector, so the lone-string rule makes it ONE empty
-      ⍝ text value — not zero values (which is ⍬, and a count mismatch).
+      ⍝ text value, not zero values (which is ⍬, and a count mismatch).
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE rt (s TEXT)'
       sh←sqlite3.prepare_v2 db 'INSERT INTO rt VALUES (?)'
@@ -591,7 +620,7 @@
     ⍝ ─── parameter name/index discovery ─────────────────────────────────────
 
     ∇ Test_bind_parameter_name_returns_sigil_and_name;db;sh
-      ⍝ The name INCLUDES its sigil (: @ $) — the same string a caller
+      ⍝ The name INCLUDES its sigil (: @ $), the same string a caller
       ⍝ writes in SQL and passes back into bind_parameter_index. One
       ⍝ statement mixes all three sigils plus an anonymous ? so a
       ⍝ hardcoded or one-sigil implementation cannot pass by accident.
@@ -605,7 +634,7 @@
     ∇
 
     ∇ Test_bind_parameter_name_anonymous_is_empty;db;sh
-      ⍝ A bare ? has an index but no name — NULL from sqlite3, empty
+      ⍝ A bare ? has an index but no name: NULL from sqlite3, empty
       ⍝ through cstr. Distinguishes a real wrapper from one that echoes
       ⍝ back "?" or invents a placeholder name.
       db←sqlite3.open ':memory:'
@@ -617,7 +646,7 @@
 
     ∇ Test_bind_parameter_name_out_of_range_is_empty;db;sh
       ⍝ Same no-validation contract as column_name: sqlite3 answers NULL
-      ⍝ for an out-of-range index, including 0 — cstr turns that into ''.
+      ⍝ for an out-of-range index, including 0; cstr turns that into ''.
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'
       T.Eq '' (sqlite3.bind_parameter_name sh 0)
@@ -640,7 +669,7 @@
     ∇
 
     ∇ Test_bind_parameter_index_missing_name_is_zero;db;sh
-      ⍝ sqlite3's own not-found sentinel is 0 — data, not a caller fault
+      ⍝ sqlite3's own not-found sentinel is 0: data, not a caller fault
       ⍝ (unlike chkidx's 1…n refusal for the numeric bind_* family).
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT 1 WHERE :a = ? OR @b = $c'

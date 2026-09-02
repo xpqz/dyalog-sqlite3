@@ -3,17 +3,17 @@
 ⍝ instead of ⎕NULL.
 ⍝
 ⍝ Representation: a BLOB is a simple numeric VECTOR (rank exactly 1),
-⍝ elements integers 0…255 — never a scalar (rank 0 numeric is already
+⍝ elements integers 0…255, never a scalar (rank 0 numeric is already
 ⍝ claimed by int/double dispatch) and never a matrix.
 ⍝
 ⍝ To bind ONE blob as the SOLE value, an explicit ⊂ is REQUIRED:
-⍝ bind sh (⊂bytevec). This is the OPPOSITE of text's rule — bind
-⍝ auto-encloses a bare char array (bind sh 'DYLG' is already one value) —
+⍝ bind sh (⊂bytevec). This is the OPPOSITE of text's rule: bind
+⍝ auto-encloses a bare char array (bind sh 'DYLG' is already one value),
 ⍝ because unenclosed (1 2 3) as the whole vals argument must go on
 ⍝ meaning three int parameters, unchanged (regression-pinned below).
 ⍝
 ⍝ At a STRAND position alongside other values, no explicit ⊂ is needed:
-⍝ bind sh ('x' (1 2 3)) — verified live before writing that stranding
+⍝ bind sh ('x' (1 2 3)). Verified live before writing that stranding
 ⍝ encloses each item once and pick discloses once, netting to the bare
 ⍝ disclosed vector at that position regardless of how it got there.
 ⍝
@@ -44,7 +44,7 @@
     ∇ Test_bind_blob_roundtrips_bytes;bytes;db;sh
       ⍝ Every byte value 0…255 survives, including ones that would truncate
       ⍝ text (0) or that a signed-byte bug would corrupt (128…255). ⍳256
-      ⍝ under this file's ⎕IO←0 is exactly 0…255 — 0,255,(⍳254) is the
+      ⍝ under this file's ⎕IO←0 is exactly 0…255; 0,255,(⍳254) is the
       ⍝ ⎕IO←1 spelling and silently omits 254 and duplicates 0.
       db←Fixture
       bytes←⍳256
@@ -59,9 +59,9 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_bind_blob_roundtrips_one_byte;db;sh
+    ∇ Test_bind_blob_roundtrips_one_byte;db;sh;sh2
       ⍝ ⎕NA's >U1[] output collapses a length-1 result to a SCALAR, not the
-      ⍝ vector every other length gets — verified live: rank 0, ⎕DR 163.
+      ⍝ vector every other length gets. Verified live: rank 0, ⎕DR 163.
       ⍝ Left unfixed, isblob then refuses to rebind it: a 1-byte blob read
       ⍝ back could never be written back, breaking the one thing this issue
       ⍝ exists for.
@@ -73,7 +73,7 @@
       sh←sqlite3.prepare_v2 db 'SELECT v FROM b'
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
       T.Eq (,137) (sqlite3.column_blob sh 0)
-      ⍝ round-trip: bind what was just read, on a FRESH statement — sh has
+      ⍝ round-trip: bind what was just read, on a FRESH statement. sh has
       ⍝ zero parameters, it's the SELECT.
       sh2←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
       T.Eq sqlite3.SQLITE_OK (sqlite3.bind_blob sh2 1 (sqlite3.column_blob sh 0))
@@ -99,10 +99,8 @@
     ∇
 
     ∇ Test_bind_blob_rejects_out_of_range_bytes;db;msg;sh
-      ⍝ Passes today's suite unmodified for an unrelated reason (rank-1
-      ⍝ numerics are unconditionally 'array values are not supported' on
-      ⍝ main) — the message content is what actually discriminates the new
-      ⍝ blob-range guard from that older, broader rejection.
+      ⍝ The message content, not the ⎕EN, is what separates the byte-range
+      ⍝ guard from the broader shape rejection: both signal 8.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
       T.Eq 8 ({sqlite3.bind_blob sh 1 (1 2 256)} T.En 0)
@@ -119,31 +117,29 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_bind_blob_rejects_decf_near_integral_directly;db;sh;⎕FR
-      ⍝ isblob's allowlist admits DECF (⎕FR←1287); bind_blob itself does
-      ⍝ NOT localise ⎕FR the way bind's dispatcher does — so isbytes
-      ⍝ must localise it, or a near-integral DECF value silently drops its
-      ⍝ fraction through THIS entry point specifically, while bind (which
-      ⍝ does localise ⎕FR, for its own numeric branches) correctly refuses
-      ⍝ the identical value. Verified live before the fix: bind_blob stored
-      ⍝ 010203 with rc SQLITE_OK; bind signalled ⎕EN 8.
-      ⎕FR←1287
-      db←Fixture
-      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
-      T.Eq 8 ({sqlite3.bind_blob sh 1 ((1+1E¯20) 2 3)} T.En 0)
-      sqlite3.finalize sh
-      sqlite3.close db
-    ∇
+    ⍝ Byte-range validation is a tolerant comparison (val=⌊val) and it has two
+    ⍝ entry points, so there are four cells to cover: an F8 element and a DECF
+    ⍝ element, reached through bind_blob and through bind.
+    ⍝
+    ⍝ Which tolerance governs is decided by isbytes, not by the argument.
+    ⍝ isbytes localises ⎕FR←1287, which does two things: it stops a DECF
+    ⍝ argument being coerced to F8 first, where a fraction below F8's
+    ⍝ precision would vanish outright with no tolerance involved at all, and
+    ⍝ it puts the surviving comparison under ⎕DCT (default 1E¯28) rather than
+    ⍝ ⎕CT, whatever the argument's own type. ⎕CT therefore never gets a say
+    ⍝ here. Measured on the session across six variants of the predicate:
+    ⍝ ⎕DCT←0 with ⎕FR←1287 refuses both values below, dropping ⎕DCT←0 accepts
+    ⍝ the DECF one, and dropping ⎕FR←1287 accepts both. That is what makes the
+    ⍝ two argument types separately load-bearing. All of it is measured
+    ⍝ against bind_blob, which reaches isbytes with no tolerance of its own
+    ⍝ in scope; see the dispatcher cells below for why they cannot show it.
+    ⍝
+    ⍝ A probe value must sit INSIDE the band it is aimed at or the test passes
+    ⍝ on the untouched library for an unrelated reason. 1E¯20, which these
+    ⍝ tests used to carry, is outside 1E¯28 and pinned nothing.
 
-    ∇ Test_bind_blob_rejects_near_integral_bytes;db;sh
-      ⍝ Blob elements are ordinary F8 numbers, governed by ⎕CT (default
-      ⍝ 1E¯14) — NOT ⎕DCT, which is DECF-specific and does nothing for
-      ⍝ them (verified live: 1+1E¯15 compares equal to 1 under ⎕DCT←0
-      ⍝ alone). ⎕CT is DYNAMICALLY scoped and bind never localises it, so
-      ⍝ isbytes must — or this fraction silently vanishes through the
-      ⍝ tolerant val=⌊val comparison — the same class of bug ⎕FR-locali-
-      ⍝ sation guards against elsewhere, through a fresh predicate, and a
-      ⍝ fresh wrong variable on the first attempt at fixing it here.
+    ∇ Test_bind_blob_rejects_near_integral_f8_byte;db;sh
+      ⍝ bind_blob, F8 argument.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
       T.Eq 8 ({sqlite3.bind_blob sh 1 (1 (1+1E¯15) 3)} T.En 0)
@@ -151,11 +147,27 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_bind_rejects_near_integral_blob_element;db;sh
-      ⍝ bind localises ⎕DCT and ⎕FR for its OWN numeric branches but never
-      ⍝ ⎕CT; this pins that a shared, self-contained isbytes rejects
-      ⍝ the same near-integral value reached through bind, not just
-      ⍝ bind_blob directly — proving the two callers cannot drift.
+    ∇ Test_bind_blob_rejects_near_integral_decf_byte;db;sh;⎕FR
+      ⍝ bind_blob, DECF argument: the cell that fails if ⎕DCT←0 is dropped.
+      ⍝ Measured on the session before the fix, isbytes accepted this value
+      ⍝ and bind_blob stored 010203 with rc SQLITE_OK, dropping the fraction
+      ⍝ in silence, while bind refused the identical value.
+      ⎕FR←1287
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
+      T.Eq 8 ({sqlite3.bind_blob sh 1 ((1+1E¯30) 2 3)} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_rejects_near_integral_f8_blob_element;db;sh
+      ⍝ The same value through the dispatcher, which is the route most
+      ⍝ callers use. Measured: this cell and its DECF sibling below kill no
+      ⍝ mutant on their own, because bind localises ⎕DCT←0 and ⎕FR←1287 for
+      ⍝ its own numeric branches and dynamic scoping hands both to isbytes.
+      ⍝ They fail only if BOTH sets of guards go, so they are contract pins
+      ⍝ on the documented entry point rather than the cells carrying the
+      ⍝ information. bind_blob's two above are those.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v, s) VALUES (?, ?)'
       T.Eq 8 ({sqlite3.bind sh ((1 (1+1E¯15) 3) 'tag')} T.En 0)
@@ -163,8 +175,18 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_bind_rejects_near_integral_decf_blob_element;db;sh;⎕FR
+      ⍝ Refused twice over, for the reason given above.
+      ⎕FR←1287
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'INSERT INTO b (v, s) VALUES (?, ?)'
+      T.Eq 8 ({sqlite3.bind sh (((1+1E¯30) 2 3) 'tag')} T.En 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_bind_blob_accepts_boolean_vector;db;sh
-      ⍝ ⎕DR 1 0 1 0 is 11 (Boolean/bit-packed) — absent from the numeric
+      ⍝ ⎕DR 1 0 1 0 is 11 (Boolean/bit-packed), absent from the numeric
       ⍝ allowlist bind's other branches use, but <U1[] marshals it fine
       ⍝ (verified live) and 0/1 is trivially in byte range. Both entry
       ⍝ points must accept it.
@@ -216,7 +238,7 @@
     ⍝ ─── the bind convenience ────────────────────────────────────────────────
 
     ∇ Test_bind_dispatches_numeric_vector_to_blob;bytes;db;sh
-      ⍝ A bare numeric vector strand position dispatches to blob — no
+      ⍝ A bare numeric vector strand position dispatches to blob, with no
       ⍝ explicit ⊂ needed there; only a SOLE unenclosed vector still means
       ⍝ N separate int params (Test_bind_lone_vector_is_still_n_int_params).
       db←Fixture
@@ -246,7 +268,7 @@
 
     ∇ Test_bind_blob_direct_call_on_nested_value_signals_shape;db;sh
       ⍝ Calling bind_blob directly (bypassing the dispatcher) with a
-      ⍝ genuinely nested value must fail on isblob's shape guard — ⎕EN 8 —
+      ⍝ genuinely nested value must fail on isblob's shape guard with ⎕EN 8,
       ⍝ not fall through into raw ⎕NA marshalling (⎕EN 5/11).
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'
@@ -289,7 +311,7 @@
     ∇
 
     ∇ Test_bind_still_rejects_matrix;db;sh
-      ⍝ Rank ≥2 stays "array values are not supported" — blob claims only
+      ⍝ Rank ≥2 stays "array values are not supported": blob claims only
       ⍝ rank exactly 1.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT ?'
@@ -312,8 +334,8 @@
     ∇
 
     ∇ Test_row_returns_blob_bytes;bytes;db;sh
-      ⍝ The TODO this issue closes: row's :else branch silently returned
-      ⍝ ⎕NULL for every BLOB. Called directly, not just through table.
+      ⍝ row's own BLOB branch, reached directly rather than through table:
+      ⍝ returning ⎕NULL here would be indistinguishable from a NULL column.
       db←Fixture
       bytes←10 20 30
       sh←sqlite3.prepare_v2 db 'INSERT INTO b (v) VALUES (?)'

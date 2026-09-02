@@ -2,7 +2,7 @@
 ⍝ Tests for the sqlite3 C-API bindings. Databases are :memory: except the
 ⍝ open-placement pin, which needs a real path (pre-cleaned, asserted absent).
 ⍝
-⍝ sqlite3 and T are injected by T.Run — Dyalog does not resolve unqualified
+⍝ sqlite3 and T are injected by T.Run: Dyalog does not resolve unqualified
 ⍝ names up the namespace chain.
 
     ⎕IO←0 ⋄ ⎕ML←1
@@ -25,12 +25,23 @@
       T.Ok 'libversion_number is at least 3.0.0' (sqlite3.libversion_number≥3000000)
     ∇
 
-    ∇ Test_sourceid
-      T.Ok 'sourceid is non-empty' (0≠≢sqlite3.sourcecid)
+    ∇ Test_sourceid;v
+      ⍝ Non-empty alone passes for a constant, and for libversion returned
+      ⍝ by mistake. sourceid is a timestamp followed by the source hash, so
+      ⍝ the shape is pinned and the two metadata calls are pinned apart.
+      v←sqlite3.sourceid
+      T.Ok 'sourceid is long enough for a timestamp and a hash' (40≤≢v)
+      T.Eq '--' (v[4 7])
+      T.Eq '::' (v[13 16])
+      T.Ok 'a hash follows the timestamp' (∧/v[20+⍳20]∊'0123456789abcdef')
+      T.Ok 'sourceid is not libversion' (v≢sqlite3.libversion)
     ∇
 
     ∇ Test_threadsafe
-      T.Ok 'threadsafe is 0 or 1' (sqlite3.threadsafe∊0 1)
+      ⍝ sqlite3.h documents three legal answers, not two: 2 is
+      ⍝ SQLITE_THREADSAFE=2, the multi-thread build. Pinning 0 1 would fail a
+      ⍝ legitimate library rather than a wrong wrapper.
+      T.Ok 'threadsafe is 0, 1 or 2' (sqlite3.threadsafe∊0 1 2)
     ∇
 
     ⍝ ─── connection lifecycle ────────────────────────────────────────────────
@@ -43,7 +54,7 @@
 
     ∇ Test_exec_rejects_embedded_nul;db;en
       ⍝ <0UTF8[] marshalling NUL-terminates, so exec runs only the statements
-      ⍝ before an embedded ⎕UCS 0 — silently. exec is the README-documented
+      ⍝ before an embedded ⎕UCS 0, silently. exec is the README-documented
       ⍝ multi-statement route, so this is the likeliest place to meet the bug.
       ⍝ :Trap, not T.En: a result-less tradfn cannot be called inside a dfn.
       db←sqlite3.open ':memory:'
@@ -87,17 +98,33 @@
       T.Eq 8 ({sqlite3.open (':memory:',(⎕UCS 0),'ignored')} T.En 0)
     ∇
 
+    ∇ r←TmpDir
+      ⍝ $TMPDIR with a guaranteed trailing separator. A hard-coded /tmp is
+      ⍝ not writable everywhere and is not this platform's temporary
+      ⍝ directory on macOS.
+      r←2 ⎕NQ'.' 'GetEnvironment' 'TMPDIR'
+      :If 0=≢r
+          r←'/tmp'
+      :EndIf
+      :If '/'≠⊃⌽r
+          r,←'/'
+      :EndIf
+    ∇
+
     ∇ Test_open_refusal_creates_nothing;path
       ⍝ Placement pin: a guard after sqlite3_open signals identically, but the
-      ⍝ truncated file is already on disk and its handle has leaked.
-      path←'/tmp/sqlite3-apl-test-nul.db'
+      ⍝ truncated file is already on disk and its handle has leaked. The one
+      ⍝ test on this route that needs a real path (coderules 17); it asserts
+      ⍝ the file absent rather than creating one, and pre-deletes so a stale
+      ⍝ file from an earlier run cannot make the assertion fail spuriously.
+      path←TmpDir,'sqlite3-apl-test-nul.db'
       {}⎕NDELETE⍠1⊢path
       T.Eq 8 ({sqlite3.open (path,(⎕UCS 0),'-ignored')} T.En 0)
       T.Ok 'truncated path must not exist' (~⎕NEXISTS path)
     ∇
 
     ∇ Test_compileoption_used_rejects_embedded_nul
-      ⍝ Takes a bare char vector — the ⊂ the C call needs is applied inside
+      ⍝ Takes a bare char vector; the ⊂ the C call needs is applied inside
       ⍝ the wrapper, not by the caller. Without the guard this queries the
       ⍝ truncated option name and returns a confident 0 or 1.
       T.Eq 8 ({sqlite3.compileoption_used ('THREADSAFE',(⎕UCS 0),'x')} T.En 0)
@@ -108,9 +135,22 @@
       T.Eq 0 (sqlite3.compileoption_used 'NO_SUCH_OPTION_XYZZY')
     ∇
 
-    ∇ Test_open_signals_on_unopenable_path
-      ⍝ sqlite3_open returns SQLITE_CANTOPEN, which errch must turn into a signal.
-      T.Eq 11 ({sqlite3.open '/nonexistent-directory/db.sqlite'} T.En 0)
+    ∇ Test_open_unopenable_path_signals_and_names_both_halves;en;msg
+      ⍝ One pin for the whole failed-open contract, previously spread over
+      ⍝ three tests against the same fixture. A failed open still returns a
+      ⍝ live handle whose errmsg explains the failure; open reads it, closes
+      ⍝ the handle, then signals. Both halves of the message matter: an
+      ⍝ errmsg-only message drops the result code, and a symbol-only one
+      ⍝ drops the reason.
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.open '/nonexistent-directory/db.sqlite'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'rcsym half names SQLITE_CANTOPEN' (∨/'SQLITE_CANTOPEN'⍷msg)
+      T.Ok 'errmsg half explains the failure' (∨/'unable to open'⍷msg)
     ∇
 
     ⍝ ─── query results ───────────────────────────────────────────────────────
@@ -131,17 +171,37 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_table_empty_result;db;sh
-      ⍝ No rows must not be mistaken for a failed step.
+    ∇ Test_table_empty_result;db;r;sh
+      ⍝ No rows must not be mistaken for a failed step, and must not change
+      ⍝ the RANK of the answer: every non-empty result is a matrix, so an
+      ⍝ empty one is a 0-row matrix with the statement's column count. A
+      ⍝ rank-1 ⍬ makes r[;0] a RANK ERROR on exactly the result a caller is
+      ⍝ least likely to have tested. The second assertion additionally pins
+      ⍝ the PROTOTYPE as numeric: ≡ separates 0 2⍴⍬ from 0 2⍴'', and the
+      ⍝ statement's columns are INTEGER and TEXT, so neither type has a
+      ⍝ claim and the empty shape carries no type information either way.
       db←Fixture
-      sh←sqlite3.prepare_v2 db 'SELECT i FROM t WHERE i = 99'
-      T.Eq (0⍴⍬) (sqlite3.table sh)
+      sh←sqlite3.prepare_v2 db 'SELECT i, s FROM t WHERE i = 99'
+      r←sqlite3.table sh
+      T.Eq (0 2) (⍴r)
+      T.Eq (0 2⍴⍬) r
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_table_no_columns_is_zero_by_zero;db;sh
+      ⍝ A statement that declares no columns yields no rows either; the same
+      ⍝ rank rule applies, so the column count comes from column_count and
+      ⍝ not from a row that never arrives.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'CREATE TABLE z (a)'
+      T.Eq (0 0) (⍴sqlite3.table sh)
       sqlite3.finalize sh
       sqlite3.close db
     ∇
 
     ∇ Test_column_text_roundtrips_multibyte_utf8;db;sh
-      ⍝ len is STRLEN, a BYTE count, while the result is decoded as UTF-8 — so
+      ⍝ len is STRLEN, a BYTE count, while the result is decoded as UTF-8, so
       ⍝ multi-byte text exercises buffer arithmetic that pure ASCII hides.
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (s TEXT)'
@@ -160,7 +220,9 @@
       sqlite3.exec db 'INSERT INTO t VALUES ('''')'
       sh←sqlite3.prepare_v2 db 'SELECT s FROM t'
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
-      T.Eq 0 (≢sqlite3.column_text sh 0)
+      ⍝ Match against '', not 0=≢: the count is also 0 for ⍬, so the weaker
+      ⍝ form accepts a numeric empty where text is required.
+      T.Eq '' (sqlite3.column_text sh 0)
       sqlite3.finalize sh
       sqlite3.close db
     ∇
@@ -200,7 +262,7 @@
     ∇
 
     ∇ Test_column_name_out_of_range_is_empty;db;sh
-      ⍝ sqlite3_column_name answers an out-of-range index with NULL — same
+      ⍝ sqlite3_column_name answers an out-of-range index with NULL: the same
       ⍝ segfault class through STRLEN.
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT 1 AS a'
@@ -211,7 +273,7 @@
     ∇
 
     ∇ Test_compileoption_get_end_is_empty;n
-      ⍝ sqlite3_compileoption_get returns NULL past the last option — the C
+      ⍝ sqlite3_compileoption_get returns NULL past the last option, the C
       ⍝ idiom's loop sentinel, so '' is the natural APL end marker, and the
       ⍝ strlen read must not segfault on it.
       T.Ok 'first option is non-empty' (0≠≢sqlite3.compileoption_get 0)
@@ -265,7 +327,7 @@
 
     ∇ Test_column_decltype_computed_column_is_empty;db;sh
       ⍝ decltype answers NULL for an expression with no declared type.
-      ⍝ column_type (runtime) would call this 'integer' — decltype must
+      ⍝ column_type (runtime) would call this 'integer'; decltype must
       ⍝ not be confused with it.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i+1 FROM t'
@@ -285,8 +347,8 @@
 
     ∇ Test_stmt_readonly_true_for_select;db;sh
       ⍝ A SELECT cannot modify the database. sqlite3's own contract is
-      ⍝ "true (non-zero)", not specifically 1 — same hedge as
-      ⍝ Test_threadsafe — so this checks non-zero, not exact equality.
+      ⍝ "true (non-zero)", not specifically 1, the same hedge as
+      ⍝ Test_threadsafe, so this checks non-zero rather than exact equality.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i FROM t'
       T.Ok 'stmt_readonly is truthy for SELECT' (0≠sqlite3.stmt_readonly sh)
@@ -296,13 +358,89 @@
 
     ∇ Test_stmt_readonly_false_for_insert;db;sh
       ⍝ Paired with the SELECT case: a stub hardcoding constant-truthy or
-      ⍝ constant-zero fails one of the two. False is unambiguously 0 —
+      ⍝ constant-zero fails one of the two. False is unambiguously 0, so
       ⍝ no hedge needed on this side.
       db←Fixture
       sh←sqlite3.prepare_v2 db 'INSERT INTO t (i) VALUES (99)'
       T.Eq 0 (sqlite3.stmt_readonly sh)
       sqlite3.finalize sh
       sqlite3.close db
+    ∇
+
+    ∇ Test_column_bytes_is_a_byte_count;db;sh
+      ⍝ BYTES, not characters: the text below is 11 characters and 13 bytes,
+      ⍝ so a wrapper wired to a character count cannot pass. column_text's
+      ⍝ own buffer arithmetic depends on this being the byte count, and the
+      ⍝ blob column pins that the same call serves both types.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (s TEXT, b BLOB)'
+      sqlite3.exec db 'INSERT INTO t VALUES (''héllo wörld'', x''00ff10'')'
+      sh←sqlite3.prepare_v2 db 'SELECT s, b FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 13 (sqlite3.column_bytes sh 0)
+      T.Eq 11 (≢sqlite3.column_text sh 0)
+      T.Eq 3 (sqlite3.column_bytes sh 1)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_int64_reads_above_2p53_exactly;db;sh;⎕FR
+      ⍝ The read half of the int64 contract; the write half is pinned in
+      ⍝ test_bind. 2*53+1 is the first integer F8 cannot hold, so a wrapper
+      ⍝ declared I4, or one routed through a double, comes back one short.
+      ⍝ Subtracting 2*53 is the discriminator: comparing the value itself
+      ⍝ would pass on ...992 too, because a DECF against F8 comparison uses
+      ⍝ ⎕CT and 1 in 2*53 is well inside it.
+      ⎕FR←1287
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 9007199254740993, CAST(9007199254740993 AS TEXT)'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 1 ((sqlite3.column_int64 sh 0)-2*53)
+      ⍝ Cross-check against sqlite3's own rendering, so the pin does not rest
+      ⍝ on APL arithmetic alone.
+      T.Eq '9007199254740993' (sqlite3.column_text sh 1)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_int_truncates_above_32_bits;db;sh
+      ⍝ sqlite3_column_int is declared I4 and sqlite3 documents the result as
+      ⍝ truncated when the value does not fit. Pinned as the contract it is,
+      ⍝ so a caller reaches for column_int64 by decision rather than by
+      ⍝ discovering a negative number in their data.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 3000000000'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq ¯1294967296 (sqlite3.column_int sh 0)
+      T.Eq 3000000000 (sqlite3.column_int64 sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_exec_runs_every_statement;db;sh
+      ⍝ exec is the documented multi-statement route, since prepare_v2
+      ⍝ refuses a second statement. Only the last INSERT distinguishes a real
+      ⍝ multi-statement run from one that stopped after the CREATE.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)'
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t ORDER BY i'
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_dylibext_tracks_the_platform
+      ⍝ The Dyalog helper library holding MEMCPY and STRLEN is named
+      ⍝ differently on every platform and ⎕NA adds no extension of its own, so
+      ⍝ a hard-coded name makes the whole binding macOS-only. That is
+      ⍝ invisible to a suite which only ever runs on macOS, so the mapping
+      ⍝ takes the platform as an argument and all four answers are pinned from
+      ⍝ here; only the last line depends on where the suite is running.
+      T.Eq '.dll' (sqlite3.dylibext 'Win-64')
+      T.Eq '.dylib' (sqlite3.dylibext 'Mac-64')
+      T.Eq '.so' (sqlite3.dylibext 'Linux-64')
+      T.Eq '.so' (sqlite3.dylibext 'AIX-64')
+      T.Eq ('dyalog64',sqlite3.dylibext ⊃'.'⎕WG'APLVersion') sqlite3.dyalib
     ∇
 
     ∇ Test_column_count_takes_a_scalar_handle;db;sh
@@ -317,7 +455,7 @@
     ∇ Test_data_count_zero_before_first_step;db;sh
       ⍝ column_count is schema-level (columns the SELECT declares) and is
       ⍝ available before ever stepping; data_count is row-level and is 0
-      ⍝ until a row exists — the exact contrast this wrapper exists for.
+      ⍝ until a row exists. That contrast is what this wrapper exists for.
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT 1, 2, 3'
       T.Eq 3 (sqlite3.column_count sh)
@@ -368,7 +506,7 @@
       sh←sqlite3.prepare_v2 db 'SELECT 1'
       rc←sqlite3.finalize sh
       T.Eq sqlite3.SQLITE_OK rc
-      ⍝ The common case — stepped to DONE, then finalized — must also be OK:
+      ⍝ The common case, stepped to DONE and then finalized, must also be OK:
       ⍝ finalize repeats the last step's ERROR code, not its last code.
       sh←sqlite3.prepare_v2 db 'SELECT 1'
       T.Eq (1 1⍴1) (sqlite3.table sh)
@@ -376,36 +514,100 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_rc_wrappers_are_shy;fn;fns
-      ⍝ The convention, complete: a wrapper whose result is a STATUS CODE
-      ⍝ returns it shy — callers who want it assign it (or ⊢), and bare
-      ⍝ statement-position calls print nothing on the session route. step is
-      ⍝ NOT here: its rc is first-hand, unchecked information (ROW/DONE/a
-      ⍝ real error), and shying it would silence the only report of a failed
-      ⍝ step. exec and close check-and-discard via errch and return nothing.
-      ⍝ ⎕AT first item: ¯1 shy, 1 non-shy, 0 none (also what an undefined
-      ⍝ name reports); the triple additionally pins monadic non-operator.
-      fns←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings' 'busy_timeout' 'extended_result_codes'
-      T.Ok 'shy set is complete' (12=≢fns)
-      :for fn :in fns
+    ⍝ ─── the result contract ─────────────────────────────────────────────────
+    ⍝
+    ⍝ Every APL-defined function in the library belongs to exactly one of the
+    ⍝ four sets below, and Test_wrapper_result_contract_is_complete checks
+    ⍝ that the partition still covers the library. The sets are functions
+    ⍝ rather than literals inside one test so that the completeness check and
+    ⍝ the two ⎕AT checks cannot disagree about what the library contains.
+    ⍝
+    ⍝ ⎕AT's first item is (result, valence, operator): ¯1 shy, 1 non-shy, 0
+    ⍝ none, which is also what an undefined name reports.
+
+    ∇ r←NiladicValue
+      ⍝ Result IS the requested value, no argument.
+      r←'libversion' 'libversion_number' 'sourceid' 'threadsafe'
+    ∇
+
+    ∇ r←MonadicValue
+      ⍝ Result IS the requested value. Shy-ifying any of these blanks a
+      ⍝ README transcript or an assertion, so none of them may become shy.
+      r←'compileoption_used' 'compileoption_get'
+      r,←'open' 'prepare_v2' 'step' 'row' 'table'
+      r,←'column_count' 'data_count' 'stmt_readonly' 'column_text' 'column_int' 'column_int64' 'column_bytes' 'column_double' 'column_blob' 'column_name' 'column_decltype' 'column_type'
+      r,←'last_insert_rowid' 'changes' 'total_changes' 'limit'
+      r,←'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index'
+      r,←'rcsym' 'sqlmsg' 'cstr' 'isblob' 'isbytes' 'istext' 'dylibext' 'nonfinite'
+    ∇
+
+    ∇ r←ShyStatus
+      ⍝ Result is a STATUS CODE: returned shy, so a bare statement-position
+      ⍝ call prints nothing and callers who want it assign it (or ⊢). step is
+      ⍝ NOT here: its rc is first-hand information (ROW, DONE, or a real
+      ⍝ error) and shying it would silence the only report of a failed step.
+      r←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings' 'busy_timeout' 'extended_result_codes'
+    ∇
+
+    ∇ r←NoResult
+      ⍝ Nothing to return: these check and discard, or signal, or declare.
+      r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx'
+    ∇
+
+    ∇ r←Join names
+      r←⊃{⍺,', ',⍵}/names
+    ∇
+
+    ∇ Test_wrapper_result_contract_is_complete;covered;defined;extra;missing
+      ⍝ The check that makes the three tests below mean something. Counting
+      ⍝ the literals above would be arithmetic on this file's own text and
+      ⍝ could not notice a new wrapper; asking the library what it defines
+      ⍝ can. ⎕NC separates the two kinds of function in the namespace: 3.1 is
+      ⍝ APL-defined and carries a result contract, 3.6 is a ⎕NA name (get,
+      ⍝ len, memcpy and the whole sqlite3_* surface) whose result shape is
+      ⍝ the C declaration's business and is deliberately out of scope here.
+      defined←{⍵/⍨3.1=sqlite3.⎕NC ⍵}{⍵~' '}¨↓sqlite3.⎕NL 3
+      T.Ok 'the library defines APL functions at all' (0≠≢defined)
+      covered←NiladicValue,MonadicValue,ShyStatus,NoResult
+      missing←defined~covered
+      extra←covered~defined
+      :If 0≠≢missing
+          ('library functions with no declared result contract: ',Join missing)⎕SIGNAL 8
+      :EndIf
+      :If 0≠≢extra
+          ('declared here but not defined in the library: ',Join extra)⎕SIGNAL 8
+      :EndIf
+    ∇
+
+    ∇ Test_rc_wrappers_are_shy;fn
+      :for fn :in ShyStatus
           T.Eq (fn (¯1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
     ∇
 
-    ∇ Test_value_wrappers_are_not_shy;fn;fns
-      ⍝ The other half of the contract: a result that IS the requested value
-      ⍝ displays. Without this pin, shy-ifying table or column_text — which
-      ⍝ blanks every README transcript that shows output — passes the suite.
-      fns←'step' 'table' 'row' 'column_count' 'last_insert_rowid' 'changes' 'total_changes' 'data_count' 'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index' 'column_decltype' 'stmt_readonly' 'limit'
-      T.Ok 'non-shy set is non-trivial' (14=≢fns)
-      :for fn :in fns
+    ∇ Test_value_wrappers_are_not_shy;fn
+      ⍝ Split by valence, since ⎕AT's second element is it: the four library
+      ⍝ metadata calls take no argument, everything else takes one.
+      :for fn :in NiladicValue
+          T.Eq (fn (1 0 0)) (fn (⊃sqlite3.⎕AT fn))
+      :endfor
+      :for fn :in MonadicValue
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
+      :endfor
+    ∇
+
+    ∇ Test_resultless_wrappers_have_no_result;fn
+      ⍝ The fourth set, otherwise unchecked: giving one of these a result
+      ⍝ would change what a bare call does inside a dfn from VALUE ERROR to
+      ⍝ silently ending the dfn, which is how a masked double failure starts.
+      :for fn :in NoResult
+          T.Eq (fn 0) (fn (⊃⊃sqlite3.⎕AT fn))
       :endfor
     ∇
 
     ∇ Test_finalize_returns_deferred_step_error;db;rc;sh
       ⍝ sqlite3_finalize repeats the most recent step's error code, and frees
-      ⍝ the statement regardless — so the rc is a duplicate of an error the
+      ⍝ the statement regardless, so the rc is a duplicate of an error the
       ⍝ caller already saw from step, about a handle that no longer exists.
       ⍝ finalize therefore returns it as DATA rather than signalling in the
       ⍝ middle of teardown. (step itself SIGNALS the error first-hand.)
@@ -430,7 +632,7 @@
 
     ∇ Test_changes_counts_last_statement;db
       ⍝ One INSERT of three rows, then an UPDATE and a DELETE each touching a
-      ⍝ different count — changes must track the MOST RECENT statement only,
+      ⍝ different count. changes must track the MOST RECENT statement only,
       ⍝ so three distinct non-equal values discriminate a hardcoded answer.
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
@@ -470,14 +672,14 @@
     ∇ Test_busy_timeout_sets_value;db;sh
       ⍝ PRAGMA busy_timeout independently reads back what the C API
       ⍝ stores, via a code path wholly separate from busy_timeout's own
-      ⍝ return value — a no-op stub returning a fixed rc cannot pass this.
+      ⍝ return value. A no-op stub returning a fixed rc cannot pass this.
       ⍝
       ⍝ Not tested: wall-clock retry behaviour. Verified live (two
       ⍝ same-process connections, real on-disk file, BEGIN IMMEDIATE
       ⍝ holding a RESERVED lock): a contending write from a SECOND
       ⍝ connection driven by the SAME single-threaded caller returns
       ⍝ BUSY in single-digit ms regardless of whether the timeout is
-      ⍝ 300, 2000, or 3000 — SQLite will not sleep-and-retry when doing
+      ⍝ 300, 2000, or 3000. SQLite will not sleep-and-retry when doing
       ⍝ so cannot help (nothing else can run to release the lock while
       ⍝ this thread blocks). A wall-clock assertion would therefore
       ⍝ measure APL's single-threadedness, not this wrapper.
@@ -492,7 +694,7 @@
     ∇ Test_busy_timeout_zero_disables_it;db;sh
       ⍝ Self-contained positive control: proves the wrapper can SET a
       ⍝ nonzero value (ruling out a total no-op that never reaches the C
-      ⍝ call — :memory:'s own default is 0, so without this intermediate
+      ⍝ call, since :memory:'s own default is 0, so without this intermediate
       ⍝ read a no-op stub would pass vacuously) before proving a second
       ⍝ call changes it back to 0, rather than being latched or ignored.
       db←sqlite3.open ':memory:'
@@ -508,7 +710,7 @@
     ∇
 
     ∇ Test_busy_timeout_negative_also_disables;db;sh
-      ⍝ sqlite3 documents ms≤0 as disabling the handler, not just ms=0 —
+      ⍝ sqlite3 documents ms≤0 as disabling the handler, not just ms=0, so
       ⍝ the reason the wrapper adds no range validation of its own. This
       ⍝ backs that design decision with a live-verified assertion rather
       ⍝ than leaving it as an unchecked claim in the PR doc.
@@ -532,7 +734,7 @@
 
     ∇ Test_limit_reads_and_sets_returning_previous;afterSecondSet;db;firstSet;secondSet
       ⍝ Self-contained: proves the round trip without depending on
-      ⍝ SQLite's compiled-in default for any limit category — the
+      ⍝ SQLite's compiled-in default for any limit category. That
       ⍝ default is not part of the documented contract (sqlite3.h
       ⍝ documents the id constants, not their defaults) and does drift
       ⍝ across builds: this session's SQLITE_LIMIT_VARIABLE_NUMBER
@@ -540,7 +742,7 @@
       ⍝ self-contained-positive-control shape as the busy_timeout tests.
       ⍝ sqlite3_limit returns the PRIOR value on a set: setting once to
       ⍝ establish a known baseline, then setting again, must return the
-      ⍝ FIRST value, not the second — a wrapper that returns the new
+      ⍝ FIRST value, not the second. A wrapper that returns the new
       ⍝ value instead, or never actually sets, cannot pass both checks.
       db←sqlite3.open ':memory:'
       firstSet←sqlite3.limit db sqlite3.SQLITE_LIMIT_ATTACHED 5
@@ -553,24 +755,38 @@
 
     ∇ Test_limit_invalid_id_is_negative;db
       ⍝ sqlite3 answers an id outside the documented list with a
-      ⍝ negative number, not an error — matches the plain-call,
+      ⍝ negative number rather than an error, matching the plain-call,
       ⍝ no-validation design.
       db←sqlite3.open ':memory:'
       T.Ok 'negative for unknown id' (0>sqlite3.limit db 999 ¯1)
       sqlite3.close db
     ∇
 
+    ∇ Test_rcsym_extended_code_keeps_the_primary_symbol
+      ⍝ An extended result code is primary | (subcode<<8), so 256|rc recovers
+      ⍝ the primary symbol, which is the half a caller can act on. Reporting
+      ⍝ the bare number throws it away and leaves 'result code 1555' as the
+      ⍝ entire diagnostic for a plain constraint violation.
+      T.Eq 'SQLITE_CONSTRAINT (1555)' (sqlite3.rcsym 1555)
+      T.Eq 'SQLITE_CONSTRAINT (2067)' (sqlite3.rcsym 2067)
+      T.Eq 'SQLITE_IOERR (266)' (sqlite3.rcsym 266)
+      ⍝ Not applied to a code that IS tabulated: 100 is SQLITE_ROW, not
+      ⍝ 'SQLITE_ROW (100)'.
+      T.Eq 'SQLITE_ROW' (sqlite3.rcsym 100)
+    ∇
+
     ∇ Test_rcsym_falls_back_for_untabulated_codes
-      ⍝ Extended result codes (SQLITE_IOERR_READ is 266) are not tabulated.
-      ⍝ Reporting the number beats an INDEX ERROR out of the lookup.
-      T.Ok 'untabulated code reports its number' (∨/'266'⍷sqlite3.rcsym 266)
+      ⍝ A code whose primary half is untabulated too (256|999 is 231) has no
+      ⍝ symbol to recover. Reporting the number beats an INDEX ERROR out of
+      ⍝ the lookup.
+      T.Eq 'result code 999' (sqlite3.rcsym 999)
     ∇
 
     ∇ Test_extended_result_codes_default_is_primary;db;msg;sh
       ⍝ Off by default (sqlite3's own default, unchanged by this wrapper):
       ⍝ a UNIQUE violation reports the tabulated primary symbol. step
       ⍝ always signals ⎕EN 11 regardless of rc, so the code itself is
-      ⍝ only observable through the message text — same technique as
+      ⍝ only observable through the message text, the same technique as
       ⍝ Test_rcsym_falls_back_for_untabulated_codes.
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (i INTEGER UNIQUE)'
@@ -588,9 +804,10 @@
     ∇
 
     ∇ Test_extended_result_codes_reveals_finer_code;db;msg;sh
-      ⍝ Once requested, the SAME violation reports the untabulated
-      ⍝ extended code (2067, SQLITE_CONSTRAINT_UNIQUE) via rcsym's
-      ⍝ numeric fallback — verified live.
+      ⍝ Once requested, the SAME violation reports the untabulated extended
+      ⍝ code 2067 (SQLITE_CONSTRAINT_UNIQUE), through rcsym's primary-symbol
+      ⍝ branch: 256|2067 is 19, so the symbol survives and the number is
+      ⍝ carried alongside it.
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (i INTEGER UNIQUE)'
       sqlite3.exec db 'INSERT INTO t VALUES (1)'
@@ -602,7 +819,7 @@
       :Else
           msg←⎕DMX.EM
       :EndTrap
-      T.Ok 'extended code reported' (∨/'2067'⍷msg)
+      T.Ok 'extended code reported with its primary symbol' (∨/'SQLITE_CONSTRAINT (2067)'⍷msg)
       sqlite3.finalize sh
       sqlite3.close db
     ∇
@@ -644,19 +861,6 @@
       sqlite3.close db
     ∇
 
-    ∇ Test_open_error_names_the_fault;msg
-      ⍝ A failed open still returns a live handle whose errmsg explains the
-      ⍝ failure; the binding reads it, closes the handle, then signals.
-      msg←''
-      :Trap 11
-          {}sqlite3.open '/nonexistent-directory/db.sqlite'
-      :Else
-          msg←⎕DMX.EM
-      :EndTrap
-      T.Ok 'open signalled' (0≠≢msg)
-      T.Ok 'message explains the failure' (∨/'unable to open'⍷msg)
-    ∇
-
     ∇ Test_step_signals_on_error;db;en;msg;sh
       ⍝ Decision for the step contract: OK/ROW/DONE are information and stay
       ⍝ returned; any other rc is a first-hand error no other call reports
@@ -681,9 +885,9 @@
     ∇ Test_column_double_nonfinite_is_named;db;msg;sh;v
       ⍝ SQLite REAL holds ±Inf; Dyalog's conversion of the ⎕NA F8 result to an
       ⍝ APL number refuses it, and the raw fault's ⎕DMX.EM was the bare
-      ⍝ 'DOMAIN ERROR' (Message empty — EM is never empty, so only the
-      ⍝ CONTENT pin below discriminates). Still ⎕EN 11 — a data-domain limit,
-      ⍝ not a caller fault — but named, for BOTH signs.
+      ⍝ 'DOMAIN ERROR' (Message empty; EM is never empty, so only the
+      ⍝ CONTENT pin below discriminates). Still ⎕EN 11, a data-domain limit
+      ⍝ rather than a caller fault, but named, for BOTH signs.
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE inf (r REAL)'
       sqlite3.exec db 'INSERT INTO inf VALUES (9e999), (-9e999)'
@@ -712,6 +916,49 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_column_double_reads_a_finite_real;db;sh
+      ⍝ Positive control for the trap above, reached directly rather than
+      ⍝ through row: a handler that swallowed every value would leave the
+      ⍝ non-finite pin passing on its own.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT r FROM t WHERE i = 2'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 2.5 (sqlite3.column_double sh 0)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_column_double_does_not_relabel_other_faults;db;en;msg;rawen;rawmsg;sh
+      ⍝ The non-finite handler traps ⎕EN 11 from the ⎕NA layer, and a column
+      ⍝ argument that will not marshal as I4 raises exactly that, before the
+      ⍝ C function is ever called. Reporting it as a non-finite REAL sends
+      ⍝ the caller after a data problem that is not there, on a row whose
+      ⍝ value is an ordinary 1.5.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT 1.5'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      ⍝ The raw ⎕NA call is the reference: the wrapper must hand back that
+      ⍝ fault unchanged rather than substituting one of its own.
+      rawen←0 ⋄ rawmsg←''
+      :Trap 0
+          {}sqlite3.sqlite3_column_double sh 'x'
+      :Else
+          rawen←⎕EN ⋄ rawmsg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'the reference fault is not itself empty' (0≠≢rawmsg)
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.column_double sh 'x'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq rawen en
+      T.Eq rawmsg msg
+      T.Ok 'not relabelled as non-finite' (~∨/'non-finite'⍷msg)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
     ∇ Test_table_step_error_names_the_fault;db;msg;sh
       ⍝ table's step loop is its own error path; it must carry errmsg like
       ⍝ everything else, not a bare rcsym.
@@ -732,7 +979,7 @@
 
     ∇ Test_close_busy_names_the_fault;db;msg;sh
       ⍝ close's BUSY is the rc a caller most needs explained: the db did NOT
-      ⍝ close. Both halves pinned — the rcsym survives (an errmsg-only
+      ⍝ close. Both halves pinned: the rcsym survives (an errmsg-only
       ⍝ message would drop the code) and errmsg explains it.
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT 1'
@@ -762,9 +1009,9 @@
     ∇
 
     ∇ Test_exec_and_prepare_error_shapes_match;db;msg1;msg2
-      ⍝ #10's stated model: exec and prepare_v2 must produce the SAME
-      ⍝ 'Sqlite3 error: SYM: errmsg' shape for the identical fault, via the
-      ⍝ shared sqlmsg builder — not two independently hand-written strings.
+      ⍝ exec and prepare_v2 must produce the SAME 'Sqlite3 error: SYM:
+      ⍝ errmsg' shape for the identical fault, via the shared sqlmsg builder,
+      ⍝ not as two independently hand-written strings.
       db←sqlite3.open ':memory:'
       msg1←'' ⋄ msg2←''
       :Trap 11
@@ -795,18 +1042,6 @@
       T.Ok 'exec signalled something' (0≠≢msg)
       T.Ok 'message names the missing table' (∨/'no_such_table'⍷msg)
       sqlite3.close db
-    ∇
-
-    ∇ Test_errch_names_the_result_code;db;msg
-      ⍝ errch maps a non-OK return code to its SQLITE_* symbol.
-      msg←''
-      :Trap 11
-          sqlite3.open '/nonexistent-directory/db.sqlite'
-      :Else
-          msg←⎕DMX.EM
-      :EndTrap
-      T.Ok 'open signalled something' (0≠≢msg)
-      T.Ok 'message names SQLITE_CANTOPEN' (∨/'SQLITE_CANTOPEN'⍷msg)
     ∇
 
 :EndNamespace

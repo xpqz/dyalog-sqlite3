@@ -2,7 +2,7 @@
 ⍝ prepare_v2's handling of the unconsumed remainder of its input (pzTail).
 ⍝
 ⍝ Upstream discards it, so 'CREATE …; INSERT …' silently compiles only the
-⍝ CREATE — a wrong answer with no signal. The pzTail pointer itself points
+⍝ CREATE, a wrong answer with no signal. The pzTail pointer itself points
 ⍝ into the ⎕NA-marshalled copy of the SQL, which Dyalog frees when the call
 ⍝ returns, so the fix must never dereference it: the consumed prefix comes
 ⍝ from sqlite3_sql instead.
@@ -10,8 +10,8 @@
 ⍝ sqlite3 and T are injected by T.Run.
 ⍝
 ⍝ In the must-signal tests, the trailing close IS the leak detector: close
-⍝ routes sqlite3_close through errch, and sqlite3 answers SQLITE_BUSY if any
-⍝ statement handle survived — so a reject path that leaks fails the test at
+⍝ routes sqlite3_close through errdb, and sqlite3 answers SQLITE_BUSY if any
+⍝ statement handle survived, so a reject path that leaks fails the test at
 ⍝ the close line.
 
     ⎕IO←0 ⋄ ⎕ML←1
@@ -111,7 +111,7 @@
 
     ∇ Test_prepare_rejects_embedded_nul;db
       ⍝ ⎕NA marshals the SQL as a NUL-terminated string, so everything after
-      ⍝ an embedded ⎕UCS 0 vanishes before sqlite3 sees it — and the computed
+      ⍝ an embedded ⎕UCS 0 vanishes before sqlite3 sees it, and the computed
       ⍝ tail starts with NUL, which the probe likewise reads as empty. The
       ⍝ exact silent truncation this issue exists to kill, so refuse the NUL.
       db←sqlite3.open ':memory:'
