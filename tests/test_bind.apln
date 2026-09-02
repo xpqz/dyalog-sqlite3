@@ -267,7 +267,7 @@
 
     ∇ Test_bind_integral_dispatches_to_int64;db;sh
       ⍝ Integral numbers store as INTEGER, not REAL: 3000000000 is ⎕DR 645,
-      ⍝ and the old 645→double route gave typeof 'real'.
+      ⍝ and a 645-to-double route gives typeof 'real'.
       db←sqlite3.open ':memory:'
       sh←sqlite3.prepare_v2 db 'SELECT typeof(?)'
       T.Eq (,sqlite3.SQLITE_OK) (sqlite3.bind sh (,3000000000))

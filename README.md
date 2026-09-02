@@ -62,8 +62,8 @@ returns the contents as an APL array:
 ```
 
 `table` always returns a matrix. With no rows that is a 0-row matrix
-with one column per column of the statement, so indexing such as `r[;0]`
-works on an empty result too.
+with one column per column of the statement, so `⍴` and column indexing
+behave on an empty result exactly as they do on any other.
 
 `row` fetches the current row as a vector after a `step` that returns
 `SQLITE_ROW`, typed per column. SQL NULL comes back as `⎕NULL`; BLOB comes

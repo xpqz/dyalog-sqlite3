@@ -136,10 +136,9 @@
     ∇
 
     ∇ Test_open_unopenable_path_signals_and_names_both_halves;en;msg
-      ⍝ One pin for the whole failed-open contract, previously spread over
-      ⍝ three tests against the same fixture. A failed open still returns a
-      ⍝ live handle whose errmsg explains the failure; open reads it, closes
-      ⍝ the handle, then signals. Both halves of the message matter: an
+      ⍝ One pin for the whole failed-open contract. A failed open still
+      ⍝ returns a live handle whose errmsg explains the failure; open reads
+      ⍝ it, closes the handle, then signals. Both halves of the message matter: an
       ⍝ errmsg-only message drops the result code, and a symbol-only one
       ⍝ drops the reason.
       en←0 ⋄ msg←''
@@ -562,11 +561,13 @@
       ⍝ The check that makes the three tests below mean something. Counting
       ⍝ the literals above would be arithmetic on this file's own text and
       ⍝ could not notice a new wrapper; asking the library what it defines
-      ⍝ can. ⎕NC separates the two kinds of function in the namespace: 3.1 is
-      ⍝ APL-defined and carries a result contract, 3.6 is a ⎕NA name (get,
-      ⍝ len, memcpy and the whole sqlite3_* surface) whose result shape is
-      ⍝ the C declaration's business and is deliberately out of scope here.
-      defined←{⍵/⍨3.1=sqlite3.⎕NC ⍵}{⍵~' '}¨↓sqlite3.⎕NL 3
+      ⍝ can. ⎕NC separates the two kinds of function in the namespace: an
+      ⍝ APL-defined one carries a result contract, and 3.6 is a ⎕NA name
+      ⍝ (get, len, memcpy and the whole sqlite3_* surface) whose result
+      ⍝ shape is the C declaration's business and is out of scope here.
+      ⍝ Excluding 3.6 rather than selecting 3.1 is deliberate: a dfn is 3.2
+      ⍝ and a train 3.3, and either would otherwise slip past undeclared.
+      defined←{⍵/⍨3.6≠sqlite3.⎕NC ⍵}{⍵~' '}¨↓sqlite3.⎕NL 3
       T.Ok 'the library defines APL functions at all' (0≠≢defined)
       covered←NiladicValue,MonadicValue,ShyStatus,NoResult
       missing←defined~covered

@@ -124,21 +124,39 @@
       n←Failures
     ∇
 
-    ∇ r←Vars ns
+    ∇ r←Vars ns;names
+      ⍝ Name AND value. Comparing names alone cannot see an unlocalised
+      ⍝ assignment that lands on a name the library already defines, which is
+      ⍝ the half of coderules 7 that actually collides: a clobbered
+      ⍝ SQLITE_* constant is wrong for the lifetime of the workspace and adds
+      ⍝ no name to find. The library's variables are a few dozen small
+      ⍝ constants, so carrying their values costs nothing.
+      ⍝
       ⍝ ⎕NL answers a blank-padded character matrix whose width tracks the
       ⍝ longest name, so two snapshots taken at different times are only
       ⍝ comparable once the padding is gone. Names cannot contain a blank.
-      r←{⍵~' '}¨↓ns.⎕NL 2
+      ⍝ Pairs, built with {⍵(ns⍎⍵)} and not names,¨values: catenating a
+      ⍝ numeric constant onto its name gives a MIXED vector whose first
+      ⍝ element is a character, so the failure message would name 'S'.
+      names←{⍵~' '}¨↓ns.⎕NL 2
+      r←{⍵(ns⍎⍵)}¨names
     ∇
 
-    ∇ Test_no_stray_globals;stray
+    ∇ Test_no_stray_globals;gone;now;stray
       ⍝ An unlocalised name in a tradfn becomes a variable in the library
       ⍝ namespace and is invisible until it collides (coderules 7). exec left
       ⍝ its error text in one for the lifetime of the workspace and no test
-      ⍝ could see it, because nothing looked.
-      stray←(Vars Sqlite)~Clean
+      ⍝ could see it, because nothing looked. Both directions are checked: a
+      ⍝ library constant that disappears during a run is the same class of
+      ⍝ fault as one that appears.
+      now←Vars Sqlite
+      stray←⊃¨now~Clean
+      gone←⊃¨Clean~now
       :If 0≠≢stray
-          ('library namespace gained globals: ',⊃{⍺,', ',⍵}/stray)⎕SIGNAL 8
+          ('library globals added or changed: ',⊃{⍺,', ',⍵}/stray)⎕SIGNAL 8
+      :EndIf
+      :If 0≠≢gone
+          ('library globals lost: ',⊃{⍺,', ',⍵}/gone)⎕SIGNAL 8
       :EndIf
     ∇
 

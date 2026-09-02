@@ -134,9 +134,9 @@
     ⍝ against bind_blob, which reaches isbytes with no tolerance of its own
     ⍝ in scope; see the dispatcher cells below for why they cannot show it.
     ⍝
-    ⍝ A probe value must sit INSIDE the band it is aimed at or the test passes
-    ⍝ on the untouched library for an unrelated reason. 1E¯20, which these
-    ⍝ tests used to carry, is outside 1E¯28 and pinned nothing.
+    ⍝ A probe value must sit INSIDE the band it is aimed at, or the test
+    ⍝ passes on the untouched library for an unrelated reason: 1E¯20 is
+    ⍝ outside 1E¯28 and pins nothing about ⎕DCT.
 
     ∇ Test_bind_blob_rejects_near_integral_f8_byte;db;sh
       ⍝ bind_blob, F8 argument.
