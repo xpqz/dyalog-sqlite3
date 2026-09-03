@@ -25,12 +25,32 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
     ```
     ]create # work/dyalog-sqlite3 ⍝ Modify to match your path
     ```
+1. Build the C shim. `⎕NA` cannot express a function pointer that
+   outlives the call that received it, which is what sqlite3 stores for
+   a callback, so a small shim under `c/` holds it. It is **required**,
+   not optional: `exec` and `step` route through it so that a
+   user-defined function has a live trampoline while a statement runs,
+   so without the shim there is no SQL execution at all. It links against the
+   libsqlite3 named in `SQLITE3_LIB`, defaulting to the Homebrew copy —
+   this must be the **same** library you pass to `init` below, because
+   two instances of libsqlite3 in one process would hand a database
+   object made by one to the other:
+    ```
+    scripts/build-shim.sh                       # Homebrew libsqlite3
+    SQLITE3_LIB=libsqlite3.dylib scripts/build-shim.sh   # the system copy
+    ```
 1. Initialise the sqlite3 bindings. `init` maps the C API with `⎕NA`;
    call it before any of the wrappers, since using one first gives a bare
-   `VALUE ERROR` on the unmapped C name:
+   `VALUE ERROR` on the unmapped C name. It takes the sqlite3 library
+   and the shim, and signals if either is missing:
     ```
-    sqlite3.init lib
+    lib  ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
+    shim ← '/path/to/dyalog-sqlite3/c/libsqlite3apl.dylib'
+    sqlite3.init lib shim
     ```
+   `lib` must be the library the shim was built against. `init` checks
+   this and refuses with a message naming both versions, so a mismatch
+   is an error you can read rather than a crash you cannot.
 
 You should now be able to use it, for example
 
@@ -70,6 +90,353 @@ behave on an empty result exactly as they do on any other.
 back as a byte vector (see Binding parameters below). NULL and an empty
 BLOB are indistinguishable from the value alone, so check the column's
 type if the difference matters.
+
+## User-defined SQL functions
+
+`create_function` registers an APL function as a SQL function on a
+connection. Unlike `busy_exec`'s operand it stays registered — until
+`delete_function`, or until the connection closes — and is callable from
+any later `exec` or `prepare_v2`/`step` on that connection.
+
+```apl
+      db ← sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (s TEXT)'
+      sqlite3.exec db 'INSERT INTO t VALUES (''hello''), (''world'')'
+
+      Rev ← {⌽⊃⍵}
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+
+      sh ← sqlite3.prepare_v2(db 'SELECT aplrev(s) FROM t')
+      sqlite3.table sh
+ olleh
+ dlrow
+```
+
+The arguments are `(db name nargs fn)`:
+
+- `name` is the SQL name, `nargs` the SQL arity — or `¯1` for any arity.
+- `fn` is a character vector: an **APL expression, evaluated in the
+  caller's namespace**. A function name is the usual case; an inline dfn
+  (`'{⌽⊃⍵}'`) and a primitive both work too. It is an expression rather
+  than an operator's operand because nothing of the registering call
+  survives it — Dyalog's callback trampoline dies with the `⎕NA` call
+  that created it — and it is resolved afresh on every invocation, so
+  editing the APL function takes effect without re-registering. The
+  other side of that: the function may only reach names that are still
+  live when SQL calls it, so a local of whatever registered it is gone.
+  `create_function` also **evaluates the expression once, there and
+  then**, so that a typo is refused at registration rather than during
+  some later query — which means a niladic function is called by the
+  check and then refused, having evaluated to a value rather than to a
+  function.
+
+The APL function is called **monadically with a vector of `nargs`
+argument values**, whatever the arity — a one-argument function gets a
+one-element vector, not a scalar — and its result becomes the SQL value.
+Values cross by the same type rules the rest of the binding uses:
+arguments as `row` would give them for a column, results as `bind` would
+take them for a parameter, `⎕NULL` for SQL NULL either way. In
+particular a numeric vector result is one BLOB, not a list, and a
+character vector is TEXT.
+
+`delete_function db name nargs` unregisters. It is sqlite3's own idiom
+— `create_function` with a null implementation — so it *shadows* rather
+than removes: it takes the name and arity out of use without uncovering
+anything that name might otherwise resolve to. Deleting a built-in
+succeeds, and so does deleting one arity of a name you also registered
+variadically; in both cases the next call reports whatever SQL says
+about the missing function (`no such function`, or `wrong number of
+arguments`) rather than falling back.
+
+Four things worth knowing:
+
+- **A function is only callable through this binding's own `exec`,
+  `step` and `busy_exec`.** Those three supply the interpreter
+  trampoline for the duration of their call. Reached any other way — the
+  raw `sqlite3_exec` binding, say — sqlite3 reports
+  `no live APL relay` rather than crashing. This holds inside a user
+  function too: SQL run from one must go through `exec`/`step`/
+  `busy_exec`, and a nested call through the raw bindings is refused the
+  same way.
+- **An error inside the function aborts the statement**, and reaches the
+  caller with its own `⎕EN` and message rather than a generic
+  `SQLITE_ERROR`. A `VALUE ERROR` in your function arrives as a
+  `VALUE ERROR`.
+- **The function is not registered as `SQLITE_DETERMINISTIC`**,
+  deliberately: it resolves its expression on every invocation and may
+  read APL state that changes between rows, so sqlite3 must not hoist a
+  constant-argument call out of the row loop. The price is that sqlite3
+  refuses an APL function in the three places it requires determinism —
+  an expression index, a generated column, and a partial index's `WHERE`
+  clause. `CHECK` constraints, `DEFAULT` values, views and triggers are
+  all fine.
+- **The function may use the connection its statement is running on**,
+  and may run SQL of its own, including SQL that calls user functions.
+  A busy handler may not, whether it came from `busy_exec` or from
+  `busy_handler`, and neither may a change hook (`update_hook`,
+  `commit_hook`, `rollback_hook`): that restriction is sqlite3's, not
+  this binding's.
+
+## Aggregate SQL functions
+
+`create_aggregate` registers a pair of APL functions as a SQL aggregate —
+a `SUM`-shaped function, called once per row and once at the end. It
+follows `create_function` in every respect that is not about state.
+
+```apl
+      db ← sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1), (2), (3), (4)'
+
+      Step  ← {⍺≡⎕NULL: ⊃⍵ ⋄ ⍺+⊃⍵}
+      Final ← {⍵}
+      sqlite3.create_aggregate db 'aplsum' 1 'Step' 'Final'
+
+      sh ← sqlite3.prepare_v2(db 'SELECT aplsum(i) FROM t')
+      sqlite3.table sh
+10
+```
+
+The arguments are `(db name nargs step final)`. `name` and `nargs` are
+`create_function`'s, and `step` and `final` are APL expressions resolved
+in the caller's namespace on every invocation, exactly as `fn` is there
+and for the same reasons.
+
+The contract is one accumulator handed along:
+
+- **`step` is called dyadically** — the accumulator on the left, the
+  vector of `nargs` argument values on the right — and returns the new
+  accumulator.
+- **`final` is called monadically** with the last accumulator, and its
+  result becomes the SQL value, under the same type rules a scalar
+  function's result follows.
+- **The accumulator starts as `⎕NULL`.** So does the value `final`
+  receives when the aggregate matched no rows at all, which is the only
+  thing it is handed then — `{⍵}` therefore behaves like sqlite3's own
+  `sum()`, and a `count()`-shaped aggregate wants
+  `{⍵≡⎕NULL: 0 ⋄ ⍵}`.
+
+`⎕NULL` rather than `0` or `⍬` because a `step` that forgets its
+first-row case then fails loudly: `⎕NULL+3` is a `DOMAIN ERROR`, where
+`⍬+3` is `⍬` and would quietly swallow every row. One consequence worth
+knowing: a `step` that RETURNS `⎕NULL` cannot be told from one that has
+not started, and the next row sees `⎕NULL` again.
+
+The accumulator itself is an ordinary APL value and never crosses into
+C, so it is not bound by the type rules a *result* is — a nested array,
+a namespace reference, anything. Only what `final` returns has to be a
+value sqlite3 can hold.
+
+Two more things:
+
+- **A failure in either function aborts the statement** and reaches the
+  caller with its own `⎕EN` and message. When `step` fails, `final` is
+  **not** run: sqlite3 unwinds the aggregate, and running the final
+  function then would replace the real diagnostic with whatever the
+  cleanup produced.
+- **`delete_function db name nargs` unregisters an aggregate** exactly as
+  it unregisters a scalar function; there is no separate call. An
+  aggregate cannot be used as a *window* function — sqlite3 refuses that
+  with `may not be used as a window function`, because window functions
+  are a different registration this binding does not make.
+
+## Busy handlers
+
+`busy_exec` runs a statement with an APL busy handler installed for the
+duration of the call. It is an operator: the handler is the operand, so
+it is written where the caller lives and keeps that scope.
+
+```apl
+      ⍝ retry up to three times, then give up
+      (rc calls) ← ({⍵<3} sqlite3.busy_exec) db 'BEGIN IMMEDIATE'
+```
+
+The handler is called with sqlite3's retry count and returns a number —
+nonzero to retry, 0 to give up. The result is the statement's result
+code and the number of times the handler ran. `SQLITE_BUSY` comes back
+as data, since it is the handler's own answer; any other failing code
+signals.
+
+The operand is installed only for that one call, and an *operand* cannot
+be left registered for later use: Dyalog's callback trampoline is alive
+only while the `⎕NA` call that created it is on the stack. For a handler
+that stays registered, see the next section — it takes an APL
+*expression* rather than an operand, for exactly that reason.
+
+Three consequences worth knowing:
+
+- `busy_exec` restores what it displaced, as far as it can. A handler
+  registered through `busy_handler` is put back afterwards, because this
+  binding holds that registration and can. A `busy_timeout` is **not**:
+  sqlite3 implements a timeout as a busy handler and offers no way to
+  read one back, so `busy_exec` leaves the connection with no timeout —
+  set it again if you still want it.
+- An error signalled inside the handler is caught, answered as "give
+  up", and re-signalled to the caller of `busy_exec` once control is
+  back in APL.
+- The handler must not use the connection the statement is running on.
+  sqlite3 says a busy handler is not re-entrant and that touching its
+  own connection is undefined behaviour; in practice sqlite3 stops
+  asking, so the handler runs once and the caller sees `SQLITE_BUSY`
+  with a count of 1 — indistinguishable from the handler giving up.
+  Nesting `busy_exec` on the same connection has the same effect. A
+  different connection is fine.
+
+## Registered busy handlers
+
+`busy_handler` registers an APL busy handler on a connection and leaves
+it there. It fires on any later contended statement run through this
+binding's `exec` or `step` — which is what `busy_exec`'s operand cannot
+do.
+
+```apl
+      ⍝ log every retry, give up after three
+      Retries ← ⍬
+      Backoff ← {Retries,←⍵ ⋄ ⍵<3}
+      sqlite3.busy_handler db 'Backoff'
+```
+
+That is the whole registration; `Backoff` is now this connection's busy
+handler until `delete_busy_handler db`, a `busy_timeout`, or `close`. On
+a contended statement it runs once per retry, and when it answers 0 the
+statement gives up — so `exec` (or `step`) signals `SQLITE_BUSY` with
+sqlite3's own message, which you trap in your own code if you mean to
+carry on, and `Retries` is left holding `0 1 2 3`.
+
+`fn` is an APL **expression** — a function name, an inline dfn, a
+primitive — evaluated in the caller's namespace, and resolved again on
+every invocation, so redefining the function takes effect without
+re-registering. It is an expression rather than an operand because
+nothing of the registering call survives it. It is called monadically
+with sqlite3's retry count and returns a number: nonzero to retry, 0 to
+give up. A bad expression is refused at registration, with a message
+naming it; note that the check *evaluates* the expression, so
+registering a niladic function calls it.
+
+What to know:
+
+- **The handler only fires for statements run through `exec` and
+  `step`.** Those supply the interpreter trampoline for the duration of
+  their call. A contended statement reached any other way — the raw
+  `sqlite3_exec` binding, or `prepare_v2` — finds no live relay, so
+  sqlite3 gives up and reports `SQLITE_BUSY` exactly as it would with no
+  handler registered. See "Change notification hooks" for the same
+  limitation on `update_hook`, `commit_hook` and `rollback_hook`.
+- **A `busy_exec` on the same connection takes over for its own call.**
+  Its operand handles that statement's contention, the registered
+  handler does not fire, and the registration is put back afterwards.
+  `busy_exec` does not otherwise help: it leaves no trampoline a nested
+  handler could use, so SQL run from inside any callback reaches this
+  handler only by going through `exec` or `step` itself.
+- **One handler per connection, and three ways to set one.** sqlite3
+  holds a single busy handler, so `busy_handler`, `busy_timeout` and
+  `busy_exec` all compete for it. The rules, measured:
+
+  | You do | What happens |
+  |---|---|
+  | `busy_handler`, then `busy_exec` on the same connection | the operand handles that call, the registered handler does not fire, and it is restored afterwards |
+  | `busy_handler`, then `busy_timeout` | the timeout wins and the registration is dropped — a later `busy_exec` restores nothing |
+  | `busy_timeout`, then `busy_handler` | the handler wins; the timeout is gone |
+  | `busy_timeout db 0` (or negative) | neither a timeout nor a handler is left |
+  | `delete_busy_handler` | neither, and it clears a timeout too — it is the same C call sqlite3 offers for both |
+
+  Setting either through the raw `sqlite3_*` bindings is outside this
+  bookkeeping and not tracked.
+- **An error inside the handler** is caught, answered as "give up", and
+  re-signalled to the caller of whichever `exec`/`step`/`busy_exec` was
+  running, with its own `⎕EN` and message.
+- **The handler must not use the connection its statement is running
+  on** — the same sqlite3 restriction `busy_exec`'s operand has, and
+  sqlite3 calls breaking it undefined behaviour. A different connection
+  is fine, including SQL that calls user functions, provided it goes
+  through `exec`/`step`/`busy_exec`.
+
+  Worth knowing what breaking it looks like, because it is not always
+  the quiet single call the section above describes: re-registering on
+  the running connection resets sqlite3's retry counter, so a handler
+  passed `0 1 1 1 1…` instead of `0 1 2 3 4…` never reaches a
+  give-up condition that counts retries — and both examples here count
+  retries. Measured: no verdict in 240 s.
+- `close` drops the registration, as it drops user functions.
+
+## Change notification hooks
+
+`update_hook`, `commit_hook` and `rollback_hook` each register an APL
+function on a connection, called by sqlite3 as it changes rows, and
+as it commits or rolls back a transaction.
+
+```apl
+      db ← sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (s TEXT)'
+
+      Log ← ⍬
+      Record ← {Log,←⊂⍵ ⋄ 0}
+      sqlite3.update_hook db 'Record'
+      sqlite3.exec db 'INSERT INTO t VALUES (''hello'')'
+      Log
+18  main  t  1
+```
+
+`fn` is an APL **expression**, evaluated in the caller's namespace and
+resolved again on every invocation. `delete_update_hook`,
+`delete_commit_hook` and `delete_rollback_hook` unregister. `close`
+drops all three.
+
+Each hook is called **monadically**:
+
+- `update_hook` gets a four-item vector `(op schema table rowid)`.
+  `op` is `SQLITE_INSERT`, `SQLITE_UPDATE` or `SQLITE_DELETE`; `schema`
+  and `table` are character vectors (a TEMP table reports `'temp'`);
+  `rowid` is the affected row's rowid (for an UPDATE that changes it,
+  the value after the change), signed, exact past 2\*53. Fires once per
+  row, including rows a TRIGGER writes. Silent
+  for a `WITHOUT ROWID` table, for `INSERT OR REPLACE`'s conflict
+  deletions, for `sqlite_sequence`'s own write, and for `DELETE FROM t`
+  with no `WHERE` (sqlite3's truncate optimisation). **Fire-and-forget**:
+  the underlying C callback is `void`. Nothing the hook answers, or
+  signals, stops the row landing.
+- `commit_hook` gets the connection handle. Its answer is the one
+  hook here that steers sqlite3: a **nonzero** result converts the
+  COMMIT into a ROLLBACK (reported as `SQLITE_CONSTRAINT`, extended code
+  `SQLITE_CONSTRAINT_COMMITHOOK`), `0` allows it. Asked before every
+  commit a write makes, including a bare autocommit statement. **Not**
+  asked for a read-only transaction, and **not** asked when a write
+  statement is abandoned by `reset`/`finalize` rather than completed
+  (see below). **A signal inside the hook vetoes**, the same as
+  answering nonzero, and is reported to the caller with its own `⎕EN`
+  and message rather than a generic `SQLITE_ERROR`.
+- `rollback_hook` gets the connection handle and is fire-and-forget,
+  like `update_hook`. Fires on an explicit `ROLLBACK`, on an implicit
+  one (a constraint conflict inside `INSERT OR ROLLBACK`), and on the
+  rollback a `commit_hook` veto causes.
+
+What to know:
+
+- **A hook only fires for a statement run through this binding's `exec`,
+  `step` or `busy_exec`.** A commit that completes when a write
+  statement is abandoned (`reset` or `finalize` without running it to
+  `SQLITE_DONE`) is **not** offered to a vetoing `commit_hook`; neither
+  is a rollback caused by closing a connection with an open
+  transaction. Reached any other way (the raw `sqlite3_exec` binding,
+  `prepare_v2`/`step` used directly) a hook finds no live relay and
+  stays silent, exactly as if none were registered. A vetoing
+  `commit_hook` does **not** protect a write made outside
+  `exec`/`step`/`busy_exec`.
+- **All three coexist**, on one connection or several, independently.
+  Registering one does not disturb the other two.
+- **A registered busy handler and all three hooks coexist.** A
+  contended statement's retries go through the busy handler as usual.
+  Once it succeeds, the update and commit hooks fire for that statement
+  normally.
+- **None of the three may use the connection its own statement is
+  running on.** A different connection is fine, including SQL that
+  calls user functions, provided it goes through
+  `exec`/`step`/`busy_exec`.
+- **A signal inside `update_hook` or `rollback_hook`** is reported to
+  the caller with its own `⎕EN` and message, same as `commit_hook`'s.
+  Both are fire-and-forget: the change they were reporting on has
+  already happened and is not undone by the failure.
+- `close` drops all three hooks.
 
 ## Binding parameters
 
@@ -153,17 +520,37 @@ ERROR rather than truncating silently. A SQL NULL reads back from
 Functions whose result is a status code return it shyly: a bare call
 prints nothing, and callers who want the code assign it or prefix with
 `⊢`. They are `bind` and the `bind_*` family, `finalize`, `reset`,
-`clear_bindings`, `busy_timeout` and `extended_result_codes`. `step`
-returns `SQLITE_ROW`/`SQLITE_DONE` (displayed; assign it as the examples
-do) and signals any error rc, a first-hand fault nothing else reports,
-with sqlite3's own explanation in the message. A REAL column holding
-`±Inf` cannot become an APL number; the error names it, and
+`clear_bindings`, `busy_timeout`, `extended_result_codes`,
+`busy_handler`, `delete_busy_handler`, `create_function`,
+`create_aggregate` and `delete_function`.
+
+Shy does not mean unchecked. The `bind_*` family, `busy_timeout`,
+`extended_result_codes`, `busy_handler`, `delete_busy_handler` and the
+function registration calls route a non-`SQLITE_OK` code through
+sqlite3's own error message and SIGNAL it, so their shy result is a
+confirmation rather than the error report. `finalize`, `reset` and
+`clear_bindings` really do hand theirs back unchecked, because their rc
+only repeats an error already reported about a resource sqlite3 has
+freed regardless. `bind` signals too, but for caller faults of its own
+(`⎕EN` 8: wrong value count, an unsupported type) rather than for a
+result code.
+
+`step` returns `SQLITE_ROW`/`SQLITE_DONE` (displayed; assign it as the
+examples do) and signals any error rc, a first-hand fault nothing else
+reports, with sqlite3's own explanation in the message. A REAL column
+holding `±Inf` cannot become an APL number; the error names it, and
 `CAST(x AS TEXT)` reads it.
 
 An error message names the `SQLITE_*` symbol for the result code. When
 extended result codes are enabled the symbol is the primary code's, with
 the extended number after it, as in
 `SQLITE_CONSTRAINT (2067): UNIQUE constraint failed: t.i`.
+
+A third arm: `update_hook`, `delete_update_hook`, `commit_hook`,
+`delete_commit_hook`, `rollback_hook` and `delete_rollback_hook` return
+**nothing at all**, not shyly withheld: there is simply no result.
+`exec` and `close` are the same. Nothing to assign, nothing a bare call
+would display.
 
 ## NOTE: THIS IS C!
 

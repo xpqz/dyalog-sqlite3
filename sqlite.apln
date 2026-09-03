@@ -6,6 +6,22 @@
     ⍝ Fundamental data types; see https://www.sqlite.org/c3ref/c_blob.html
     (SQLITE_INTEGER SQLITE_FLOAT SQLITE_TEXT SQLITE_BLOB SQLITE_NULL) ← 1 2 3 4 5
 
+    ⍝ Text encodings; see https://www.sqlite.org/c3ref/c_any.html
+    SQLITE_UTF8 ← 1
+
+    ⍝ Which callback the shim is relaying; see c/sqlite3apl.c. One relay
+    ⍝ pointer serves all seven, so the kind travels with the call.
+    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK) ← ⍳7
+
+    ⍝ The contract message chkdecision reports when a callback's answer is not
+    ⍝ a decision. Named because two callers share the function and each states
+    ⍝ its own contract; the commit hook's is at its own call site.
+    BUSY_DECISION ← 'busy handler must return one number: nonzero to retry, 0 to give up'
+
+    ⍝ The operation an update hook is told about. Authorizer action codes; see
+    ⍝ https://www.sqlite.org/c3ref/c_alter_table.html
+    (SQLITE_DELETE SQLITE_INSERT SQLITE_UPDATE) ← 9 18 23
+
     ⍝ Text/blob destructor sentinels; see https://www.sqlite.org/c3ref/c_static.html
     ⍝ Dyalog frees marshalled buffers when the ⎕NA call returns, so bindings
     ⍝ must pass SQLITE_TRANSIENT: STATIC promises sqlite3 a stable pointer it
@@ -38,8 +54,68 @@
     'get'⎕NA dyalib,'|STRNCPY >U1[] P U4'
     'memcpy'⎕NA dyalib,'|MEMCPY >U1[] P U4'
     'len'⎕NA 'P ',dyalib,'|STRLEN P'
+    ⍝ void *memcpy(void *dst, const void *src, size_t n)
+    ⍝ Declared with no result: memcpy returns dst, which the caller already
+    ⍝ has. Writes an int through an address C handed us — the
+    ⍝ ⎕NA callback trampoline discards the APL function's result, so a
+    ⍝ handler's decision can only reach C through memory it addresses.
+    'poke_int'⎕NA dyalib,'|MEMCPY P <I4[] P'
+    ⍝ Read an array of pointers out of C memory. sqlite3 hands a user
+    ⍝ function its arguments as a sqlite3_value** — an address APL has to
+    ⍝ dereference to reach the individual values.
+    'peek_ptr'⎕NA dyalib,'|MEMCPY >P[] P U4'
+    ⍝ void *memcpy(void *dst, const void *src, size_t n)
+    ⍝ Read SIGNED 64-bit words out of C memory. Separate from peek_ptr because
+    ⍝ a rowid is signed and P is not: read as a pointer, a negative rowid comes
+    ⍝ back as a value near 2*64.
+    'peek_i64'⎕NA dyalib,'|MEMCPY >I8[] P U4'
+    ⍝ void *memcpy(void *dst, const void *src, size_t n)
+    ⍝ Write a pointer-width value into C memory. An aggregate's block belongs
+    ⍝ to sqlite3, which zeroes it on allocation and frees it when the
+    ⍝ aggregate concludes — the one storage whose lifetime is exactly the
+    ⍝ aggregate instance's, and so the only safe place to record which
+    ⍝ APL-side accumulator is that instance's.
+    'poke_ptr'⎕NA dyalib,'|MEMCPY P <P[] P'
 
-    ∇ init lib
+    ⍝ Registered APL user functions, one item per slot: (db name nargs
+    ⍝ space step final), or ⍬ for a free slot. final is '' for a scalar
+    ⍝ function and names the aggregate's final expression otherwise, so both
+    ⍝ kinds are one shape and every site that walks the registry stays one
+    ⍝ site. sqlite3 holds the slot INDEX as the function's user data, so a
+    ⍝ slot is blanked when its function goes and never removed: removing one
+    ⍝ would renumber every slot above it and silently re-point sqlite3's live
+    ⍝ registrations at the wrong functions.
+    udf_reg←⍬
+
+    ⍝ One item per live aggregate instance: ,⊂accumulator, or ⍬ for a free
+    ⍝ slot. Enclosed because an accumulator is an arbitrary APL value and
+    ⍝ may itself be empty, so length is the only free/live test that cannot
+    ⍝ be confused by one.
+    ⍝
+    ⍝ The slot INDEX+1 is written into sqlite3's own per-aggregate block,
+    ⍝ never the other way round: sqlite3 zeroes that block when it allocates
+    ⍝ it, so a fresh aggregate always reads 0 and claims a new slot. A table
+    ⍝ keyed on the block's ADDRESS would instead inherit a dead
+    ⍝ accumulator whenever malloc handed back a reused address.
+    agg_acc←⍬
+
+    ⍝ Registered APL busy handlers, one item per slot: (db space expr), or ⍬
+    ⍝ for a free slot. sqlite3 holds the slot INDEX as the handler's pArg, so
+    ⍝ a slot is blanked when its handler goes and never removed, for the same
+    ⍝ reason udf_reg's are.
+    busy_reg←⍬
+
+    ⍝ Registered APL change hooks, one item per slot: (db kind space expr), or
+    ⍝ ⍬ for a free slot. One registry for all three hooks rather than three,
+    ⍝ keyed on (db kind): sqlite3 holds three independent hooks per connection,
+    ⍝ but registering, replacing, finding, deleting and purging are the same
+    ⍝ operation for each, so one keyed vector makes them one code path instead
+    ⍝ of three that have to be kept in step. sqlite3 holds the slot INDEX as
+    ⍝ each hook's pArg, so a slot is blanked when its hook goes and never
+    ⍝ removed, for the same reason udf_reg's and busy_reg's are.
+    hook_reg←⍬
+
+    ∇ init(lib shim);msg
       ⍝ Map a subset of the sqlite3 C-API to Dyalog APL.
 
       ⍝ const char *sqlite3_libversion(void);
@@ -163,6 +239,32 @@
       ⍝ https://www.sqlite.org/c3ref/busy_timeout.html
       ⎕NA'I4 ',lib,'|sqlite3_busy_timeout P I4'
 
+      ⍝ int sqlite3_busy_handler(sqlite3*, int(*)(void*,int), void*)
+      ⍝ https://www.sqlite.org/c3ref/busy_handler.html
+      ⍝ pArg carries the registry slot; the function pointer is the argument
+      ⍝ ⎕NA cannot construct and comes from the shim.
+      ⎕NA'I4 ',lib,'|sqlite3_busy_handler P P P'
+
+      ⍝ void *sqlite3_update_hook(
+      ⍝   sqlite3*,
+      ⍝   void(*)(void *,int ,char const *,char const *,sqlite3_int64),
+      ⍝   void*
+      ⍝ );
+      ⍝ https://www.sqlite.org/c3ref/update_hook.html
+      ⍝ These three return the PREVIOUS pArg, not a result code — there is no
+      ⍝ rc to route through errch, and no channel through which sqlite3 can
+      ⍝ report a refusal. pArg carries the registry slot; the function pointer
+      ⍝ is the argument ⎕NA cannot construct and comes from the shim.
+      ⎕NA'P ',lib,'|sqlite3_update_hook P P P'
+
+      ⍝ void *sqlite3_commit_hook(sqlite3*, int(*)(void*), void*);
+      ⍝ https://www.sqlite.org/c3ref/commit_hook.html
+      ⎕NA'P ',lib,'|sqlite3_commit_hook P P P'
+
+      ⍝ void *sqlite3_rollback_hook(sqlite3*, void(*)(void *), void*);
+      ⍝ https://www.sqlite.org/c3ref/commit_hook.html
+      ⎕NA'P ',lib,'|sqlite3_rollback_hook P P P'
+
       ⍝ int sqlite3_extended_result_codes(sqlite3*, int onoff)
       ⍝ https://www.sqlite.org/c3ref/extended_result_codes.html
       ⎕NA'I4 ',lib,'|sqlite3_extended_result_codes P I4'
@@ -237,6 +339,156 @@
       ⍝ NB: unlike its sibling sqlite3_expanded_sql on that page, the result
       ⍝ is owned by sqlite3 and must NOT be freed.
       ⎕NA'P ',lib,'|sqlite3_sql P'
+
+      ⍝ int sqlite3_create_function(
+      ⍝   sqlite3 *db, const char *zFunctionName, int nArg, int eTextRep,
+      ⍝   void *pApp,
+      ⍝   void (*xFunc)(sqlite3_context*,int,sqlite3_value**),
+      ⍝   void (*xStep)(sqlite3_context*,int,sqlite3_value**),
+      ⍝   void (*xFinal)(sqlite3_context*)
+      ⍝ );
+      ⍝ https://www.sqlite.org/c3ref/create_function.html
+      ⍝ pApp carries the registry slot. The three function pointers are the
+      ⍝ arguments ⎕NA cannot construct, and come from the shim: a scalar
+      ⍝ function passes xFunc with xStep/xFinal NULL, an aggregate passes
+      ⍝ xStep and xFinal with xFunc NULL, and delete_function passes all
+      ⍝ three NULL — sqlite3's own idiom in each case.
+      ⎕NA'I4 ',lib,'|sqlite3_create_function P <0UTF8[] I4 I4 P P P P'
+
+      ⍝ void *sqlite3_user_data(sqlite3_context*)
+      ⍝ https://www.sqlite.org/c3ref/user_data.html
+      ⎕NA'P ',lib,'|sqlite3_user_data P'
+
+      ⍝ void *sqlite3_aggregate_context(sqlite3_context*, int nBytes)
+      ⍝ https://www.sqlite.org/c3ref/aggregate_context.html
+      ⍝ One zeroed block per aggregate instance, the same pointer for every
+      ⍝ xStep of that instance and for its xFinal, freed by sqlite3 once the
+      ⍝ aggregate concludes. nBytes≤0 returns the existing block, or NULL if
+      ⍝ there is none — which is how xFinal tells "no rows" from "rows".
+      ⎕NA'P ',lib,'|sqlite3_aggregate_context P I4'
+
+      ⍝ int sqlite3_value_type(sqlite3_value*)
+      ⍝ https://www.sqlite.org/c3ref/value_blob.html
+      ⎕NA'I4 ',lib,'|sqlite3_value_type P'
+
+      ⍝ sqlite3_int64 sqlite3_value_int64(sqlite3_value*)
+      ⍝ https://www.sqlite.org/c3ref/value_blob.html
+      ⎕NA'I8 ',lib,'|sqlite3_value_int64 P'
+
+      ⍝ double sqlite3_value_double(sqlite3_value*)
+      ⍝ https://www.sqlite.org/c3ref/value_blob.html
+      ⎕NA'F8 ',lib,'|sqlite3_value_double P'
+
+      ⍝ const unsigned char *sqlite3_value_text(sqlite3_value*)
+      ⍝ https://www.sqlite.org/c3ref/value_blob.html
+      ⎕NA'P ',lib,'|sqlite3_value_text P'
+
+      ⍝ const void *sqlite3_value_blob(sqlite3_value*)
+      ⍝ https://www.sqlite.org/c3ref/value_blob.html
+      ⎕NA'P ',lib,'|sqlite3_value_blob P'
+
+      ⍝ int sqlite3_value_bytes(sqlite3_value*)
+      ⍝ https://www.sqlite.org/c3ref/value_blob.html
+      ⎕NA'I4 ',lib,'|sqlite3_value_bytes P'
+
+      ⍝ void sqlite3_result_null(sqlite3_context*)
+      ⍝ https://www.sqlite.org/c3ref/result_blob.html
+      ⎕NA lib,'|sqlite3_result_null P'
+
+      ⍝ void sqlite3_result_int64(sqlite3_context*, sqlite3_int64)
+      ⍝ https://www.sqlite.org/c3ref/result_blob.html
+      ⎕NA lib,'|sqlite3_result_int64 P I8'
+
+      ⍝ void sqlite3_result_double(sqlite3_context*, double)
+      ⍝ https://www.sqlite.org/c3ref/result_blob.html
+      ⎕NA lib,'|sqlite3_result_double P F8'
+
+      ⍝ void sqlite3_result_text(sqlite3_context*, const char*, int,
+      ⍝                          void(*)(void*))
+      ⍝ https://www.sqlite.org/c3ref/result_blob.html
+      ⍝ Same SQLITE_TRANSIENT requirement as bind_text, and for the same
+      ⍝ reason: Dyalog frees the marshalled buffer when the call returns.
+      ⎕NA lib,'|sqlite3_result_text P <0UTF8[] I4 I8'
+
+      ⍝ void sqlite3_result_blob(sqlite3_context*, const void*, int,
+      ⍝                          void(*)(void*))
+      ⍝ https://www.sqlite.org/c3ref/result_blob.html
+      ⎕NA lib,'|sqlite3_result_blob P <U1[] I4 I8'
+
+      ⍝ void sqlite3_result_error(sqlite3_context*, const char*, int)
+      ⍝ https://www.sqlite.org/c3ref/result_blob.html
+      ⎕NA lib,'|sqlite3_result_error P <0UTF8[] I4'
+
+      ⍝ int sqlite3apl_busy_exec(sqlite3 *db, const char *sql,
+      ⍝                          void *bcb, void *ucb, int *calls)
+      ⍝ c/sqlite3apl.c — see busy_exec. cb is Dyalog's ∇ trampoline, which
+      ⍝ the shim calls as void(*)(uintptr_t, uintptr_t): POINTER width, not
+      ⍝ int. The trampoline reads all 64 bits of its first argument, so a
+      ⍝ narrower typedef leaves the retry count carrying dirty high bits.
+      ⍝ This and the shim declarations below come after every sqlite3
+      ⍝ binding, so a missing or unbuildable shim still leaves every
+      ⍝ sqlite3_* name declared. That is now the limit of what survives:
+      ⍝ exec and step route through the shim, so SQL execution itself is
+      ⍝ not available without it.
+      ⎕NA'I4 ',shim,'|sqlite3apl_busy_exec P <0UTF8[] ∇(P P) ∇(P P P P) >I4'
+
+      ⍝ int sqlite3apl_exec(sqlite3 *db, const char *sql, void *ucb,
+      ⍝                     char **errmsg)
+      ⍝ sqlite3_exec with the callback relay live for the call. ucb is
+      ⍝ Dyalog's ∇ trampoline, called as void(*)(uintptr_t,uintptr_t,
+      ⍝ uintptr_t,uintptr_t): POINTER width throughout, not int, because the
+      ⍝ trampoline reads all 64 bits of every argument. The fourth argument
+      ⍝ is which callback the shim is relaying — 0 scalar, 1 aggregate step,
+      ⍝ 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
+      ⍝ 6 rollback hook — and one relay pointer serves all seven. The first
+      ⍝ three arguments are per-kind; udf_relay says how.
+      ⎕NA'I4 ',shim,'|sqlite3apl_exec P <0UTF8[] ∇(P P P P) >P'
+
+      ⍝ int sqlite3apl_step(sqlite3_stmt *stmt, void *ucb)
+      ⎕NA'I4 ',shim,'|sqlite3apl_step P ∇(P P P P)'
+
+      ⍝ uintptr_t sqlite3apl_udf_addr(void)
+      ⍝ uintptr_t sqlite3apl_xstep_addr(void)
+      ⍝ uintptr_t sqlite3apl_xfinal_addr(void)
+      ⍝ The shim's three fixed dispatchers, handed straight to
+      ⍝ sqlite3_create_function as its xFunc, xStep and xFinal.
+      ⎕NA'P ',shim,'|sqlite3apl_udf_addr'
+      ⎕NA'P ',shim,'|sqlite3apl_xstep_addr'
+      ⎕NA'P ',shim,'|sqlite3apl_xfinal_addr'
+
+      ⍝ uintptr_t sqlite3apl_busy_addr(void)
+      ⍝ The shim's fixed busy handler, handed straight to
+      ⍝ sqlite3_busy_handler as its xBusy.
+      ⎕NA'P ',shim,'|sqlite3apl_busy_addr'
+
+      ⍝ uintptr_t sqlite3apl_update_addr(void)
+      ⍝ uintptr_t sqlite3apl_commit_addr(void)
+      ⍝ uintptr_t sqlite3apl_rollback_addr(void)
+      ⍝ The shim's three fixed change hooks, handed straight to
+      ⍝ sqlite3_update_hook, sqlite3_commit_hook and sqlite3_rollback_hook.
+      ⎕NA'P ',shim,'|sqlite3apl_update_addr'
+      ⎕NA'P ',shim,'|sqlite3apl_commit_addr'
+      ⎕NA'P ',shim,'|sqlite3apl_rollback_addr'
+
+      ⍝ uintptr_t sqlite3apl_version_addr(void)
+      ⎕NA'P ',shim,'|sqlite3apl_version_addr'
+
+      ⍝ The shim links libsqlite3 by path; these bindings bind it by name.
+      ⍝ Nothing makes them agree, and disagreeing is not an error anyone can
+      ⍝ read afterwards — a sqlite3 object made by one instance handed to the
+      ⍝ other is a syserror. Equal version-string addresses is exact instance
+      ⍝ identity, so refuse here rather than crash at the first callback.
+      :If sqlite3apl_version_addr ≠ sqlite3_libversion
+          msg←'shim and bindings are bound to different libsqlite3 instances: '
+          msg,←'bindings ',(cstr sqlite3_libversion),', shim ',cstr sqlite3apl_version_addr
+          msg,←'. Rebuild with SQLITE3_LIB set to the library init is given.'
+          ⍝ Expunge before signalling. A caller who traps this and calls
+          ⍝ busy_exec anyway would otherwise get the syserror this check
+          ⍝ exists to prevent — same rule bind follows for a mid-vector
+          ⍝ refusal.
+          {}⎕EX'sqlite3apl_busy_exec' 'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr' 'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr' 'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+          msg ⎕SIGNAL 11
+      :EndIf
     ∇
 
     ∇ r ← rcsym rc;idx;prim
@@ -320,11 +572,38 @@
       :endif
     ∇
 
-    ∇ close db;err
+    ∇ close db;err;i
       ⍝ BUSY means the db did NOT close; errmsg (still readable, since
       ⍝ the handle survives a failed close) says why.
       err ← sqlite3_close db
       db errdb err
+      ⍝ Only past the signal: on BUSY the connection is still open and its
+      ⍝ functions still registered. Blanking them here is not tidiness —
+      ⍝ malloc reuses addresses, so a later connection at this address would
+      ⍝ otherwise inherit a dead entry as a live registration.
+      :for i :in ⍳≢udf_reg
+          :if 6=≢i⊃udf_reg
+              :if db≡0⊃i⊃udf_reg
+                  udf_reg[i]←⊂⍬
+              :endif
+          :endif
+      :endfor
+      :for i :in ⍳≢busy_reg
+          :if 3=≢i⊃busy_reg
+              :if db≡0⊃i⊃busy_reg
+                  busy_reg[i]←⊂⍬
+              :endif
+          :endif
+      :endfor
+      ⍝ All three kinds at once: a connection can hold one of each, and the
+      ⍝ sweep is keyed on the connection alone for that reason.
+      :for i :in ⍳≢hook_reg
+          :if 4=≢i⊃hook_reg
+              :if db≡0⊃i⊃hook_reg
+                  hook_reg[i]←⊂⍬
+              :endif
+          :endif
+      :endfor
     ∇
 
     ∇ r ← prepare_v2(db zSql);_;err;l;probe;tail
@@ -366,7 +645,7 @@
       :endif
     ∇
 
-    ∇ r ← step sqlite3_stmt
+    ∇ r ← step sqlite3_stmt;cb_err;cb_kind
       ⍝ OK/ROW/DONE are information and are returned; any other rc is a
       ⍝ first-hand error no other call reports (finalize and reset merely
       ⍝ repeat it) and signals, with errmsg reached through the statement's
@@ -374,7 +653,13 @@
       ⍝ sqlite3_step never actually returns SQLITE_OK (only ROW, DONE, or an
       ⍝ error code), so the allowlist names only what is real and table's
       ⍝ residual check has exactly one live case to guard.
-      r ← sqlite3_step sqlite3_stmt
+      ⍝ Through the shim, for the same reason exec is: a user function must
+      ⍝ have a live trampoline while the statement runs.
+      cb_err←⍬ ⋄ cb_kind←¯1
+      r ← sqlite3apl_step sqlite3_stmt(⎕OR'udf_relay')
+      :If 0≠≢cb_err
+          ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+      :EndIf
       :if ~r∊SQLITE_ROW SQLITE_DONE
           (sqlite3_db_handle sqlite3_stmt) errdb r
       :endif
@@ -503,11 +788,23 @@
       r ← sqlite3_finalize sqlite3_stmt
     ∇
 
-    ∇ exec(db sql);errmsg;msg;rc
+    ∇ exec(db sql);cb_err;cb_kind;errmsg;msg;rc
       ⍝ The last argument (the returned error message string) must be freed.
       ⍝ Note: we can't use the callback feature without writing C.
+      ⍝
+      ⍝ Runs through the shim so that a user function registered by
+      ⍝ create_function has a live trampoline for the duration: ⎕NA's ∇ dies
+      ⍝ with the call that received it, so every entry point that can
+      ⍝ execute SQL has to supply its own.
       'SQL' chknul sql
-      (rc errmsg) ← sqlite3_exec db sql 0 0 1
+      cb_err←⍬ ⋄ cb_kind←¯1
+      (rc errmsg) ← sqlite3apl_exec db sql(⎕OR'udf_relay')1
+      :If 0≠≢cb_err
+          ⍝ sqlite3 allocated errmsg when it aborted the statement; free on
+          ⍝ this path too. The APL fault outranks sqlite3's report of it.
+          sqlite3_free errmsg
+          ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+      :EndIf
       :if rc ≠ 0
           ⍝ errmsg is NULL when sqlite3 bails before writing it (e.g. MISUSE
           ⍝ on a closed handle); cstr keeps that from being a segfault.
@@ -529,13 +826,24 @@
       r←sqlite3_total_changes db
     ∇
 
-    ∇ {r}←busy_timeout(db ms)
-      ⍝ SQLITE_OK for any ms on a live handle, so the result is shy. A
-      ⍝ handle sqlite3 rejects answers SQLITE_MISUSE instead, which is a
-      ⍝ first-hand error nothing else reports and so goes through errdb
-      ⍝ (coderules 3), exactly as the bind_* family's rcs do.
+    ∇ {r}←busy_timeout(db ms);slot
+      ⍝ A timeout IS a busy handler, so this REPLACES one registered through
+      ⍝ busy_handler (and ms≤0 leaves the connection with neither). Blanking
+      ⍝ the entry is what keeps busy_reg from claiming a registration
+      ⍝ sqlite3 no longer holds, and it is what makes busy_exec restore the
+      ⍝ caller's most recent choice rather than an overridden one.
+      ⍝
+      ⍝ The rc is checked, not merely returned shy: this build sets
+      ⍝ ENABLE_API_ARMOR, under which a NULL handle answers SQLITE_MISUSE, so
+      ⍝ the code is a reachable first-hand error and coderules 3 has no
+      ⍝ carve-out for it. Checked BEFORE the blanking, because on a refusal
+      ⍝ sqlite3's handler is unchanged and the registry must stay as it was.
       r←sqlite3_busy_timeout db ms
       db errdb r
+      slot←busy_find db
+      :If slot≥0
+          busy_reg[slot]←⊂⍬
+      :EndIf
     ∇
 
     ∇ {r}←extended_result_codes(db onoff)
@@ -547,6 +855,852 @@
 
     ∇ r←limit(db id newVal)
       r←sqlite3_limit db id newVal
+    ∇
+
+    ∇ r←(handler busy_exec)(db sql);brc;calls;cb_err;cb_kind;rc;slot
+      ⍝ Run sql with handler installed as this connection's busy handler for
+      ⍝ the duration of the call. handler is called with sqlite3's retry
+      ⍝ count and returns nonzero to retry, 0 to give up. Result is
+      ⍝ (rc calls): the statement's result code and how many times the
+      ⍝ handler ran.
+      ⍝
+      ⍝ An operator, and scoped to one call, because ⎕NA's callback
+      ⍝ trampoline lives only as long as the ⎕NA call that received it: a
+      ⍝ handler registered now and invoked later, as sqlite3_busy_handler
+      ⍝ does it, cannot exist here. The operand form is what lets a handler
+      ⍝ keep its own scope — a ⎕OR'd function would run in THIS namespace.
+      ⍝
+      ⍝ NB: sqlite3_busy_timeout is itself a busy handler, so this replaces
+      ⍝ one and then clears it. A caller who had set a timeout must set it
+      ⍝ again; there is no sqlite3_get_busy_handler to restore from.
+      ⍝
+      ⍝ The handler must not touch THIS connection. sqlite3 states that a
+      ⍝ busy handler is not re-entrant and that using its own connection is
+      ⍝ undefined behaviour; what is observed here is quieter than a fault —
+      ⍝ sqlite3 simply stops asking, so the handler runs once, answers
+      ⍝ "retry", and the caller gets SQLITE_BUSY with calls 1, which reads
+      ⍝ exactly like giving up. Nesting busy_exec on the same connection does
+      ⍝ it too, because the inner call's unregister clears the outer's
+      ⍝ registration mid-statement. A DIFFERENT connection is fine, and is
+      ⍝ what Test_busy_exec_may_nest exercises.
+      'SQL' chknul sql
+      cb_err←⍬ ⋄ cb_kind←¯1
+      (rc calls)←sqlite3apl_busy_exec db sql(⎕OR'busy_relay')(⎕OR'udf_relay')1
+      ⍝ The shim unregisters its own handler unconditionally, which would
+      ⍝ otherwise leave a handler registered through busy_handler silently
+      ⍝ gone. Restored here rather than lost, because this binding OWNS that
+      ⍝ registration — the reason a busy_timeout cannot be put back is that
+      ⍝ sqlite3 offers no way to read one, and that argument does not reach a
+      ⍝ registration held in busy_reg.
+      ⍝
+      ⍝ Restored BEFORE every signal below so no failure path skips it, and
+      ⍝ its rc reported AFTER them so it cannot displace the statement's own
+      ⍝ diagnostic. The rc is not dropped: this build sets ENABLE_API_ARMOR,
+      ⍝ under which sqlite3_busy_handler answers SQLITE_MISUSE on a handle
+      ⍝ that is no longer valid.
+      brc←SQLITE_OK
+      slot←busy_find db
+      :If slot≥0
+          brc←sqlite3_busy_handler db(sqlite3apl_busy_addr)slot
+      :EndIf
+      :If 0≠≢cb_err
+          ⍝ EM alone loses ⎕DMX.Message, which for an interpreter error (a
+          ⍝ VALUE ERROR in the handler, say) is the whole diagnostic.
+          ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+      :EndIf
+      :If ~rc∊SQLITE_OK SQLITE_BUSY
+          db errdb rc
+      :EndIf
+      db errdb brc
+      r←rc calls
+    ∇
+
+    ∇ busy_relay v;dec
+      ⍝ Called by the shim through ⎕NA's trampoline: v is (retry count,
+      ⍝ address of the decision int). handler and cb_err are busy_exec's,
+      ⍝ reached by dynamic scoping — which does span the intervening C
+      ⍝ frames.
+      ⍝
+      ⍝ An error must not escape into C: there is no APL unwind through those
+      ⍝ frames and the process dies. Caught here, answered as "give up", and
+      ⍝ re-signalled by busy_exec once control is back in APL.
+      ⍝ Everything that can raise is inside the trap, the poke included: an
+      ⍝ error escaping from here has no APL frame to unwind to and takes the
+      ⍝ process with it. The :Else branch deliberately pokes nothing — the
+      ⍝ shim initialises its decision slot to 0, which is the "give up" this
+      ⍝ branch wants, so writing it again would only add a statement outside
+      ⍝ the trap that is meant to protect it.
+      :Trap 0
+          dec←BUSY_DECISION chkdecision handler 0⊃v
+          ⍝ 4 is sizeof(int): the shim's decision slot is an int, and this
+          ⍝ write must match its width exactly.
+          {}poke_int(1⊃v)(,dec)4
+      :Else
+          cb_err←,⊂⎕DMX
+          ⍝ Not one of udf_relay's kinds, so any value outside them keeps
+          ⍝ UDF_FINAL's guard treating this as the statement unwinding,
+          ⍝ which it is: cb_kind must not be left holding an earlier,
+          ⍝ now-overwritten cb_err's kind.
+          cb_kind←¯1
+      :EndTrap
+    ∇
+
+    ∇ r←msg chkdecision v
+      ⍝ Normalise a callback's answer to a single nonzero-or-zero decision.
+      ⍝ Coercion alone will not do: 0≠'n' is 1 in APL, not an error, so junk
+      ⍝ would silently mean a decision it never made.
+      ⍝
+      ⍝ Three call sites, two contracts: busy_relay and busy_call both
+      ⍝ read nonzero as retry, zero as give up; hook_call (commit_hook)
+      ⍝ reads nonzero as veto the commit, zero as allow it. Neither
+      ⍝ contract is hard-coded here, so msg is the caller's own message
+      ⍝ for what a bad answer means in ITS contract.
+      ⍝
+      ⍝ A separate function on purpose, not inlined at any of the three
+      ⍝ call sites. ⎕SIGNAL raises in the CALLER's environment: written
+      ⍝ inline inside busy_relay, which has its own :Trap wrapping the
+      ⍝ call, the signal would raise one level further out and escape
+      ⍝ that :Trap into C. Factored out, the signal raises at chkdecision's
+      ⍝ call site instead, which busy_relay's :Trap does cover.
+      ⍝ busy_call and hook_call have no :Trap of their own; both are
+      ⍝ reached, and covered, through udf_relay's.
+      ⍝ Every Dyalog numeric ⎕DR except 1289: a complex decision is not a
+      ⍝ decision. There is no 64-bit integer code: ⎕DR of 2*62 is 645.
+      :If ~(1=≢,v)∧(⎕DR v)∊11 83 163 323 645 1287
+          msg⎕SIGNAL 8
+      :EndIf
+      r←0≠⊃,v
+    ∇
+
+    ∇ {r}←busy_handler(db fn);slot;space
+      ⍝ Register an APL busy handler on this connection. Unlike busy_exec's
+      ⍝ operand it stays registered — until delete_busy_handler, busy_timeout,
+      ⍝ or close — and fires on any later contended statement run through
+      ⍝ exec or step.
+      ⍝
+      ⍝ exec and step, and nothing else. A busy_exec on THIS connection
+      ⍝ installs its own operand for its duration and restores this
+      ⍝ registration on the way out; a busy_exec on any connection does NOT
+      ⍝ leave a relay a nested handler could use, because busy_relay clears it
+      ⍝ across its own APL callback. So SQL run from inside any callback
+      ⍝ reaches this handler only by going through exec or step itself.
+      ⍝
+      ⍝ fn is an APL EXPRESSION resolved in the CALLER's namespace on every
+      ⍝ invocation, for the same reason create_function's is: ⎕NA's trampoline
+      ⍝ dies with the ⎕NA call that received it, so there is no live operand
+      ⍝ when sqlite3 calls the handler later. It is called MONADICALLY with
+      ⍝ sqlite3's retry count and returns nonzero to retry, 0 to give up.
+      ⍝
+      ⍝ sqlite3 holds one busy handler per connection, so this replaces
+      ⍝ whatever was there — including a busy_timeout.
+      space←⊃⎕RSI
+      'handler' chkfn space fn
+      slot←busy_slot db
+      r←sqlite3_busy_handler db(sqlite3apl_busy_addr)slot
+      ⍝ Past the signal, as create_function's entry is: busy_slot returns the
+      ⍝ EXISTING slot for a connection that already has a handler, so writing
+      ⍝ first and undoing on failure would destroy a live registration.
+      db errdb r
+      busy_reg[slot]←⊂db space fn
+    ∇
+
+    ∇ {r}←delete_busy_handler db;slot
+      ⍝ Unregister. sqlite3's own idiom is busy_handler with a NULL callback,
+      ⍝ so this is the same C call — which also clears any busy_timeout, that
+      ⍝ being a busy handler too.
+      r←sqlite3_busy_handler db 0 0
+      db errdb r
+      slot←busy_find db
+      :If slot≥0
+          busy_reg[slot]←⊂⍬
+      :EndIf
+    ∇
+
+    ∇ r←busy_find db;e;i
+      ⍝ The slot holding this connection's handler, or ¯1.
+      r←¯1
+      :for i :in ⍳≢busy_reg
+          e←i⊃busy_reg
+          ⍝ Nested :if, not ∧: APL evaluates both sides, and 0⊃⍬ on a free
+          ⍝ slot is an INDEX ERROR.
+          :if 3=≢e
+              :if db≡0⊃e
+                  r←i
+                  :leave
+              :endif
+          :endif
+      :endfor
+    ∇
+
+    ∇ r←busy_slot db;i
+      ⍝ Where this registration goes: the slot already holding it, else a
+      ⍝ free one, else a new one on the end.
+      r←busy_find db
+      :if r≥0
+          :return
+      :endif
+      :for i :in ⍳≢busy_reg
+          :if 0=≢i⊃busy_reg
+              r←i
+              :return
+          :endif
+      :endfor
+      busy_reg,←⊂⍬
+      r←¯1+≢busy_reg
+    ∇
+
+    ∇ update_hook(db fn)
+      ⍝ Register an APL function to be told about every row-level INSERT,
+      ⍝ UPDATE and DELETE on this connection. Fire-and-forget: the C callback
+      ⍝ returns void, so nothing the hook answers can veto or alter the change.
+      ⍝
+      ⍝ Called MONADICALLY with (op schema table rowid) — sqlite3's own
+      ⍝ callback arguments, less the pArg this binding uses for its own
+      ⍝ bookkeeping. op is SQLITE_INSERT, SQLITE_UPDATE or SQLITE_DELETE.
+      hook_register db UDF_UPDATE(⊃⎕RSI)fn
+    ∇
+
+    ∇ commit_hook(db fn)
+      ⍝ Register an APL function to be asked, immediately before each commit
+      ⍝ on this connection, whether to allow it. Called MONADICALLY with the
+      ⍝ connection handle; a NONZERO answer converts the COMMIT into a
+      ⍝ ROLLBACK, 0 lets it proceed.
+      ⍝
+      ⍝ The only relayed callback whose answer steers sqlite3 over an operation
+      ⍝ it would otherwise have completed, which is why the shim's decision slot
+      ⍝ starts at "veto" here and at "give up" for a busy handler: see
+      ⍝ commit_dispatch.
+      hook_register db UDF_COMMIT(⊃⎕RSI)fn
+    ∇
+
+    ∇ rollback_hook(db fn)
+      ⍝ Register an APL function to be told about every rollback on this
+      ⍝ connection, including one a commit hook caused by vetoing. Called
+      ⍝ MONADICALLY with the connection handle; fire-and-forget.
+      hook_register db UDF_ROLLBACK(⊃⎕RSI)fn
+    ∇
+
+    ∇ delete_update_hook db
+      ⍝ Unregister. sqlite3's own idiom is the same call with a NULL callback.
+      hook_unregister db UDF_UPDATE
+    ∇
+
+    ∇ delete_commit_hook db
+      hook_unregister db UDF_COMMIT
+    ∇
+
+    ∇ delete_rollback_hook db
+      hook_unregister db UDF_ROLLBACK
+    ∇
+
+    ∇ hook_register(db kind space fn);slot
+      ⍝ The one registration path for all three hooks. fn is an APL EXPRESSION
+      ⍝ resolved in the CALLER's namespace on every invocation, for the reason
+      ⍝ create_function's and busy_handler's are: ⎕NA's trampoline dies with the
+      ⍝ ⎕NA call that received it, so there is no live operand when sqlite3
+      ⍝ calls the hook later.
+      ⍝
+      ⍝ The hook must return a value, which is discarded for two of the three
+      ⍝ kinds. That is not a choice: APL has no way to apply a function VALUE
+      ⍝ and discard a result it may not have — a bare call displays one, and {}
+      ⍝ or ⊣ is a VALUE ERROR when there is none. Every callback in this binding
+      ⍝ returns something for the same reason.
+      ⍝
+      ⍝ sqlite3 holds one hook of each kind per connection, so this replaces
+      ⍝ whatever was there. The three do not compete with each other.
+      ⍝ space is the PUBLIC entry point's ⊃⎕RSI, passed down rather than read
+      ⍝ here: from this function ⊃⎕RSI is #.sqlite3, the entry point's own
+      ⍝ space, and every registration would resolve against the library.
+      (hook_noun kind)chkfn space fn
+      chkdb db
+      slot←hook_slot db kind
+      {}kind hook_api db(hook_addr kind)slot
+      hook_reg[slot]←⊂db kind space fn
+    ∇
+
+    ∇ hook_unregister(db kind);slot
+      chkdb db
+      {}kind hook_api db 0 0
+      slot←hook_find db kind
+      :If slot≥0
+          hook_reg[slot]←⊂⍬
+      :EndIf
+    ∇
+
+    ∇ r←hook_noun kind
+      ⍝ Which hook a refusal is about. chkfn names the POSITION, and all three
+      ⍝ hooks reach it through one function.
+      :Select kind
+      :Case UDF_UPDATE
+          r←'update hook'
+      :Case UDF_COMMIT
+          r←'commit hook'
+      :Case UDF_ROLLBACK
+          r←'rollback hook'
+      :EndSelect
+    ∇
+
+    ∇ r←hook_addr kind
+      ⍝ The shim dispatcher for this kind. Chosen in APL rather than by a
+      ⍝ parameterised C accessor so a wrong pairing is a test away rather than a
+      ⍝ rebuild away (coderules 13).
+      :Select kind
+      :Case UDF_UPDATE
+          r←sqlite3apl_update_addr
+      :Case UDF_COMMIT
+          r←sqlite3apl_commit_addr
+      :Case UDF_ROLLBACK
+          r←sqlite3apl_rollback_addr
+      :EndSelect
+    ∇
+
+    ∇ r←kind hook_api(db cb parg)
+      ⍝ The C call for this kind. Its result is the PREVIOUS pArg — this
+      ⍝ binding's own slot index, meaningless to a caller — and every call site
+      ⍝ discards it.
+      :Select kind
+      :Case UDF_UPDATE
+          r←sqlite3_update_hook db cb parg
+      :Case UDF_COMMIT
+          r←sqlite3_commit_hook db cb parg
+      :Case UDF_ROLLBACK
+          r←sqlite3_rollback_hook db cb parg
+      :EndSelect
+    ∇
+
+    ∇ chkdb db
+      ⍝ These three C functions return the previous pArg, not a result code, so
+      ⍝ a registration on a handle sqlite3 rejects is silently ignored — the
+      ⍝ caller is told nothing and the hook simply never fires. Refused here
+      ⍝ instead, and reported as the code the same mistake gets from
+      ⍝ busy_handler and the rest of the surface, so a NULL handle answers in
+      ⍝ one voice. Only NULL is reachable: sqlite3's own armor reads a magic
+      ⍝ word no APL caller can present without undefined behaviour.
+      :If db=0
+          db errdb SQLITE_MISUSE
+      :EndIf
+    ∇
+
+    ∇ r←hook_find(db kind);e;i
+      ⍝ The slot holding this connection's hook of this kind, or ¯1.
+      r←¯1
+      :For i :In ⍳≢hook_reg
+          e←i⊃hook_reg
+          ⍝ Nested :If, not ∧: APL evaluates both sides, and 0⊃⍬ on a free
+          ⍝ slot is an INDEX ERROR.
+          :If 4=≢e
+              :If (db kind)≡2↑e
+                  r←i
+                  :Leave
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ r←hook_slot(db kind);i
+      ⍝ Where this registration goes: the slot already holding it, else a free
+      ⍝ one, else a new one on the end.
+      r←hook_find db kind
+      :If r≥0
+          :Return
+      :EndIf
+      :For i :In ⍳≢hook_reg
+          :If 0=≢i⊃hook_reg
+              r←i
+              :Return
+          :EndIf
+      :EndFor
+      hook_reg,←⊂⍬
+      r←¯1+≢hook_reg
+    ∇
+
+    ∇ hook_call v;args;e;fn;kind;ptrs;res;rowid;slot
+      ⍝ The relayed change hooks. sqlite3 hands each the pArg it was registered
+      ⍝ with, so the slot arrives directly rather than through
+      ⍝ sqlite3_user_data.
+      (slot kind)←(0⊃v)(3⊃v)
+      e←slot⊃hook_reg
+      fn←(2⊃e)⍎3⊃e
+      :Select kind
+      :Case UDF_UPDATE
+          ⍝ 8 is sizeof(sqlite3_int64): the shim's pack is three of them,
+          ⍝ rowid first. The rowid is read SIGNED and the two string pointers
+          ⍝ unsigned, which is why they are read separately.
+          rowid←⊃peek_i64 1(2⊃v)8
+          ptrs←peek_ptr 2(8+2⊃v)16
+          args←(1⊃v)(cstr 0⊃ptrs)(cstr 1⊃ptrs)rowid
+          ⍝ Applied on its own line, with the argument already built: written
+          ⍝ inline, an OPERATOR fn would take whatever stood beside it as an
+          ⍝ operand, and chkfn cannot refuse one — ⎕NC reads 3 for a primitive
+          ⍝ operator inside a scripted namespace. udf_call and busy_call make
+          ⍝ the same split for the same reason.
+          res←fn args
+      :Case UDF_COMMIT
+          res←fn 0⊃e
+          ⍝ 4 is sizeof(int): the shim's decision slot is an int and this write
+          ⍝ must match its width exactly.
+          {}poke_int(1⊃v)(,'commit hook must return one number: nonzero to roll back the transaction, 0 to allow the commit'chkdecision res)4
+      :Case UDF_ROLLBACK
+          res←fn 0⊃e
+      :EndSelect
+    ∇
+
+    ∇ {r}←create_function(db name nargs fn);slot;space
+      ⍝ Register an APL function as a SQL function on this connection. It
+      ⍝ stays registered until delete_function or close, and is callable
+      ⍝ from any later exec or prepare_v2/step on that connection.
+      ⍝
+      ⍝ fn is an APL EXPRESSION — a function name, an inline dfn, a
+      ⍝ primitive — evaluated in the CALLER's namespace: here once, to
+      ⍝ refuse a typo at registration rather than mid-query, and again on
+      ⍝ every invocation. Evaluated, so a niladic function is CALLED by the
+      ⍝ check and then refused for evaluating to a value. It is an
+      ⍝ expression rather than an operator's
+      ⍝ operand because nothing of this call survives it: ⎕NA's trampoline
+      ⍝ dies with the ⎕NA call that received it, so there is no live operand
+      ⍝ when sqlite3 calls the function later. It follows that the function
+      ⍝ may only reach names that are still live at SQL time — a local of
+      ⍝ whatever registered it is long gone.
+      ⍝
+      ⍝ nargs is the SQL arity, or ¯1 for any. Whatever the arity, the APL
+      ⍝ function is called MONADICALLY with a VECTOR of that many argument
+      ⍝ values, and its result becomes the SQL value under the same type
+      ⍝ rules bind uses.
+      'function name' chknul name
+      space←⊃⎕RSI
+      'function' chkfn space fn
+      slot←udf_slot db name nargs
+      r←sqlite3_create_function db name nargs SQLITE_UTF8 slot(sqlite3apl_udf_addr)0 0
+      ⍝ The entry goes in only past the signal, as delete_function's does.
+      ⍝ udf_slot returns the EXISTING slot when this name is already
+      ⍝ registered, and sqlite3 refuses with SQLITE_BUSY when it would
+      ⍝ replace a function while a statement is active — so writing first
+      ⍝ and undoing on failure would destroy a registration sqlite3 is
+      ⍝ still dispatching to. A slot udf_slot appended for a registration
+      ⍝ that then failed simply stays free.
+      db errdb r
+      udf_reg[slot]←⊂db name nargs space fn ''
+    ∇
+
+    ∇ {r}←create_aggregate(db name nargs step final);slot;space
+      ⍝ Register an APL aggregate — a SUM-shaped SQL function — on this
+      ⍝ connection. step and final are APL expressions, resolved in the
+      ⍝ CALLER's namespace on every invocation, exactly as create_function's
+      ⍝ single expression is and for the same reasons.
+      ⍝
+      ⍝ The contract: step is called DYADICALLY, accumulator on the left and
+      ⍝ the vector of nargs SQL argument values on the right, and returns the
+      ⍝ new accumulator; final is called MONADICALLY with the last
+      ⍝ accumulator, and its result becomes the SQL value under the same type
+      ⍝ rules bind uses. The accumulator starts as ⎕NULL — including when the
+      ⍝ aggregate matched no rows at all, which is the only thing final is
+      ⍝ handed then. ⎕NULL rather than 0 or ⍬ because a step function that
+      ⍝ forgets its first-row case then fails loudly instead of accumulating
+      ⍝ into a value that silently absorbs every row.
+      ⍝
+      ⍝ The accumulator is an ordinary APL value and never crosses into C.
+      ⍝ sqlite3 sees only an index into agg_acc, in a block it owns.
+      'function name' chknul name
+      space←⊃⎕RSI
+      ⍝ BOTH expressions before any slot is claimed: half-validating leaves a
+      ⍝ registration that fails on its first query, and validating after the
+      ⍝ claim overwrites a live registration on the way to refusing it.
+      'step function' chkfn space step
+      'final function' chkfn space final
+      slot←udf_slot db name nargs
+      r←sqlite3_create_function db name nargs SQLITE_UTF8 slot 0(sqlite3apl_xstep_addr)(sqlite3apl_xfinal_addr)
+      db errdb r
+      udf_reg[slot]←⊂db name nargs space step final
+    ∇
+
+    ∇ {r}←delete_function(db name nargs);slot
+      ⍝ Unregister. sqlite3's own idiom is create_function with a NULL
+      ⍝ xFunc, so this is the same C call, not a second entry point — and
+      ⍝ it does not distinguish an APL function from one of sqlite3's own,
+      ⍝ so deleting a built-in name succeeds and the diagnostic surfaces
+      ⍝ later as whatever SQL says about the missing function.
+      'function name' chknul name
+      r←sqlite3_create_function db name nargs SQLITE_UTF8 0 0 0 0
+      db errdb r
+      slot←udf_find db name nargs
+      :If slot≥0
+          udf_reg[slot]←⊂⍬
+      :EndIf
+    ∇
+
+    ∇ r←udf_find(db name nargs);e;i
+      ⍝ The slot holding this (connection, name, arity), or ¯1. Matching is
+      ⍝ ≡, so it is narrower than sqlite3's own in two ways: sqlite3 folds
+      ⍝ function names ASCII-case-insensitively and this does not, and 1 and
+      ⍝ (,1) are one arity to sqlite3 and two keys here. Either mismatch
+      ⍝ leaves a slot occupied until the connection closes — a wasted slot,
+      ⍝ never a wrong answer, because it is sqlite3's pApp that chooses
+      ⍝ which APL function runs.
+      r←¯1
+      :for i :in ⍳≢udf_reg
+          e←i⊃udf_reg
+          ⍝ Nested :if, not ∧: APL evaluates both sides, and 0⊃⍬ on a free
+          ⍝ slot is an INDEX ERROR.
+          :if 6=≢e
+              :if (db≡0⊃e)∧(name≡1⊃e)∧nargs≡2⊃e
+                  r←i
+                  :leave
+              :endif
+          :endif
+      :endfor
+    ∇
+
+    ∇ r←udf_slot(db name nargs);i
+      ⍝ Where this registration goes: the slot already holding it, else a
+      ⍝ free one, else a new one on the end.
+      r←udf_find db name nargs
+      :if r≥0
+          :return
+      :endif
+      :for i :in ⍳≢udf_reg
+          :if 0=≢i⊃udf_reg
+              r←i
+              :return
+          :endif
+      :endfor
+      udf_reg,←⊂⍬
+      r←¯1+≢udf_reg
+    ∇
+
+    ∇ noun chkfn(space fn);f
+      ⍝ Evaluating the expression here makes a bad one a registration fault
+      ⍝ with a readable message, instead of a SQL error on some later query.
+      ⍝ ⎕NC of the local it lands in is the test: 3 covers tradfn, dfn and
+      ⍝ derived function alike.
+      ⍝
+      ⍝ noun names the POSITION, because an aggregate has two expressions
+      ⍝ and they may be the same string: naming only the expression leaves
+      ⍝ create_aggregate db name n 'Foo' 'Foo' with a refusal a caller
+      ⍝ cannot act on.
+      :Trap 0
+          f←space⍎fn
+      :Else
+          ⍝ ,⍕fn, not fn: this is the REFUSAL path, and catenating a nested
+          ⍝ or non-vector argument raw would fault here instead of
+          ⍝ producing the diagnostic the guard exists for. chknul's
+          ⍝ depth-blind policy does not apply — fn never reaches ⎕NA, so
+          ⍝ there is no layer below to fail loudly at.
+          (noun,' ',(,⍕fn),' does not evaluate in ',(⍕space),': ',⎕DMX.EM)⎕SIGNAL 8
+      :EndTrap
+      ⍝ "does not evaluate TO a function", not "is not a function": ⍎ CALLS
+      ⍝ a niladic function, so what lands in f is its result and the
+      ⍝ expression really did evaluate to a value.
+      :If 3≠⌊⎕NC'f'
+          (noun,' ',(,⍕fn),' does not evaluate to a function in ',⍕space)⎕SIGNAL 8
+      :EndIf
+    ∇
+
+    ∇ udf_relay v;failed;msg
+      ⍝ Called by the shim through ⎕NA's trampoline, from inside whichever
+      ⍝ entry point is currently running. kind is 3⊃v: 0 scalar, 1 aggregate
+      ⍝ step, 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
+      ⍝ 6 rollback hook.
+      ⍝
+      ⍝ The first three items mean different things per kind, and the guard
+      ⍝ below depends on it. For kinds 0-2, v is (sqlite3_context*, argc,
+      ⍝ sqlite3_value**). Kinds 3-6 have no context at all and carry the
+      ⍝ registry SLOT first: 3 is (slot, retry count, address of the decision
+      ⍝ int), 4 is (slot, op, address of the payload pack), 5 is (slot, address
+      ⍝ of the decision int, 0), 6 is (slot, 0, 0). So 0⊃v is a POINTER for
+      ⍝ three kinds and a small INTEGER for the other four, which is why the
+      ⍝ error report below is not made for those: sqlite3_result_error on a
+      ⍝ slot index writes through it.
+      ⍝
+      ⍝ Nothing may escape into C. There is no APL frame to unwind to
+      ⍝ through sqlite3's own frames and the process dies. Hence two traps:
+      ⍝ the :Else branch of a :Trap is not itself covered by that :Trap.
+      ⍝ A failure is reported BOTH to sqlite3, which aborts the statement,
+      ⍝ and into cb_err — the entry point's local, reached by dynamic
+      ⍝ scoping — so the caller gets the original ⎕EN and message rather
+      ⍝ than a generic SQLITE_ERROR.
+      ⍝ A flag, not an empty message: sqlite3 leaves the result unset if
+      ⍝ nothing is written to it and reads that as NULL, so "no message"
+      ⍝ must still report an error rather than a value.
+      failed←0
+      :Trap 0
+          udf_call v
+      :Else
+          failed←1
+          ⍝ msg is set unconditionally: the second :Trap below needs it
+          ⍝ whenever failed is 1, whichever kind this call is. cb_err is
+          ⍝ different, the ACROSS-CALLS first-failure record, guarded so
+          ⍝ more than one callback failing inside one statement (a
+          ⍝ failing update hook does not stop the statement, see below,
+          ⍝ and a failing commit hook still lets its own rollback hook
+          ⍝ run) keeps the first, diagnosable fault rather than the last.
+          msg←⎕DMX.EM
+          :If 0=≢cb_err
+              cb_err←,⊂⎕DMX
+              ⍝ Recorded alongside cb_err, first-wins the same way: which
+              ⍝ kind failed decides whether a LATER aggregate in the same
+              ⍝ call may still trust its own result. See UDF_FINAL.
+              cb_kind←3⊃v
+          :EndIf
+      :EndTrap
+      :Trap 0
+          ⍝ None of these four kinds has a sqlite3_context: 0⊃v is the
+          ⍝ registry slot, and handing that to sqlite3_result_error is a
+          ⍝ write through a small integer. Nothing is reported to sqlite3
+          ⍝ on any of these four paths; cb_err carries the real fault out
+          ⍝ instead, and each kind's own dispatcher decides what sqlite3
+          ⍝ sees: the busy kind's decision slot keeps its "give up", the
+          ⍝ commit kind's keeps its "veto", the other two are void.
+          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK
+              sqlite3_result_error(0⊃v)msg ¯1
+          :EndIf
+      :EndTrap
+    ∇
+
+    ∇ udf_call v;acc;argc;args;argv;ctx;e;fn;i;kind;res;slot
+      ⍝ Dispatched on the kind BEFORE anything reads a context: for these four
+      ⍝ kinds there is none, and handing sqlite3_user_data a small integer is a
+      ⍝ syserror rather than an error.
+      :If UDF_BUSY=3⊃v
+          busy_call 3↑v
+          :Return
+      :EndIf
+      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK
+          hook_call v
+          :Return
+      :EndIf
+      (ctx argc argv kind)←v
+      slot←sqlite3_user_data ctx
+      e←slot⊃udf_reg
+      :Select kind
+      :Case UDF_SCALAR
+          args←udf_args argc argv
+          fn←(3⊃e)⍎4⊃e
+          ⍝ Applied on its own line, not as ctx udf_result fn args: written
+          ⍝ that way an OPERATOR fn binds to udf_result as its operand, and
+          ⍝ ⎕NC cannot refuse one at registration — it reads 3 for a
+          ⍝ primitive operator here. `¨` would then return its argument
+          ⍝ unchanged with no error anywhere; this way it is a clean fault
+          ⍝ at the call site.
+          res←fn args
+          ctx udf_result res
+      :Case UDF_STEP
+          ⍝ The slot is claimed BEFORE the step function runs; agg_ctx says
+          ⍝ why.
+          args←udf_args argc argv
+          i←agg_ctx ctx
+          acc←⊃i⊃agg_acc
+          fn←(3⊃e)⍎4⊃e
+          acc←acc fn args
+          agg_acc[i]←⊂,⊂acc
+      :Case UDF_FINAL
+          ⍝ Released before the final expression is RESOLVED, before it is
+          ⍝ applied, and before the cleanup return below — in that order,
+          ⍝ because each of the three can fail or leave and this xFinal is
+          ⍝ the only call sqlite3 promises for this instance. A final whose
+          ⍝ name stopped resolving after registration is the one that bites:
+          ⍝ it faults before the accumulator has been read out at all.
+          i←agg_find ctx
+          :If i<0
+              acc←⎕NULL
+          :Else
+              acc←⊃i⊃agg_acc
+              agg_acc[i]←⊂⍬
+          :EndIf
+          ⍝ A parked error usually means an earlier callback in THIS
+          ⍝ statement already failed, so sqlite3 is unwinding it and this
+          ⍝ xFinal is its cleanup: nobody wants the value, and running the
+          ⍝ final function anyway would overwrite the real diagnostic with
+          ⍝ whatever the cleanup produced. That does not hold for
+          ⍝ UDF_UPDATE and UDF_ROLLBACK: both are fire-and-forget, so
+          ⍝ their failure parks cb_err without stopping anything, and a
+          ⍝ later, unrelated, still-live aggregate must still report its
+          ⍝ own real result rather than silently write nothing (which
+          ⍝ sqlite3 reads as NULL).
+          ⍝
+          ⍝ UDF_COMMIT is deliberately NOT in this exclusion, and that is
+          ⍝ a decision, not an omission: a failing commit hook still
+          ⍝ vetoes (commit_dispatch's decision starts at 1), which gives
+          ⍝ the statement itself SQLITE_CONSTRAINT, and sqlite3_exec
+          ⍝ stops there. No later aggregate in the same call can reach
+          ⍝ this branch after a commit hook has failed, so excluding
+          ⍝ UDF_COMMIT here would be untestable and unneeded. UDF_UPDATE
+          ⍝ and UDF_ROLLBACK are the only two kinds whose failure both
+          ⍝ parks cb_err and lets sqlite3_exec carry on to a later
+          ⍝ statement.
+          :If (0≠≢cb_err)∧~cb_kind∊UDF_UPDATE UDF_ROLLBACK
+              :Return
+          :EndIf
+          fn←(3⊃e)⍎5⊃e
+          res←fn acc
+          ctx udf_result res
+      :EndSelect
+    ∇
+
+    ∇ busy_call(slot retries dec);e;fn;res
+      ⍝ The one relayed callback with no sqlite3_context: sqlite3 hands a busy
+      ⍝ handler the pArg it was registered with, so the slot arrives directly
+      ⍝ rather than through sqlite3_user_data, and the decision goes back
+      ⍝ through memory because ⎕NA's trampoline discards the APL result.
+      e←slot⊃busy_reg
+      fn←(1⊃e)⍎2⊃e
+      ⍝ Applied on its own line, not as chkdecision fn retries: written that
+      ⍝ way an OPERATOR fn binds to chkdecision as its operand, and chkfn
+      ⍝ cannot refuse one — ⎕NC reads 3 for a primitive operator. `¨` would
+      ⍝ then answer chkdecision¨retries, which is 0, so the handler never runs
+      ⍝ and the statement gives up with no error anywhere. udf_call makes the
+      ⍝ same split for the same reason.
+      res←fn retries
+      ⍝ Validated in chkdecision rather than here for the reason busy_relay
+      ⍝ states: ⎕SIGNAL raises in the CALLER's environment, so a signal
+      ⍝ written in the relay itself escapes the relay's own trap.
+      ⍝ 4 is sizeof(int): the shim's decision slot is an int, and this write
+      ⍝ must match its width exactly.
+      {}poke_int dec(,BUSY_DECISION chkdecision res)4
+    ∇
+
+    ∇ r←udf_args(argc argv);p
+      ⍝ One SQL call's arguments, as a vector of nargs APL values.
+      ⍝ :for over the pointers, not ¨: f¨⍬ applies f to the fill element,
+      ⍝ so an each over a zero-argument call would hand every accessor a
+      ⍝ NULL sqlite3_value* and take the interpreter down.
+      r←⍬
+      :For p :In peek_ptr argc argv(8×argc)
+          r,←⊂udf_value p
+      :EndFor
+    ∇
+
+    ∇ r←agg_ctx ctx;i;p
+      ⍝ The agg_acc slot for this aggregate instance, claiming one on the
+      ⍝ first step. sqlite3's block is zeroed when it is allocated, so the
+      ⍝ index is stored ONE-based and 0 means "not claimed yet" — which is
+      ⍝ what makes a reused block start clean instead of inheriting whatever
+      ⍝ the previous aggregate at that address left behind.
+      ⍝
+      ⍝ Called before the step function, unconditionally, so that an
+      ⍝ accumulator is live for the whole of every step — the property the
+      ⍝ suite's positive control watches from inside the aggregate, and
+      ⍝ without which its "nothing live afterwards" assertions could not
+      ⍝ tell a released accumulator from one never claimed. NOT because a
+      ⍝ later claim would strand anything: sqlite3 runs xFinal for every
+      ⍝ instance, block or no block.
+      ⍝
+      ⍝ The claim, the poke and the seed below are one uninterrupted
+      ⍝ sequence for a second reason — a slot claimed but not yet written
+      ⍝ into sqlite3's block is a slot nothing can find again.
+      p←sqlite3_aggregate_context ctx 8
+      :If p=0
+          'aggregate: sqlite3 could not allocate a context'⎕SIGNAL 11
+      :EndIf
+      i←⊃peek_ptr 1 p 8
+      :If i=0
+          i←1+agg_slot
+          {}poke_ptr p(,i)8
+          agg_acc[i-1]←⊂,⊂⎕NULL
+      :EndIf
+      r←i-1
+    ∇
+
+    ∇ r←agg_find ctx;p
+      ⍝ This instance's slot, or ¯1 when it has none. nBytes 0 so that an
+      ⍝ aggregate which matched no rows is not given a block here — sqlite3
+      ⍝ calls xFinal exactly once for it too, and ¯1 is how that case is
+      ⍝ told from a real accumulator.
+      p←sqlite3_aggregate_context ctx 0
+      :If p=0
+          r←¯1
+      :Else
+          r←¯1+⊃peek_ptr 1 p 8
+      :EndIf
+    ∇
+
+    ∇ r←agg_slot;i
+      ⍝ A free accumulator slot, else a new one on the end. Unlike udf_reg's
+      ⍝ index this one is not held by sqlite3 across statements, but the same
+      ⍝ blank-never-remove rule applies while an aggregate is live: another
+      ⍝ instance's block already holds its index.
+      :for i :in ⍳≢agg_acc
+          :if 0=≢i⊃agg_acc
+              r←i
+              :return
+          :endif
+      :endfor
+      agg_acc,←⊂⍬
+      r←¯1+≢agg_acc
+    ∇
+
+    ∇ r←udf_value p;l;q;t
+      ⍝ One SQL argument, by the same type rules row uses for a column.
+      t←sqlite3_value_type p
+      :Select t
+      :Case SQLITE_INTEGER
+          r←sqlite3_value_int64 p
+      :Case SQLITE_FLOAT
+          ⍝ Same non-finite guard as column_double, and for the same reason:
+          ⍝ SQLite REAL holds ±Inf and Dyalog's F8 conversion refuses it
+          ⍝ with a bare DOMAIN ERROR.
+          :Trap 11
+              r←sqlite3_value_double p
+          :Else
+              'Sqlite3 error: non-finite REAL argument (read it with CAST(x AS TEXT))'⎕SIGNAL 11
+          :EndTrap
+      :Case SQLITE_TEXT
+          ⍝ Bytes FIRST, then the pointer — the opposite of column_text's
+          ⍝ ordering, and deliberately. sqlite3.h says of this family that
+          ⍝ "the pointer returned from sqlite3_value_blob(),
+          ⍝ sqlite3_value_text() ... can be invalidated by a subsequent call
+          ⍝ to sqlite3_value_bytes()", which is the reverse of the guarantee
+          ⍝ the column_* family gives. Taking the length first leaves the
+          ⍝ pointer the last thing obtained, so nothing can invalidate it.
+          l←sqlite3_value_bytes p
+          q←sqlite3_value_text p
+          :If (q=0)∨l=0
+              r←''
+          :Else
+              r←'UTF-8'⎕UCS memcpy l q l
+          :EndIf
+      :Case SQLITE_BLOB
+          ⍝ Same ordering, same reason as the TEXT branch above.
+          l←sqlite3_value_bytes p
+          q←sqlite3_value_blob p
+          :If (q=0)∨l=0
+              r←⍬
+          :Else
+              ⍝ , for the same reason column_blob has it: >U1[] collapses a
+              ⍝ length-1 result to a scalar.
+              r←,memcpy l q l
+          :EndIf
+      :Case SQLITE_NULL
+          r←⎕NULL
+      :Else
+          ('argument: unknown sqlite3 value type ',⍕t)⎕SIGNAL 11
+      :EndSelect
+    ∇
+
+    ∇ ctx udf_result val
+      ⍝ The APL result as a SQL value, classified exactly as bind classifies
+      ⍝ a parameter — so what a function may RETURN and what it may be BOUND
+      ⍝ is one rule, not two that can drift.
+      :Select valclass val
+      :Case 0
+          sqlite3_result_null ctx
+      :Case 1
+          'result: text' chknul val
+          sqlite3_result_text ctx val ¯1 SQLITE_TRANSIENT
+      :Case 2
+          sqlite3_result_int64 ctx val
+      :Case 3
+          sqlite3_result_double ctx val
+      :Case 4
+          sqlite3_result_blob ctx val(≢val)SQLITE_TRANSIENT
+      :Case ¯1
+          'result: blob elements must be integers 0…255'⎕SIGNAL 8
+      :Case ¯2
+          'result: array values are not supported'⎕SIGNAL 8
+      :Case ¯3
+          'result: numeric value out of range'⎕SIGNAL 8
+      :Else
+          'result: unsupported type'⎕SIGNAL 8
+      :EndSelect
     ∇
 
     ∇ r←cstr p;l
@@ -592,6 +1746,49 @@
       ⍝ bind_text's refusal both use it: two hand-written complements here
       ⍝ once drifted apart is how a mid-loop refusal binds a prefix.
       r←(0=10|⎕DR val)∧1≥≢⍴val
+    ∇
+
+
+    ∇ r←valclass val;⎕DCT;⎕FR
+      ⍝ THE classification of an APL value for sqlite3: 0 NULL, 1 text,
+      ⍝ 2 int64, 3 double, 4 blob. Faults come back as negative codes rather
+      ⍝ than signals — ¯1 blob element out of range, ¯2 array, ¯3 numeric
+      ⍝ out of range, ¯4 unsupported — so each caller can name its own
+      ⍝ position ("parameter 3", "result") in the message.
+      ⍝
+      ⍝ ⎕FR is NAMESPACE-scoped: a caller's local ⎕FR←1287 never reaches
+      ⍝ here, and under the default 645 the range analysis coerces DECF
+      ⍝ values through F8 — ⌊(2*63)-1 becomes 2*63, and ⌊1E400 is a DOMAIN
+      ⍝ ERROR. DECF holds every integer below 2*63 exactly, which is the
+      ⍝ range this analysis discriminates. ⎕DCT←0 for the same reason: under
+      ⍝ the default tolerance a near-integral value passes val=⌊val and its
+      ⍝ fraction silently vanishes through the I8 route.
+      ⎕FR←1287
+      ⎕DCT←0
+      :if val≡⎕NULL
+          r←0
+      :elseif istext val
+          r←1
+      :elseif isblob val
+          r←4
+          :if ~isbytes val
+              r←¯1
+          :endif
+      :elseif 0≠≢⍴val
+          r←¯2
+      :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF — decimal float
+          ⍝ int64 range is asymmetric: ¯2*63 is legal, 2*63 is not.
+          :if (val=⌊val)∧(val≥-2*63)∧val<2*63
+              r←2
+          :elseif 1.7976931348623157E308≥|val    ⍝ DBL_MAX, exact in DECF
+              ⍝ (magnitudes below F8's smallest denormal underflow to 0.0)
+              r←3
+          :else
+              r←¯3
+          :endif
+      :else
+          r←¯4
+      :endif
     ∇
 
     ∇ noun chknul val
@@ -677,7 +1874,7 @@
       (sqlite3_db_handle sqlite3_stmt) errdb r
     ∇
 
-    ∇ {r}←bind(sqlite3_stmt vals);codes;col;n;val;⎕DCT;⎕FR;⎕IO
+    ∇ {r}←bind(sqlite3_stmt vals);cls;codes;col;n;val;⎕IO
       ⍝ Bind one value per statement parameter (sqlite3_bind_parameter_count,
       ⍝ i.e. the largest parameter index), dispatched on type. A simple char
       ⍝ array is ONE text value, so bind sh 'DYLG' works unenclosed; a
@@ -688,15 +1885,6 @@
       ⍝ ⎕NULL, are caller faults, never a silent NULL. ⎕IO←1 because
       ⍝ parameter indices are.
       ⎕IO←1
-      ⍝ ⎕FR is NAMESPACE-scoped: a caller's local ⎕FR←1287 never reaches this
-      ⍝ function, and under the default 645 the range analysis coerces DECF
-      ⍝ values through F8: ⌊(2*63)-1 becomes 2*63, and ⌊1E400 is a DOMAIN
-      ⍝ ERROR. DECF holds every integer below 2*63 exactly, which is the
-      ⍝ range this analysis discriminates. ⎕DCT←0 for the same reason:
-      ⍝ under the default tolerance a near-integral value passes val=⌊val
-      ⍝ and its fraction silently vanishes through the I8 route.
-      ⎕FR←1287
-      ⎕DCT←0
       :if 0=10|⎕DR vals    ⍝ char ⎕DR implies simple: nested is always 326
           vals←,⊂vals
       :endif
@@ -712,31 +1900,20 @@
       codes←⍬
       :for col :in ⍳≢vals
           val←col⊃vals
-          :if val≡⎕NULL
-              codes,←0
-          :elseif istext val
+          cls←valclass val
+          :select cls
+          :case 1
               ('parameter ',(⍕col),': text') chknul val
-              codes,←1
-          :elseif isblob val
-              :if ~isbytes val
-                  ('parameter ',(⍕col),': blob elements must be integers 0…255')⎕SIGNAL 8
-              :endif
-              codes,←4
-          :elseif 0≠≢⍴val
+          :case ¯1
+              ('parameter ',(⍕col),': blob elements must be integers 0…255')⎕SIGNAL 8
+          :case ¯2
               ('parameter ',(⍕col),': array values are not supported')⎕SIGNAL 8
-          :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF, decimal float
-              ⍝ int64 range is asymmetric: ¯2*63 is legal, 2*63 is not.
-              :if (val=⌊val)∧(val≥-2*63)∧val<2*63
-                  codes,←2
-              :elseif 1.7976931348623157E308≥|val    ⍝ DBL_MAX, exact in DECF
-                  ⍝ (magnitudes below F8's smallest denormal underflow to 0.0)
-                  codes,←3
-              :else
-                  ('parameter ',(⍕col),': numeric value out of range')⎕SIGNAL 8
-              :endif
-          :else
+          :case ¯3
+              ('parameter ',(⍕col),': numeric value out of range')⎕SIGNAL 8
+          :case ¯4
               ('parameter ',(⍕col),': unsupported type')⎕SIGNAL 8
-          :endif
+          :endselect
+          codes,←cls
       :endfor
       r←⍬
       :for col :in ⍳≢vals

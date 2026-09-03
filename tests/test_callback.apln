@@ -1,0 +1,2101 @@
+:Namespace test_callback
+⍝ The C-to-APL callback round trip: sqlite3 calls a C function in the shim,
+⍝ the shim calls back into the interpreter, and the APL answer steers sqlite3.
+⍝
+⍝ Why a shim at all. Dyalog's ⎕NA callback type ∇ hands C a trampoline that is
+⍝ live only for the duration of the ⎕NA call that received it — calling it
+⍝ afterwards is a syserror — and that trampoline discards the APL function's
+⍝ result. sqlite3_busy_handler stores its function pointer and calls it later,
+⍝ so it cannot be given a bare ⎕NA callback. c/sqlite3apl.c owns the stable
+⍝ pointer sqlite3 stores, keeps the whole statement inside one ⎕NA call, and
+⍝ relays the decision back through memory.
+⍝
+⍝ Why a file database, against coderules 17. A genuine SQLITE_BUSY needs two
+⍝ connections contending for one database. Every :memory: connection gets a
+⍝ private database of its own, and shared-cache contention surfaces as
+⍝ SQLITE_LOCKED, which does not invoke the busy handler at all. Discard takes
+⍝ the file and its journal siblings on every exit path the interpreter
+⍝ survives, so the rule's purpose — the suite leaves nothing on disk — holds.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Seen←⍬
+    Limit←0
+    Blockers←⍬
+    Runaway←10
+
+    ∇ {r}←Unblock n
+      ⍝ Runaway guard. A shim that ignores the handler's answer, or a relay
+      ⍝ that answers "retry" after swallowing an error, would retry forever
+      ⍝ against a lock nothing ever releases: the suite would hang instead of
+      ⍝ failing, and a hang on the session route wedges the eval server.
+      ⍝ Releasing the blocker's transaction ends the contention, so a broken
+      ⍝ implementation fails fast and loudly on the assertions instead.
+      ⍝ Never reached by a correct run: Limit is at most 3.
+      ⍝
+      ⍝ Shy result, not result-less, because an inline dfn handler has to call
+      ⍝ it: inside a dfn a result-LESS call is VALUE ERROR in every form —
+      ⍝ bare, {} and _← alike — while a shy one works as _←Unblock n. A bare
+      ⍝ call to a result-returning function inside a dfn is worse than an
+      ⍝ error: it silently ends the dfn and becomes its result.
+      r←0
+      :If Runaway<n
+          Rollback ⍬
+      :EndIf
+    ∇
+
+    ∇ Rollback dummy;b
+      ⍝ Every live blocker, best effort: a nested test holds two.
+      :For b :In Blockers
+          :Trap 0 ⋄ sqlite3.exec b'ROLLBACK' ⋄ :EndTrap
+      :EndFor
+    ∇
+
+    ∇ r←Record retries
+      ⍝ The callback under test: record what sqlite3 passed, retry while under
+      ⍝ Limit. Returning 0 tells sqlite3 to stop and report SQLITE_BUSY.
+      ⍝
+      ⍝ The decision counts CALLS, not the retry count sqlite3 passed, so the
+      ⍝ argument stays a pure observable. Deciding on `retries` makes a shim
+      ⍝ that reports a constant retry forever, and the runaway guard is then
+      ⍝ the only thing between the suite and a hang.
+      Seen,←retries
+      Unblock ≢Seen
+      r←Limit≥≢Seen
+    ∇
+
+    ∇ r←Explode retries
+      Seen,←retries
+      Unblock ≢Seen
+      'callback exploded'⎕SIGNAL 11
+    ∇
+
+    ∇ r←Junk retries
+      ⍝ Answers something that is not a decision at all.
+      Seen,←retries
+      Unblock ≢Seen
+      r←'n'
+    ∇
+
+    ∇ r←Relent retries
+      ⍝ Gives up the contention rather than giving up the statement: rolls the
+      ⍝ blocker back on its second call, so the next retry finds the lock free
+      ⍝ and the statement succeeds. Deterministic — no timing dependency.
+      Seen,←retries
+      Unblock ≢Seen
+      :If 1<≢Seen
+          Rollback ⍬
+      :EndIf
+      r←1
+    ∇
+
+    ∇ {r}←CatchInner db
+      ⍝ Runs an inner busy_exec whose handler signals, and swallows the
+      ⍝ re-signal. caught is the calling test's local.
+      r←0
+      :Trap 11
+          {}(Explode sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+      :Else
+          caught←1
+      :EndTrap
+    ∇
+
+    ∇ {r}←Nested db
+      ⍝ An inner busy_exec, run from inside an outer one's handler. inner is
+      ⍝ the calling test's local, reached by dynamic scoping.
+      r←0
+      {}({inner,←⍵ ⋄ _←Unblock ≢inner ⋄ 0}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+    ∇
+
+    Probe←0
+    RawRc←¯1
+    Side←⍬
+
+    ∇ r←Rev args
+      r←⌽⊃args
+    ∇
+
+    ∇ r←BusySlotsOn db;e
+      ⍝ How many busy_reg slots name this connection. Counted by connection,
+      ⍝ never as ≢busy_reg: the registry is shared and order-dependent, so a
+      ⍝ blank slot an earlier test left absorbs the next registration and a
+      ⍝ length comparison is a vacuous assertion wearing a number.
+      r←0
+      :For e :In sqlite3.busy_reg
+          :If 3=≢e
+              :If db≡0⊃e
+                  r←r+1
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ r←BusySlotOf db;e;i
+      ⍝ The registry slot holding this connection, or ¯1. Read out of the
+      ⍝ registry rather than through sqlite3.busy_find, so these tests pin the
+      ⍝ observable and not an internal function's name or its not-found
+      ⍝ convention. BusySlotsOn reads it the same way.
+      r←¯1
+      :For i :In ⍳≢sqlite3.busy_reg
+          e←i⊃sqlite3.busy_reg
+          :If 3=≢e
+              :If db≡0⊃e
+                  r←i
+                  :Leave
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ r←BusyBlanks
+      r←+/0=≢¨sqlite3.busy_reg
+    ∇
+
+    ∇ r←RawProbe retries;errmsg;rc
+      ⍝ Reaches a user function through the RAW ⎕NA binding from inside a
+      ⍝ busy handler, which is the one place the relay-clearing discipline
+      ⍝ was missing. Probe is a third connection, uncontended.
+      Seen,←retries
+      Unblock ≢Seen
+      (rc errmsg)←sqlite3.sqlite3_exec Probe'SELECT aplrev(''ab'')' 0 0 1
+      sqlite3.sqlite3_free errmsg
+      RawRc←rc
+      r←0
+    ∇
+
+    Other←⍬
+    ⍝ What the change hooks recorded, declared here like every other recorder
+    ⍝ in this file rather than sprung into existence by the one test that uses
+    ⍝ them: an accidental namespace global is invisible until it collides.
+    Changes←⍬
+    Commits←⍬
+    Shapes←⍬
+    Kept←⍬
+    Low←⍬
+    NotAFunction←42
+
+    ∇ r←RecordOther retries
+      ⍝ A second recorder, so a test can tell one connection's registered
+      ⍝ handler from another's.
+      Other,←retries
+      Unblock ≢Other
+      r←Limit≥≢Other
+    ∇
+
+    ∇ r←RelentOther retries
+      ⍝ Relent, recording into Other: a test that has a registered handler on
+      ⍝ the same connection cannot tell the two apart through Seen.
+      Other,←retries
+      Unblock ≢Other
+      :If 1<≢Other
+          Rollback ⍬
+      :EndIf
+      r←1
+    ∇
+
+    ∇ r←ExplodeOther retries
+      Other,←retries
+      Unblock ≢Other
+      'callback exploded'⎕SIGNAL 11
+    ∇
+
+    ∇ r←WrapProbe retries;sh
+      ⍝ Reaches a user function through this binding's OWN prepare/step from
+      ⍝ inside a registered busy handler. Probe is a third connection, so
+      ⍝ sqlite3's "a busy handler must not touch its own connection" rule is
+      ⍝ not what is under test here.
+      Seen,←retries
+      Unblock ≢Seen
+      sh←sqlite3.prepare_v2 Probe'SELECT aplrev(''ab'')'
+      Side←sqlite3.table sh
+      {}sqlite3.finalize sh
+      r←0
+    ∇
+
+    ∇ Test_busy_handler_restores_the_user_function_relay;calls;db;err;fix;rc;sh
+      ⍝ busy_relay clears the user-function relay across its APL callback
+      ⍝ and must RESTORE it, not clear it: the statement busy_exec is
+      ⍝ running carries on after the handler answers, so a user function in
+      ⍝ it would be refused for the rest of the call. Reachable from any
+      ⍝ busy_exec on a contended database whose SQL calls an APL function,
+      ⍝ which is a plain combination of two documented features.
+      ⍝
+      ⍝ Relent releases the blocker on its second call, so the retry
+      ⍝ succeeds and the INSERT — and with it the user function — runs
+      ⍝ AFTER the handler has fired. That ordering is the whole test.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.create_function db'aplrev' 1 'Rev'
+          (rc calls)←(Relent sqlite3.busy_exec)db'INSERT INTO t VALUES (aplrev(''ab''))'
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq 2 calls
+          sh←sqlite3.prepare_v2 db'SELECT x FROM t'
+          T.Eq(1 1⍴⊂'ba')(sqlite3.table sh)
+          {}sqlite3.finalize sh
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_raw_sql_is_refused_not_fatal;calls;db;err;fix;rc
+      ⍝ busy_relay clears the user-function relay across its APL callback,
+      ⍝ exactly as the shim's user-function dispatcher does. Without it a
+      ⍝ handler that reaches a user function through a ⎕NA call carrying no
+      ⍝ ∇ of its own resolves the stored trampoline against THAT call, and
+      ⍝ that is a syserror rather than an error — so this test fails by
+      ⍝ killing the interpreter, which is what the bug does to a caller.
+      ⍝ RawRc is asserted, not just survival: a refusal that never reached
+      ⍝ sqlite3 at all would also leave the process standing.
+      Seen←⍬ ⋄ Limit←0 ⋄ RawRc←¯1
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      Probe←sqlite3.open ':memory:'
+      :Trap 0
+          sqlite3.create_function Probe'aplrev' 1 'Rev'
+          (rc calls)←(RawProbe sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq sqlite3.SQLITE_BUSY rc
+          T.Eq 1 calls
+          T.Eq(,0)Seen
+          T.Eq sqlite3.SQLITE_ERROR RawRc
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :Trap 0 ⋄ sqlite3.close Probe ⋄ :EndTrap
+      Probe←0
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ r←TmpPath dummy;dir
+      dir←2 ⎕NQ'.' 'GetEnvironment' 'TMPDIR'
+      :If 0=≢dir
+          dir←'/tmp/'
+      :EndIf
+      :If '/'≠⊃⌽dir
+          dir,←'/'
+      :EndIf
+      r←dir,'dyalog-sqlite3-callback-',(⍕?1000000),'.db'
+    ∇
+
+    ∇ Discard path;sfx
+      ⍝ A rollback journal or WAL sibling outlives the database file.
+      :For sfx :In ''('-journal')('-wal')('-shm')
+          {}⎕NDELETE⍠1⊢path,sfx
+      :EndFor
+    ∇
+
+    ∇ r←Contend dummy;blocker;db;dmx;path
+      ⍝ Two connections on one file database, the first holding a write
+      ⍝ transaction, so a write through the second raises SQLITE_BUSY.
+      ⍝ Construction is guarded: a half-built fixture would otherwise leak a
+      ⍝ connection and leave the file behind with no one to release it.
+      path←TmpPath ⍬
+      Discard path
+      blocker←db←⍬
+      :Trap 0
+          blocker←sqlite3.open path
+          sqlite3.exec blocker'CREATE TABLE t (x)'
+          sqlite3.exec blocker'BEGIN IMMEDIATE'
+          db←sqlite3.open path
+      :Else
+          dmx←⎕DMX
+          Release path blocker db
+          dmx.EM ⎕SIGNAL dmx.EN
+      :EndTrap
+      Blockers,←blocker
+      r←path blocker db
+    ∇
+
+    ∇ r←Quiet dummy;db;dmx;path
+      ⍝ Same database, nothing contending for it.
+      path←TmpPath ⍬
+      Discard path
+      db←⍬
+      :Trap 0
+          db←sqlite3.open path
+          sqlite3.exec db'CREATE TABLE t (x)'
+      :Else
+          dmx←⎕DMX
+          Release path ⍬ db
+          dmx.EM ⎕SIGNAL dmx.EN
+      :EndTrap
+      r←path ⍬ db
+    ∇
+
+    ∇ Release(path blocker db)
+      ⍝ Best effort throughout. close signals on a non-OK rc, so an
+      ⍝ unfinalized statement here would abort cleanup, leave the blocker's
+      ⍝ transaction and the file on disk, and replace the diagnostic the test
+      ⍝ is actually reporting.
+      :If 0≠≢blocker
+          Blockers←Blockers~blocker
+      :EndIf
+      :If 0≠≢db
+          :Trap 0 ⋄ sqlite3.close db ⋄ :EndTrap
+      :EndIf
+      :If 0≠≢blocker
+          :Trap 0 ⋄ sqlite3.exec blocker'ROLLBACK' ⋄ :EndTrap
+          :Trap 0 ⋄ sqlite3.close blocker ⋄ :EndTrap
+      :EndIf
+      Discard path
+    ∇
+
+    ∇ Rethrow err;dmx
+      ⍝ Re-raise what the body signalled, once the fixture is released. EN is
+      ⍝ carried across so an assertion failure stays ⎕EN 8 and a library fault
+      ⍝ stays 11, and the failing statement is folded into the message: the
+      ⍝ re-signal discards the stack that would otherwise locate it, which
+      ⍝ would leave every failure in this file pointing at Rethrow.
+      :If 0≠≢err
+          dmx←⊃err
+          (dmx.EM,' at ',1⊃dmx.DM)⎕SIGNAL dmx.EN
+      :EndIf
+    ∇
+
+    ∇ Test_busy_handler_invokes_apl_callback;calls;db;err;fix;rc
+      ⍝ The round trip. Retrying three times before giving up makes the retry
+      ⍝ counts APL sees a four-long sequence: a shim that fires once and
+      ⍝ stops, or passes a constant instead of sqlite3's own count, produces
+      ⍝ neither 0 1 2 3 nor 4.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←(Record sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq(0 1 2 3)Seen
+          T.Eq 4 calls
+          T.Eq sqlite3.SQLITE_BUSY rc
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_refusal_stops_retrying;calls;db;err;fix;rc
+      ⍝ Separates the APL decision from a retry policy baked into C: giving up
+      ⍝ on the first call has to produce exactly one call.
+      Seen←⍬ ⋄ Limit←0
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←(Record sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq(,0)Seen
+          T.Eq 1 calls
+          T.Eq sqlite3.SQLITE_BUSY rc
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_is_unregistered_on_return;calls;db;en;err;fix;msg;rc
+      ⍝ The shim registers its handler with a pointer to a stack local holding
+      ⍝ the ⎕NA trampoline, and must unregister before returning. Left
+      ⍝ registered, sqlite3 holds a dead frame and a dead trampoline, every
+      ⍝ other assertion in this file still passes, and the caller's NEXT
+      ⍝ contended statement is the one that pays — with a syserror, not a
+      ⍝ wrong answer.
+      ⍝
+      ⍝ Re-calling busy_exec would NOT catch this: the second registration
+      ⍝ overwrites the stale one, so both implementations look alike. Only a
+      ⍝ contended statement issued outside busy_exec discriminates. This
+      ⍝ covers the BUSY return; Test_busy_exec_signals_on_bad_sql covers the
+      ⍝ hard-error return, where an early exit is likelier still.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←(Record sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq 4 calls
+          en←0 ⋄ msg←''
+          :Trap 11
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          ⍝ ⎕EN 11 alone is any DOMAIN ERROR; name the fault.
+          T.Ok'still contended, handler gone'(∨/'SQLITE_BUSY'⍷msg)
+          T.Eq 4(≢Seen)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_handler_argument_is_a_scalar;calls;db;err;fix;rc;shapes
+      ⍝ The relay picks the retry count out of the trampoline's argument
+      ⍝ vector, so a handler is passed a SCALAR, not a one-element vector.
+      ⍝ Every other test here accumulates with ,← which cannot tell the two
+      ⍝ apart, while a handler that indexes or reshapes its argument can.
+      shapes←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←({shapes,←⊂⍴⍵ ⋄ _←Unblock ≢shapes ⋄ 2>≢shapes}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq 2 calls
+          ⍝ Both invocations, and ⍬ is the shape of a scalar.
+          T.Eq(,⊂⍬)(∪shapes)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_handler_may_be_an_inline_dfn;calls;db;err;fix;rc;seen
+      ⍝ Why busy_exec is an operator. The operand keeps its home scope, so a
+      ⍝ handler written where the caller lives can close over the caller's
+      ⍝ names — here a LOCAL of this very function, reached through the C
+      ⍝ frames. Neither a ⎕OR nor a function name can do that: a ⎕OR'd
+      ⍝ callback runs in the namespace that declared the ⎕NA function, not the
+      ⍝ caller's, and a name is not resolved at all.
+      seen←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←({seen,←⍵ ⋄ _←Unblock ≢seen ⋄ 3>≢seen}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq(0 1 2)seen
+          T.Eq 3 calls
+          T.Eq sqlite3.SQLITE_BUSY rc
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_handler_result_must_be_a_number;db;en;err;fix;msg
+      ⍝ A handler answering something that is not a decision is a caller
+      ⍝ fault, ⎕EN 8, not a silent "retry". It cannot be left to coercion:
+      ⍝ 0≠'n' is 1 in APL, not an error, so a junk result would mean retry
+      ⍝ forever against a held lock.
+      ⍝
+      ⍝ The check has to live in a function the relay CALLS, not in the relay
+      ⍝ itself: ⎕SIGNAL raises in the caller's environment, so a ⎕SIGNAL in
+      ⍝ the relay is not caught by the relay's own :Trap and escapes into the
+      ⍝ C frames. Measured — it killed the process.
+      Seen←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          en←0 ⋄ msg←''
+          :Trap 8
+              {}(Junk sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 8 en
+          T.Ok'message says what a handler must return'(∨/'must return'⍷msg)
+          T.Eq(,0)Seen
+          ⍝ Wrong LENGTH is a caller fault too, and refusing only characters
+          ⍝ is not enough: an empty result makes the relay read four bytes
+          ⍝ from a zero-length buffer, and a two-element one is ambiguous.
+          Seen←⍬
+          T.Eq 8({({Seen,←⍵ ⋄ _←Unblock ≢Seen ⋄ ⍬}sqlite3.busy_exec)⍵}T.En db'BEGIN IMMEDIATE')
+          T.Eq(,0)Seen
+          Seen←⍬
+          T.Eq 8({({Seen,←⍵ ⋄ _←Unblock ≢Seen ⋄ 0 0}sqlite3.busy_exec)⍵}T.En db'BEGIN IMMEDIATE')
+          T.Eq(,0)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_handler_result_may_be_any_number;calls;db;err;fix;rc
+      ⍝ C's contract is nonzero-means-retry, not Boolean, so a non-integral
+      ⍝ answer is legal and means retry. Pins that the relay NORMALISES the
+      ⍝ decision rather than passing it through: 1.5 marshalled into an int
+      ⍝ out-parameter is a DOMAIN ERROR raised inside the C frames, where
+      ⍝ nothing can catch it.
+      Seen←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←({Seen,←⍵ ⋄ _←Unblock ≢Seen ⋄ 1.5×2>≢Seen}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq(0 1)Seen
+          T.Eq 2 calls
+          T.Eq sqlite3.SQLITE_BUSY rc
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_retry_can_succeed;calls;db;en;err;fix;msg;rc
+      ⍝ The point of retrying: when the lock clears, the statement goes
+      ⍝ through. Every other contended test here ends in SQLITE_BUSY, so
+      ⍝ without this a shim that answered SQLITE_BUSY whenever its handler had
+      ⍝ fired would pass the entire file with the API's purpose untested.
+      ⍝ Relent releases the blocker itself, so the success is deterministic.
+      ⍝
+      ⍝ Then the third and last unregister probe. The other two cover the
+      ⍝ BUSY and hard-error returns; an implementation that unregisters on
+      ⍝ everything EXCEPT success passes both of them.
+      Seen←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←(Relent sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          ⍝ db now holds the write transaction the retry won.
+          :Trap 0 ⋄ sqlite3.exec db'ROLLBACK' ⋄ :EndTrap
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq(0 1)Seen
+          T.Eq 2 calls
+          sqlite3.exec(1⊃fix)'BEGIN IMMEDIATE'
+          en←0 ⋄ msg←''
+          :Trap 11
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok'still contended, handler gone'(∨/'SQLITE_BUSY'⍷msg)
+          T.Eq 2(≢Seen)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_exec_may_nest;a;b;callsA;err;fixA;fixB;inner;outer;rcA
+      ⍝ The shim's relay context is a stack local, so a handler may itself
+      ⍝ call busy_exec — the operand is arbitrary APL, so nesting is offered
+      ⍝ whether or not it was intended. A file-static context passes every
+      ⍝ other test in this file and fails here: the inner call would credit
+      ⍝ its invocations to the outer one's counter. This is the ownership
+      ⍝ claim coderules 14 asks for, tested rather than asserted.
+      outer←inner←⍬
+      fixA←fixB←⍬ ⋄ err←⍬
+      ⍝ Both fixtures are built inside the trap: Contend cleans up after
+      ⍝ itself, but a failure building the SECOND one would strand the first.
+      :Trap 0
+          fixA←Contend ⍬ ⋄ fixB←Contend ⍬
+          a←2⊃fixA ⋄ b←2⊃fixB
+          (rcA callsA)←({outer,←⍵ ⋄ _←Unblock ≢outer ⋄ _←Nested b ⋄ 2>≢outer}sqlite3.busy_exec)a'BEGIN IMMEDIATE'
+          T.Eq(0 1)outer
+          T.Eq 2 callsA
+          ⍝ The inner handler gave up at once, both times it ran.
+          T.Eq(0 0)inner
+          T.Eq sqlite3.SQLITE_BUSY rcA
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢fixB ⋄ Release fixB ⋄ :EndIf
+      :If 0≠≢fixA ⋄ Release fixA ⋄ :EndIf
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_exec_resumes_rather_than_reruns;calls;db;err;fix;rc;rows;sh
+      ⍝ Proof that the retrying happens inside sqlite3, through the C
+      ⍝ handler. A busy_exec written as a plain APL loop around
+      ⍝ sqlite3_exec — never entering the shim at all — satisfies every
+      ⍝ other test in this file, which would leave the one thing this issue
+      ⍝ exists to establish unproven.
+      ⍝
+      ⍝ The script writes to the TEMP database first, which the blocker's
+      ⍝ RESERVED lock does not cover, and only then blocks. A real busy
+      ⍝ handler resumes the blocked statement, so the write happens once; a
+      ⍝ loop re-runs the whole script, so it happens once per attempt.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'CREATE TEMP TABLE probe (i)'
+          (rc calls)←(Record sqlite3.busy_exec)db'INSERT INTO probe VALUES (1);BEGIN IMMEDIATE'
+          T.Eq sqlite3.SQLITE_BUSY rc
+          T.Eq 4 calls
+          sh←sqlite3.prepare_v2 db'SELECT count(*) FROM probe'
+          rows←''
+          :Trap 0 ⋄ rows←sqlite3.table sh ⋄ :EndTrap
+          sqlite3.finalize sh
+          ⍝ Once. Four attempts, one write.
+          T.Eq(1 1⍴1)rows
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_nested_handler_error_does_not_leak_outward;a;b;callsA;caught;err;fixA;fixB;rcA
+      ⍝ The parked handler error is a LOCAL of busy_exec — one slot per call.
+      ⍝ busy_exec is re-entrant, so a single shared slot would let an inner
+      ⍝ call's handler error resurface as the OUTER call's, after the outer
+      ⍝ handler had already caught and dealt with it.
+      ⍝
+      ⍝ Here the inner handler signals and the outer handler swallows it, so
+      ⍝ the outer busy_exec must complete normally. Neither of the other
+      ⍝ nested tests covers this: both their handlers return cleanly.
+      Seen←⍬ ⋄ caught←0
+      fixA←fixB←⍬ ⋄ err←⍬
+      :Trap 0
+          fixA←Contend ⍬ ⋄ fixB←Contend ⍬
+          a←2⊃fixA ⋄ b←2⊃fixB
+          (rcA callsA)←({_←Unblock ⍵ ⋄ _←CatchInner b ⋄ 0}sqlite3.busy_exec)a'BEGIN IMMEDIATE'
+          T.Eq 1 callsA
+          ⍝ The inner error did reach the outer handler — otherwise the outer
+          ⍝ call completing proves nothing.
+          T.Eq 1 caught
+          T.Eq sqlite3.SQLITE_BUSY rcA
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢fixB ⋄ Release fixB ⋄ :EndIf
+      :If 0≠≢fixA ⋄ Release fixA ⋄ :EndIf
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_exec_runs_every_statement;calls;db;err;fix;rc;rows;sh
+      ⍝ busy_exec goes through sqlite3_exec, which runs a whole script — not
+      ⍝ prepare_v2 plus a single step. An implementation that ran only the
+      ⍝ first statement would report SQLITE_OK and pass every other test
+      ⍝ here, and it is the same silent-truncation shape the NUL guard exists
+      ⍝ to prevent.
+      Seen←⍬ ⋄ Limit←3
+      fix←Quiet ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←(Record sqlite3.busy_exec)db'INSERT INTO t VALUES (1);INSERT INTO t VALUES (2)'
+          T.Eq sqlite3.SQLITE_OK rc
+          sh←sqlite3.prepare_v2 db'SELECT count(*) FROM t'
+          rows←''
+          :Trap 0 ⋄ rows←sqlite3.table sh ⋄ :EndTrap
+          sqlite3.finalize sh
+          T.Eq(1 1⍴2)rows
+          T.Eq 0 calls
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_silent_without_contention;calls;db;err;fix;rc
+      ⍝ Seen is asserted EMPTY here, so the positive controls come first: the
+      ⍝ statement really ran and really changed a row. Without them, "the
+      ⍝ handler never fired" is also what a shim that never runs the SQL says.
+      Seen←⍬ ⋄ Limit←3
+      fix←Quiet ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          (rc calls)←(Record sqlite3.busy_exec)db'INSERT INTO t VALUES (1)'
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq 1(sqlite3.changes db)
+          T.Eq 0 calls
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_error_reaches_the_caller;db;en;err;fix;msg;rows;sh
+      ⍝ An APL error inside the callback would return through C frames the
+      ⍝ interpreter cannot unwind — unguarded it takes the process down. The
+      ⍝ relay catches it, tells sqlite3 to give up, and busy_exec re-signals
+      ⍝ once control is back in APL. The message must come back undecorated:
+      ⍝ it is the caller's own error, not one of sqlite3's, so it carries no
+      ⍝ 'Sqlite3 error: ' prefix.
+      Seen←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          en←0 ⋄ msg←''
+          :Trap 11
+              {}(Explode sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Eq'callback exploded'msg
+          ⍝ Fired once, then gave up: swallowing the error and answering
+          ⍝ "retry" instead would run to the runaway guard.
+          T.Eq(,0)Seen
+          ⍝ C handed control back and the connection still reaches the file.
+          ⍝ count(*) rather than SELECT 1, which touches no page: a reader is
+          ⍝ admitted while the blocker holds RESERVED, so this cannot raise a
+          ⍝ spurious BUSY.
+          sh←sqlite3.prepare_v2 db'SELECT count(*) FROM t'
+          rows←''
+          ⍝ Finalize before asserting: an unfinalized statement makes the
+          ⍝ close in Release return BUSY, which coderules 18 is about.
+          :Trap 0 ⋄ rows←sqlite3.table sh ⋄ :EndTrap
+          sqlite3.finalize sh
+          T.Eq(1 1⍴0)rows
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_handler_interpreter_error_keeps_its_message;db;en;err;fix;msg
+      ⍝ Re-signalling with EM alone loses ⎕DMX.Message, and for an
+      ⍝ interpreter error that is the whole diagnostic: EM is just
+      ⍝ 'VALUE ERROR' while Message names what was undefined. The
+      ⍝ text-⎕SIGNAL path in Test_busy_handler_error_reaches_the_caller
+      ⍝ cannot see this, because there EM already carries everything.
+      Seen←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          en←0 ⋄ msg←''
+          :Trap 6
+              {}({Seen,←⍵ ⋄ _←Unblock ≢Seen ⋄ no_such_name_at_all}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.Message
+          :EndTrap
+          T.Eq 6 en
+          T.Ok'Message names the undefined name'(∨/'no_such_name_at_all'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_exec_signals_on_bad_sql;db;en;err;fix;msg
+      ⍝ SQLITE_BUSY is the handler's own answer and comes back as data. Every
+      ⍝ other non-OK rc is a fault and goes through errdb, as exec's does.
+      ⍝
+      ⍝ Contended, and probed again afterwards, because the hard-error return
+      ⍝ is where an early exit skips the unregister — an implementation that
+      ⍝ unregisters only on its way out of a successful call passes every
+      ⍝ other assertion in this file. The probe discriminates by surviving:
+      ⍝ against a leaked handler it is a syserror, not a growing Seen.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          en←0 ⋄ msg←''
+          :Trap 11
+              {}(Record sqlite3.busy_exec)db'NOT SQL'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok'message names the sqlite3 fault'(∨/'SQLITE_ERROR'⍷msg)
+          ⍝ And sqlite3's own explanation, not just the symbol: coderules 5,
+          ⍝ and what separates errdb from errch.
+          T.Ok'message carries sqlite3 errmsg'(∨/'syntax error'⍷msg)
+          en←0 ⋄ msg←''
+          :Trap 11
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok'still contended, handler gone'(∨/'SQLITE_BUSY'⍷msg)
+          ⍝ NOT SQL fails at parse time, before any lock, so the handler is
+          ⍝ never reached at all.
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_exec_clears_a_previous_busy_timeout;calls;db;err;fast;fix;rc;reset;slow;t
+      ⍝ sqlite3_busy_timeout IS a busy handler, so registering one replaces
+      ⍝ it, and busy_exec's unregister leaves the connection with no handler
+      ⍝ at all — whatever it had before. That is the C API's own behaviour,
+      ⍝ not something the shim adds: there is no sqlite3_get_busy_handler to
+      ⍝ save and restore from. busy_timeout and busy_exec therefore do not
+      ⍝ compose, and a caller who wants the timeout back must set it again.
+      ⍝
+      ⍝ Timed, both sides asserted. The control cannot be fast: sqlite3
+      ⍝ genuinely sleeps out the 300 ms before reporting BUSY. Measured gap
+      ⍝ is 375 ms against 0 ms, so the 150 ms threshold has more than a
+      ⍝ doubling of margin either way.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_timeout db 300
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          slow←(⎕AI[2])-t
+          T.Ok'control: the timeout really is in force'(150<slow)
+          ⍝ The handler wins over the timeout for the duration of the call.
+          (rc calls)←(Record sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq(0 1 2 3)Seen
+          T.Eq 4 calls
+          T.Eq sqlite3.SQLITE_BUSY rc
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          fast←(⎕AI[2])-t
+          T.Ok'the timeout did not survive busy_exec'(150>fast)
+          ⍝ And setting it again brings it back — the caller's remedy, which
+          ⍝ the design and the README line both promise.
+          sqlite3.busy_timeout db 300
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          reset←(⎕AI[2])-t
+          T.Ok'setting busy_timeout again restores it'(150<reset)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_exec_rejects_embedded_nul;db;en;err;fix;msg
+      ⍝ <0UTF8[] marshalling NUL-terminates. Without the guard busy_exec
+      ⍝ reports SQLITE_OK having run only the statements before the ⎕UCS 0 —
+      ⍝ measured on a build without chknul: rc 0, first table created, second
+      ⍝ absent. Same pin as open, exec, prepare_v2 and compileoption_used.
+      Seen←⍬ ⋄ Limit←3
+      fix←Quiet ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          T.Eq 8({(Record sqlite3.busy_exec)⍵}T.En db('CREATE TABLE aa (i);',(⎕UCS 0),'CREATE TABLE bb (i)'))
+          ⍝ Placement pin: the guard runs before the C call, so even the
+          ⍝ truncated first statement must not have executed.
+          en←0 ⋄ msg←''
+          :Trap 11
+              sqlite3.exec db'SELECT 1 FROM aa'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok'refusal created nothing'(∨/'no such table'⍷msg)
+          ⍝ The guard refuses before the C call, so the handler is never
+          ⍝ reached either.
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_shim_and_bindings_share_one_sqlite3;a;b
+      ⍝ The shim links libsqlite3 by path, the bindings bind it by name, and
+      ⍝ nothing makes them agree except build-shim.sh being handed T.Lib. If
+      ⍝ they diverge, a sqlite3 object made by one is passed to the other and
+      ⍝ the interpreter dies with nothing to read afterwards — so init
+      ⍝ compares them and refuses. sqlite3_libversion returns a pointer into
+      ⍝ the library's own static data, so equal addresses is exact instance
+      ⍝ identity, not a version-string guess.
+      a←sqlite3.sqlite3_libversion
+      b←sqlite3.sqlite3apl_version_addr
+      T.Ok'the version address is a real pointer'(0≠a)
+      T.Eq a b
+    ∇
+
+    ∇ r←OtherLib
+      ⍝ A libsqlite3 that is NOT the one the shim was built against, so init
+      ⍝ sees a genuine mismatch without a second build. macOS keeps its own
+      ⍝ copy in the dyld shared cache under the bare name.
+      r←'libsqlite3.dylib'
+      :If r≡T.Lib
+          r←'/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
+      :EndIf
+    ∇
+
+    ∇ Test_init_disarms_a_mismatched_shim;db;en;execen;msg;nc;rerr
+      ⍝ init refuses when the shim and the bindings are bound to different
+      ⍝ libsqlite3 instances, and EXPUNGES the shim bindings before it
+      ⍝ signals: a caller who traps the refusal and calls busy_exec anyway
+      ⍝ must get a VALUE ERROR, not the syserror the check exists to
+      ⍝ prevent. bind states the same rule for a mid-vector refusal.
+      ⍝
+      ⍝ No second build is needed — handing init the OTHER library is a
+      ⍝ genuine mismatch against the shim as it was built.
+      en←0 ⋄ msg←'' ⋄ execen←0
+      :Trap 0
+          sqlite3.init OtherLib T.Shim
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      nc←sqlite3.⎕NC'sqlite3apl_busy_exec' 'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr' 'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr' 'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+      ⍝ exec and step route through the shim so a registered user function
+      ⍝ has a live trampoline, which makes SQL EXECUTION part of what a
+      ⍝ disarmed shim takes away. That is a wider blast radius than
+      ⍝ busy_exec alone, and it is why the expunge has to be complete: the
+      ⍝ caller gets a VALUE ERROR naming the missing name, not a syserror.
+      ⍝
+      ⍝ The handle is opened AFTER the refusal and closed BEFORE the
+      ⍝ restore, so that it never spans an init to a different library: a
+      ⍝ sqlite3 object outliving the ⎕NA declarations that made it is a
+      ⍝ syserror on the next call, measured.
+      ⍝ Guarded as a whole: everything between the refusal and the restore
+      ⍝ runs with the shared namespace bound to OtherLib and the shim
+      ⍝ expunged, so a signal escaping here would leave it that way for
+      ⍝ every test in every file that follows. A swallowed failure shows up
+      ⍝ as execen 0 and fails this test's own assertion instead.
+      :Trap 0
+          db←sqlite3.open ':memory:'
+          :Trap 0
+              sqlite3.exec db 'SELECT 1'
+          :Else
+              execen←⎕EN
+          :EndTrap
+          sqlite3.close db
+      :EndTrap
+      rerr←''
+      :Trap 0
+          sqlite3.init T.Lib T.Shim
+      :Else
+          rerr←⎕DMX.EM
+      :EndTrap
+      :If 0≠≢rerr
+          ('restoring init after the mismatch probe failed: ',rerr)⎕SIGNAL 11
+      :EndIf
+      T.Eq 11 en
+      T.Eq(11⍴0)nc
+      T.Eq 6 execen
+      ⍝ The readable message is the detector's whole deliverable — coderules
+      ⍝ 5 — and it lands in EM, not Message, unlike the missing-shim refusal.
+      T.Ok'message says what is wrong'(∨/'different libsqlite3'⍷msg)
+      T.Ok'message names both versions'(∨/'shim '⍷msg)
+      T.Ok'message says how to fix it'(∨/'SQLITE3_LIB'⍷msg)
+    ∇
+
+    ∇ Test_init_without_the_shim_signals;en;msg;ok;rerr
+      ⍝ The shim is required, not optional: the whole callback surface needs
+      ⍝ it, and an init that half-succeeds defers the failure to an arbitrary
+      ⍝ later call site. It is declared last in init, so a missing shim
+      ⍝ leaves every other binding usable.
+      ⍝
+      ⍝ Expunging one of those bindings first is what makes that observable:
+      ⍝ a failed ⎕NA leaves any previous binding in place, so without the ⎕EX
+      ⍝ the check passes whatever order init declares things in.
+      ⍝
+      ⍝ This is the only test that mutates the shared sqlite3 namespace, and
+      ⍝ tests in other files run after it, so the restore is guarded and says
+      ⍝ so — otherwise its failure would be reported against them.
+      en←0 ⋄ msg←'' ⋄ ok←0
+      {}sqlite3.⎕EX'sqlite3_libversion_number'
+      :Trap 0
+          sqlite3.init T.Lib(T.Root,'/c/no-such-shim.dylib')
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.Message
+      :EndTrap
+      :Trap 0 ⋄ ok←0<sqlite3.libversion_number ⋄ :EndTrap
+      ⍝ Put the expunged binding back directly, not by relying on the init
+      ⍝ below: that init can fail, and an expunged name left in the shared
+      ⍝ namespace charges a phantom failure to whichever file ⎕NINFO happens
+      ⍝ to enumerate next.
+      :Trap 0 ⋄ {}sqlite3.⎕NA'I4 ',T.Lib,'|sqlite3_libversion_number' ⋄ :EndTrap
+      rerr←''
+      :Trap 0
+          sqlite3.init T.Lib T.Shim
+      :Else
+          rerr←⎕DMX.EM
+      :EndTrap
+      :If 0≠≢rerr
+          ('restoring init after the missing-shim probe failed: ',rerr)⎕SIGNAL 11
+      :EndIf
+      T.Eq 102 en
+      T.Ok'message names the missing shim'(∨/'no-such-shim.dylib'⍷msg)
+      T.Ok'ordinary bindings survive a missing shim'ok
+    ∇
+
+    ⍝ ─── sqlite3_busy_handler: a handler registered and LEFT registered ───────
+    ⍝
+    ⍝ busy_exec keeps registration, statement and unregistration inside one ⎕NA
+    ⍝ call, which is the only shape a bare ⎕NA trampoline supports. A handler
+    ⍝ registered by busy_handler is invoked during arbitrarily many later,
+    ⍝ unrelated calls, so it rides the same fixed-dispatcher and live-relay
+    ⍝ mechanism the user-function surface uses.
+
+    ∇ Test_registered_handler_fires_on_a_later_statement;db;en;err;fix;msg
+      ⍝ The property this whole issue is for: registered by one ⎕NA call,
+      ⍝ invoked by a later and unrelated one. busy_exec's shape cannot produce
+      ⍝ it. Retrying three times before giving up makes the retry counts a
+      ⍝ four-long sequence, which neither a dispatcher that fires once nor one
+      ⍝ passing a constant instead of sqlite3's own count can produce.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          en←0 ⋄ msg←''
+          :Trap 11
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq(0 1 2 3)Seen
+          T.Eq 11 en
+          T.Ok'gave up with SQLITE_BUSY'(∨/'SQLITE_BUSY'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_outlives_many_statements;db;err;fix;i
+      ⍝ One registration, three later statements. A registration consumed by
+      ⍝ its first use — the shape busy_exec has — leaves the second and third
+      ⍝ statements unhandled. Limit 0 means one call per statement, so the
+      ⍝ sequence also pins that the APL decision, not a policy in C, is what
+      ⍝ stops the retrying.
+      Seen←⍬ ⋄ Limit←0
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          :For i :In ⍳3
+              :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          :EndFor
+          T.Eq(0 0 0)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_runs_under_step;db;en;err;fix;msg;sh
+      ⍝ exec and step are separate entry points and each supplies its own
+      ⍝ relay. A handler that fires under one and not the other is the
+      ⍝ single-sibling defect this file keeps finding.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          sh←sqlite3.prepare_v2 db'INSERT INTO t VALUES (1)'
+          en←0 ⋄ msg←''
+          :Trap 11
+              {}sqlite3.step sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          sqlite3.finalize sh
+          T.Eq(0 1 2 3)Seen
+          T.Eq 11 en
+          T.Ok'gave up with SQLITE_BUSY'(∨/'SQLITE_BUSY'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_retry_can_succeed;db;err;fix;rows;sh
+      ⍝ Answering "retry" until the lock clears must let the statement
+      ⍝ through. A dispatcher that reported the contention regardless of what
+      ⍝ APL answered would fail here and nowhere else — retrying is the whole
+      ⍝ purpose of the API. Relent releases the blocker on its second call, so
+      ⍝ the outcome is deterministic rather than timing-dependent.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Relent'
+          sqlite3.exec db'INSERT INTO t VALUES (7)'
+          T.Eq(0 1)Seen
+          sh←sqlite3.prepare_v2 db'SELECT count(*) FROM t'
+          rows←''
+          :Trap 0 ⋄ rows←sqlite3.table sh ⋄ :EndTrap
+          sqlite3.finalize sh
+          T.Eq(1 1⍴1)rows
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_error_reaches_the_caller;db;en;err;fix;msg;rows;sh
+      ⍝ An APL error inside the callback returns through C frames the
+      ⍝ interpreter cannot unwind, so unguarded it takes the process down. It
+      ⍝ is caught in the relay, answered as "give up", and re-signalled by
+      ⍝ exec once control is back in APL — undecorated, because it is the
+      ⍝ caller's own error and not one of sqlite3's.
+      ⍝
+      ⍝ A registered handler has no sqlite3_context: what stands where a user
+      ⍝ function's context would is its registry SLOT, a small integer.
+      ⍝ Reporting the failure to sqlite3 the way a user function's is reported
+      ⍝ writes through that integer.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Explode'
+          en←0 ⋄ msg←''
+          :Trap 11
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Eq'callback exploded'msg
+          ⍝ Fired once, then gave up: swallowing the error and answering
+          ⍝ "retry" instead would run to the runaway guard.
+          T.Eq(,0)Seen
+          ⍝ C handed control back and the connection still reaches the file.
+          sh←sqlite3.prepare_v2 db'SELECT count(*) FROM t'
+          rows←''
+          :Trap 0 ⋄ rows←sqlite3.table sh ⋄ :EndTrap
+          sqlite3.finalize sh
+          T.Eq(1 1⍴0)rows
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_failure_is_not_reported_through_its_slot;a;b;en;err;fixA;fixB;msg
+      ⍝ For the other three relayed callbacks 0⊃v is a sqlite3_context*; for a
+      ⍝ busy handler it is the registry SLOT, a small integer. Reporting the
+      ⍝ failure to sqlite3 the way a user function's is reported writes
+      ⍝ through that integer.
+      ⍝
+      ⍝ Slot 0 hides it, which is why this test is separate from the one
+      ⍝ above: this build sets ENABLE_API_ARMOR, under which
+      ⍝ sqlite3_result_error returns harmlessly on a NULL context, and slot 0
+      ⍝ marshals to NULL. So the failing handler is registered SECOND —
+      ⍝ busy_slot takes the first free index and writes it before returning,
+      ⍝ so the next registration is provably at a higher one.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←3
+      fixA←Contend ⍬ ⋄ fixB←Contend ⍬ ⋄ a←2⊃fixA ⋄ b←2⊃fixB ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler a'RecordOther'
+          sqlite3.busy_handler b'Explode'
+          ⍝ The precondition the test rests on, asserted rather than assumed.
+          T.Ok'the failing handler is not at slot 0'(0<BusySlotOf b)
+          en←0 ⋄ msg←''
+          :Trap 11
+              sqlite3.exec b'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Eq'callback exploded'msg
+          T.Eq(,0)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fixA
+      Release fixB
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_interpreter_error_keeps_its_message;db;en;err;fix;msg
+      ⍝ Re-signalling with EM alone loses ⎕DMX.Message, and for an interpreter
+      ⍝ error that is the whole diagnostic: EM is only 'VALUE ERROR' while
+      ⍝ Message names what was undefined. The text-⎕SIGNAL test above cannot
+      ⍝ see it, because there EM already carries everything.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'{Seen,←⍵ ⋄ _←Unblock ≢Seen ⋄ no_such_name_at_all}'
+          en←0 ⋄ msg←''
+          :Trap 6
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.Message
+          :EndTrap
+          T.Eq 6 en
+          T.Ok'Message names the undefined name'(∨/'no_such_name_at_all'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_error_under_step_reaches_the_caller;db;en;err;fix;msg;sh
+      ⍝ step parks and re-signals a callback error through a slot of its own,
+      ⍝ and the SHAPE of that re-signal matters: for a text ⎕SIGNAL an EM-only
+      ⍝ re-signal is byte-identical to the list form, so only an interpreter
+      ⍝ error separates them. Both halves are driven through step here because
+      ⍝ every other assertion in this group goes through exec.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Explode'
+          sh←sqlite3.prepare_v2 db'INSERT INTO t VALUES (1)'
+          en←0 ⋄ msg←''
+          :Trap 11
+              {}sqlite3.step sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          sqlite3.finalize sh
+          T.Eq 11 en
+          ⍝ Undecorated: errdb signals 11 too, so the ⎕EN alone would pass
+          ⍝ against a step that never read its parked error.
+          T.Eq'callback exploded'msg
+          T.Eq(,0)Seen
+          Seen←⍬
+          sqlite3.busy_handler db'{Seen,←⍵ ⋄ _←Unblock ≢Seen ⋄ no_such_name_at_all}'
+          sh←sqlite3.prepare_v2 db'INSERT INTO t VALUES (1)'
+          en←0 ⋄ msg←''
+          :Trap 6
+              {}sqlite3.step sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.Message
+          :EndTrap
+          sqlite3.finalize sh
+          T.Eq 6 en
+          T.Ok'Message survives the step route too'(∨/'no_such_name_at_all'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_result_must_be_a_number;db;en;err;fix;msg
+      ⍝ Junk is a caller fault, ⎕EN 8, not a silent "retry": 0≠'n' is 1 in
+      ⍝ APL, so coercion alone would mean retry forever against a held lock.
+      ⍝ The check has to live in a function the relay CALLS — ⎕SIGNAL raises in
+      ⍝ the caller's environment, so one written in the relay escapes the
+      ⍝ relay's own trap and goes into C.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Junk'
+          en←0 ⋄ msg←''
+          :Trap 8
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 8 en
+          T.Ok'message states the contract'(∨/'nonzero to retry'⍷msg)
+          T.Eq(,0)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_argument_is_a_scalar;db;err;fix
+      ⍝ The relay picks the retry count out of the trampoline's argument
+      ⍝ vector, so a handler is passed a SCALAR. Every other test here
+      ⍝ accumulates with ,← which cannot tell a scalar from a one-element
+      ⍝ vector, while a handler that indexes or reshapes its argument can.
+      Shapes←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'{Shapes,←⊂⍴⍵ ⋄ _←Unblock ≢Shapes ⋄ 2>≢Shapes}'
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          ⍝ Positive control first: the shape assertion below is over ∪, which
+          ⍝ says nothing at all if nothing was recorded.
+          T.Eq 2(≢Shapes)
+          T.Eq(,⊂⍬)(∪Shapes)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_operator_expression_is_not_silently_wrong;db;en;err;fix
+      ⍝ chkfn cannot refuse an operator: ⎕NC reads 3 for a PRIMITIVE one, and
+      ⍝ 4 only for a defined one. Written as chkdecision fn retries an
+      ⍝ operator fn takes chkdecision as its OPERAND, so '¨' answers
+      ⍝ chkdecision¨retries — 0, "give up" — and the handler never runs, with
+      ⍝ no error at any layer and the statement reporting an ordinary
+      ⍝ SQLITE_BUSY. Applied on its own line it is a clean fault where it is
+      ⍝ applied. create_function shipped the same defect once and this is the
+      ⍝ same fix.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'¨'
+          en←0
+          :Trap 0
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN
+          :EndTrap
+          ⍝ 2, not 11: a SYNTAX ERROR from applying the operator, parked and
+          ⍝ re-signalled. 11 is what the silent-give-up shape produces.
+          T.Eq 2 en
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_may_be_an_inline_dfn;db;err;fix
+      ⍝ The handler is an APL EXPRESSION resolved in the caller's namespace,
+      ⍝ not a name, and not an operator's operand: nothing of the registering
+      ⍝ call survives it, so there is no live operand when sqlite3 calls the
+      ⍝ handler later.
+      Seen←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'{Seen,←⍵ ⋄ _←Unblock ≢Seen ⋄ 3>≢Seen}'
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(0 1 2)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_resolves_the_handler_at_call_time;db;err;fix
+      ⍝ The registry holds the EXPRESSION, resolved on every invocation, so
+      ⍝ redefining the APL function takes effect without re-registering. That
+      ⍝ is the observable difference from an implementation that snapshots the
+      ⍝ function at registration.
+      ⍝
+      ⍝ Mutable carries the runaway guard like every other handler site in
+      ⍝ this file: a shim that ignored the APL decision would retry forever
+      ⍝ against a lock nothing releases, and the suite would hang rather than
+      ⍝ fail — measured, on exactly this test.
+      Other←⍬ ⋄ Limit←0
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          {}⎕FX'r←Mutable retries' 'Other,←⊂''first''' 'Unblock ≢Other' 'r←0'
+          sqlite3.busy_handler db'Mutable'
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          {}⎕FX'r←Mutable retries' 'Other,←⊂''second''' 'Unblock ≢Other' 'r←0'
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq('first' 'second')Other
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_signals_on_a_bad_handle;en;msg
+      ⍝ This build sets ENABLE_API_ARMOR, and the armor checks for a NULL
+      ⍝ handle — which is well-defined, unlike a closed one. Measured: rc 21
+      ⍝ (SQLITE_MISUSE) from sqlite3_busy_handler, from its NULL-callback
+      ⍝ form, and from sqlite3_busy_timeout. So all three rcs are reachable
+      ⍝ first-hand errors and coderules 3 has no carve-out for them.
+      ⍝
+      ⍝ No fixture: a NULL handle needs none and leaves nothing behind.
+      en←0 ⋄ msg←''
+      :Trap 11 ⋄ sqlite3.busy_handler 0'Record' ⋄ :Else ⋄ en←⎕EN ⋄ msg←⎕DMX.EM ⋄ :EndTrap
+      T.Eq 11 en
+      T.Ok'message names the sqlite3 fault'(∨/'SQLITE_MISUSE'⍷msg)
+      ⍝ And nothing was recorded: the entry goes in past the signal, so a
+      ⍝ refused registration leaves the slot it claimed free rather than
+      ⍝ filled with a connection that never took one.
+      ⍝
+      ⍝ A zero observable, deliberately, and not a vacuous one: the mutant
+      ⍝ that writes the entry before the signal makes this exact assertion
+      ⍝ report 1, so the helper is demonstrably reading a registry that the
+      ⍝ rest of this file shows returning 1 and 2 for live connections.
+      T.Eq 0(BusySlotsOn 0)
+      en←0 ⋄ msg←''
+      :Trap 11 ⋄ sqlite3.delete_busy_handler 0 ⋄ :Else ⋄ en←⎕EN ⋄ msg←⎕DMX.EM ⋄ :EndTrap
+      T.Eq 11 en
+      T.Ok'delete names the sqlite3 fault too'(∨/'SQLITE_MISUSE'⍷msg)
+      en←0 ⋄ msg←''
+      :Trap 11 ⋄ sqlite3.busy_timeout 0 300 ⋄ :Else ⋄ en←⎕EN ⋄ msg←⎕DMX.EM ⋄ :EndTrap
+      T.Eq 11 en
+      T.Ok'busy_timeout names it as well'(∨/'SQLITE_MISUSE'⍷msg)
+    ∇
+
+    ∇ Test_busy_handler_replaces_a_previous_registration;db;en;err;fix
+      ⍝ sqlite3 holds one busy handler per connection, so a second
+      ⍝ registration replaces the first and must reuse its slot rather than
+      ⍝ claim another. Counted by connection: ≢busy_reg holds whenever a blank
+      ⍝ slot an earlier test left absorbs the second registration.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          T.Eq 1(BusySlotsOn db)
+          sqlite3.busy_handler db'Junk'
+          T.Eq 1(BusySlotsOn db)
+          en←0
+          :Trap 8
+              sqlite3.exec db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN
+          :EndTrap
+          ⍝ The SECOND handler is the one sqlite3 dispatches to. Seen is the
+          ⍝ positive control: Junk records too, so an empty one would mean the
+          ⍝ statement never contended.
+          T.Eq 8 en
+          T.Eq(,0)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_is_per_connection;a;b;err;fixA;fixB
+      ⍝ One registry, keyed on the connection. A registry that ignored the
+      ⍝ connection would give both statements the same APL handler.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←0
+      fixA←Contend ⍬ ⋄ fixB←Contend ⍬ ⋄ a←2⊃fixA ⋄ b←2⊃fixB ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler a'Record'
+          sqlite3.busy_handler b'RecordOther'
+          :Trap 11 ⋄ sqlite3.exec a'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Seen
+          T.Eq ⍬ Other
+          :Trap 11 ⋄ sqlite3.exec b'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Seen
+          T.Eq(,0)Other
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fixA
+      Release fixB
+      Rethrow err
+    ∇
+
+    ∇ Test_delete_busy_handler_unregisters;a;b;err;fast;fixA;fixB;slow;t
+      ⍝ Unregistering has to reach both sqlite3 and the registry. A delete
+      ⍝ that only tells sqlite3 leaves a slot claimed forever; one that only
+      ⍝ blanks the registry leaves sqlite3 dispatching into it. The second
+      ⍝ connection is the positive control for both halves — "the handler did
+      ⍝ not fire" is also what a broken fixture reports.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←0
+      fixA←Contend ⍬ ⋄ fixB←Contend ⍬ ⋄ a←2⊃fixA ⋄ b←2⊃fixB ⋄ err←⍬
+      :Trap 0
+          ⍝ THREE registrations, and the order is the test. The one under
+          ⍝ test needs a live registration BELOW it, so blanking its own entry
+          ⍝ is separable from blanking busy_reg[0], and one ABOVE it, so
+          ⍝ blanking is separable from REMOVING: sqlite3 holds the slot INDEX
+          ⍝ as pArg, so a removal renumbers every slot above and silently
+          ⍝ re-points a live registration at someone else's entry. b is the
+          ⍝ one above, and its handler is fired below as the control.
+          ⍝
+          ⍝ The occupier holds a lower slot — slot 0, as it happens — and
+          ⍝ RECORDS. An occupier that answered without recording would be
+          ⍝ silently substitutable for the connection under test: a delete
+          ⍝ that handed sqlite3 the dispatcher with pArg 0 rather than a NULL
+          ⍝ callback would dispatch a's statements into slot 0, and an inert
+          ⍝ occupier answering "give up" makes that look exactly like a
+          ⍝ successful unregistration. It needs no runaway guard: it answers
+          ⍝ 0 unconditionally, so it cannot retry at all.
+          Low←⍬
+          sqlite3.busy_handler(1⊃fixA)'{Low,←⍵ ⋄ 0}'
+          sqlite3.busy_handler a'Record'
+          sqlite3.busy_handler b'RecordOther'
+          T.Ok'the deleted entry is not at slot 0'(0<BusySlotOf a)
+          T.Ok'and not the highest slot either'((BusySlotOf a)<BusySlotOf b)
+          sqlite3.delete_busy_handler a
+          T.Eq 0(BusySlotsOn a)
+          T.Eq 1(BusySlotsOn b)
+          :Trap 11 ⋄ sqlite3.exec a'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq ⍬ Seen
+          ⍝ And not dispatched into the occupier's slot either, which is what
+          ⍝ "no handler" and "the wrong handler" would otherwise share.
+          T.Eq ⍬ Low
+          :Trap 11 ⋄ sqlite3.exec b'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Other
+          ⍝ Deleting where nothing was registered is sqlite3's own no-op, so
+          ⍝ it must not become a refusal by accident.
+          sqlite3.delete_busy_handler a
+          T.Eq 0(BusySlotsOn a)
+          ⍝ The sibling of busy_timeout replacing a registered handler: this
+          ⍝ is the same C call sqlite3 offers for both, so unregistering
+          ⍝ clears a timeout as well. Timed, because a registry assertion
+          ⍝ cannot see a timeout at all.
+          sqlite3.busy_timeout a 300
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec a'BEGIN IMMEDIATE' ⋄ :EndTrap
+          slow←(⎕AI[2])-t
+          T.Ok'control: the timeout really is in force'(150<slow)
+          sqlite3.delete_busy_handler a
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec a'BEGIN IMMEDIATE' ⋄ :EndTrap
+          fast←(⎕AI[2])-t
+          T.Ok'unregistering cleared the timeout too'(150>fast)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fixA
+      Release fixB
+      Rethrow err
+    ∇
+
+    ∇ Test_close_releases_busy_handler_registrations;a;b;blanks;c;closed;err;fixA;fixB
+      ⍝ malloc reuses addresses, so an entry outliving its connection could be
+      ⍝ matched by a later, unrelated one — and the opposite is worse still: a
+      ⍝ close that blanked every slot would free an index sqlite3 still holds
+      ⍝ as another connection's pArg. Both directions are pinned here, and the
+      ⍝ freed slot is shown to be reused rather than merely absent.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←0 ⋄ closed←0 ⋄ c←⍬
+      fixA←Contend ⍬ ⋄ fixB←Contend ⍬ ⋄ a←2⊃fixA ⋄ b←2⊃fixB ⋄ err←⍬
+      :Trap 0
+          ⍝ b first, for the reason the sibling tests give: a's slot is then
+          ⍝ not 0, so purging it is separable from purging busy_reg[0].
+          sqlite3.busy_handler b'RecordOther'
+          sqlite3.busy_handler a'Record'
+          T.Ok'the purged entry is not at slot 0'(0<BusySlotOf a)
+          sqlite3.close a
+          closed←1
+          T.Eq 0(BusySlotsOn a)
+          T.Eq 1(BusySlotsOn b)
+          ⍝ A freed slot really is free: registering again consumes it rather
+          ⍝ than extending the registry.
+          ⍝ A THIRD connection, because re-registering on b would reuse b's
+          ⍝ own slot through busy_find and consume no blank at all.
+          blanks←BusyBlanks
+          T.Ok'close left a blank slot to reuse'(0<blanks)
+          c←sqlite3.open':memory:'
+          sqlite3.busy_handler c'RecordOther'
+          T.Eq(blanks-1)BusyBlanks
+          T.Eq 1(BusySlotsOn b)
+          ⍝ And the surviving connection is still dispatched to.
+          :Trap 11 ⋄ sqlite3.exec b'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Other
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      ⍝ Released outside the trap, and conditionally: a signal before the
+      ⍝ close above leaves a open with a live busy_reg entry, which is the
+      ⍝ stale-entry-over-a-reused-address hazard this test exists to prevent.
+      :If 0≠≢c ⋄ :Trap 0 ⋄ sqlite3.close c ⋄ :EndTrap ⋄ :EndIf
+      Release(0⊃fixA)(1⊃fixA)(closed⊃a ⍬)
+      Release fixB
+      Rethrow err
+    ∇
+
+    ∇ Test_close_keeps_busy_handler_registrations_when_it_fails;db;en;err;fix;sh
+      ⍝ SQLITE_BUSY from close means the connection did NOT close and its
+      ⍝ handler is still sqlite3's, so the purge belongs past the signal. A
+      ⍝ purge placed before it frees an index a live connection is still
+      ⍝ dispatching through.
+      Seen←⍬ ⋄ Limit←0
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          sh←sqlite3.prepare_v2 db'SELECT count(*) FROM t'
+          en←0
+          :Trap 11
+              sqlite3.close db
+          :Else
+              en←⎕EN
+          :EndTrap
+          sqlite3.finalize sh
+          T.Eq 11 en
+          T.Eq 1(BusySlotsOn db)
+          ⍝ Still reached, not merely still recorded.
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_handler_refuses_a_non_function;a;b;en;err;fixA;fixB;msg
+      ⍝ Evaluating the expression at registration turns a typo into a
+      ⍝ registration fault with a readable message instead of a silent failure
+      ⍝ on some later contended statement. Both of chkfn's branches are
+      ⍝ probed: a name that does not resolve at all, and one that resolves to
+      ⍝ something that is not a function. They have different messages.
+      ⍝
+      ⍝ The live registration on the second connection is the positive
+      ⍝ control, and it is re-refused on its OWN connection: an implementation
+      ⍝ claiming its slot before validating would overwrite a working handler
+      ⍝ on the way to refusing the registration.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←0
+      fixA←Contend ⍬ ⋄ fixB←Contend ⍬ ⋄ a←2⊃fixA ⋄ b←2⊃fixB ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler b'RecordOther'
+          en←0 ⋄ msg←''
+          :Trap 8
+              sqlite3.busy_handler a'no_such_handler_anywhere'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 8 en
+          T.Ok'message names the expression'(∨/'no_such_handler_anywhere'⍷msg)
+          T.Ok'message names the namespace'(∨/'test_callback'⍷msg)
+          ⍝ And the POSITION, which is chkfn's noun argument: the same guard
+          ⍝ serves create_function and create_aggregate, so a wrong noun here
+          ⍝ is a refusal naming the wrong entry point.
+          T.Eq'handler '(8↑msg)
+          T.Eq 0(BusySlotsOn a)
+          en←0 ⋄ msg←''
+          :Trap 8
+              sqlite3.busy_handler a'NotAFunction'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 8 en
+          T.Ok'message says it is not a function'(∨/'not evaluate to a function'⍷msg)
+          T.Eq 0(BusySlotsOn a)
+          ⍝ A refused re-registration on the connection that HAS one.
+          en←0
+          :Trap 8 ⋄ sqlite3.busy_handler b'NotAFunction' ⋄ :Else ⋄ en←⎕EN ⋄ :EndTrap
+          T.Eq 8 en
+          T.Eq 1(BusySlotsOn b)
+          :Trap 11 ⋄ sqlite3.exec b'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Other
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fixA
+      Release fixB
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_survives_busy_exec;b;calls;db;err;fix;fixB;rc
+      ⍝ The first of the three ways a connection can end up with a busy
+      ⍝ handler meeting the second. busy_exec installs its operand for the
+      ⍝ duration of its own call — so the registered handler does NOT fire —
+      ⍝ and the shim unregisters unconditionally on the way out. That would
+      ⍝ leave the registered handler silently gone; busy_exec puts it back,
+      ⍝ which it can do because this binding owns the registration.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Kept←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ fixB←Contend ⍬ ⋄ db←2⊃fix ⋄ b←2⊃fixB ⋄ err←⍬
+      :Trap 0
+          ⍝ Another connection's handler first, so this one's slot is not 0.
+          ⍝ The restore hands sqlite3 a pArg, and a restore that passed 0
+          ⍝ instead of the slot busy_find returned would silently run the
+          ⍝ WRONG connection's APL handler — no error, no diagnostic. Slot 0
+          ⍝ cannot see it. busy_slot takes the first free index and writes it
+          ⍝ before returning, so the second registration is provably higher.
+          sqlite3.busy_handler b'{Kept,←⍵ ⋄ _←Unblock ≢Kept ⋄ 0}'
+          sqlite3.busy_handler db'Record'
+          T.Ok'the restored handler is not at slot 0'(0<BusySlotOf db)
+          (rc calls)←({Other,←⍵ ⋄ _←Unblock ≢Other ⋄ 3>≢Other}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          ⍝ Positive controls first: Seen being empty says nothing unless the
+          ⍝ operand demonstrably did run. The two sequences are deliberately
+          ⍝ different lengths, so an implementation that ran the wrong handler
+          ⍝ fails on the values and not only on which name recorded them.
+          T.Eq(0 1 2)Other
+          T.Eq 3 calls
+          T.Eq sqlite3.SQLITE_BUSY rc
+          T.Eq ⍬ Seen
+          ⍝ And the registration is back afterwards — THIS connection's,
+          ⍝ which is what Kept staying empty says.
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(0 1 2 3)Seen
+          T.Eq ⍬ Kept
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Release fixB
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_survives_a_failing_busy_exec;db;en;err;fix
+      ⍝ The restore is placed before every signal busy_exec can raise, so a
+      ⍝ hard sqlite3 error does not take the registered handler with it. NOT
+      ⍝ SQL fails at parse time, before any lock, so the operand is never
+      ⍝ reached and only the restore can explain what follows.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          en←0
+          :Trap 11
+              {}({Other,←⍵ ⋄ _←Unblock ≢Other ⋄ 0}sqlite3.busy_exec)db'NOT SQL'
+          :Else
+              en←⎕EN
+          :EndTrap
+          T.Eq 11 en
+          T.Eq ⍬ Other
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(0 1 2 3)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_survives_a_successful_busy_exec;calls;db;err;fix;rc
+      ⍝ The SQLITE_OK exit, and the common one: busy_exec returns it whenever
+      ⍝ the statement got through. The BUSY and hard-error exits are pinned by
+      ⍝ the two tests above, and an implementation that restored on everything
+      ⍝ EXCEPT success passes both — the same argument
+      ⍝ Test_busy_handler_retry_can_succeed makes for the shim's unregister.
+      ⍝
+      ⍝ RelentOther releases the blocker on its second call, so the success is
+      ⍝ deterministic, and it records into Other so the registered handler's
+      ⍝ silence during the call is observable.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          (rc calls)←(RelentOther sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          ⍝ db now holds the write transaction the retry won.
+          :Trap 0 ⋄ sqlite3.exec db'ROLLBACK' ⋄ :EndTrap
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq(0 1)Other
+          T.Eq 2 calls
+          T.Eq ⍬ Seen
+          ⍝ Contention again, and the registration has to be back.
+          sqlite3.exec(1⊃fix)'BEGIN IMMEDIATE'
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(0 1 2 3)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_survives_a_busy_exec_whose_handler_signals;db;en;err;fix
+      ⍝ The fourth and last way busy_exec can leave: re-signalling a handler
+      ⍝ error out of cb_err. A restore placed between that signal and the rc
+      ⍝ check still restores on the BUSY and OK exits and not on this one.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          en←0
+          :Trap 11
+              {}(ExplodeOther sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          :Else
+              en←⎕EN
+          :EndTrap
+          T.Eq 11 en
+          T.Eq(,0)Other
+          T.Eq ⍬ Seen
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(0 1 2 3)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_timeout_overrides_a_registered_handler;b;calls;db;err;fast;fix;fixB;rc;slow;t
+      ⍝ The third way, meeting the other two. sqlite3_busy_timeout IS a busy
+      ⍝ handler, so setting one replaces a registered handler — and busy_reg
+      ⍝ must stop claiming it, or the next busy_exec would restore a handler
+      ⍝ the caller had already overridden. Timed on both sides: the timeout
+      ⍝ genuinely sleeps out its 300 ms, against 0 ms for four immediate
+      ⍝ retries, so 150 ms has more than a doubling of margin either way.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Kept←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ fixB←Contend ⍬ ⋄ db←2⊃fix ⋄ b←2⊃fixB ⋄ err←⍬
+      :Trap 0
+          ⍝ Two other live registrations, one below db's slot and one above.
+          ⍝ Below, because "blank this connection's entry" and "blank every
+          ⍝ entry" — or "blank busy_reg[0]" — are indistinguishable on one
+          ⍝ connection, and the over-blanking direction is the dangerous one:
+          ⍝ sqlite3 still holds the freed index as the other connection's
+          ⍝ pArg. Above, because blanking and REMOVING are indistinguishable
+          ⍝ when the entry under test is the highest one, and a removal
+          ⍝ renumbers every slot above it.
+          ⍝
+          ⍝ The lower occupier RECORDS, for the reason
+          ⍝ Test_delete_busy_handler_unregisters gives: an inert one is
+          ⍝ silently substitutable for the connection under test. It needs no
+          ⍝ runaway guard — it answers 0 unconditionally, so it cannot retry.
+          Low←⍬
+          sqlite3.busy_handler(1⊃fix)'{Low,←⍵ ⋄ 0}'
+          sqlite3.busy_handler db'Record'
+          sqlite3.busy_handler b'{Kept,←⍵ ⋄ _←Unblock ≢Kept ⋄ 0}'
+          T.Ok'the blanked entry is not at slot 0'(0<BusySlotOf db)
+          T.Ok'and not the highest slot either'((BusySlotOf db)<BusySlotOf b)
+          sqlite3.busy_timeout db 300
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          slow←(⎕AI[2])-t
+          T.Ok'control: the timeout really is in force'(150<slow)
+          T.Eq ⍬ Seen
+          T.Eq ⍬ Low
+          T.Eq 0(BusySlotsOn db)
+          T.Eq 1(BusySlotsOn b)
+          :Trap 11 ⋄ sqlite3.exec b'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Kept
+          ⍝ busy_exec now has nothing of ours to put back, so it leaves the
+          ⍝ connection bare — the composition busy_timeout has always had.
+          (rc calls)←({Other,←⍵ ⋄ _←Unblock ≢Other ⋄ 3>≢Other}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq 3 calls
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          fast←(⎕AI[2])-t
+          T.Ok'nothing was restored'(150>fast)
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Release fixB
+      Rethrow err
+    ∇
+
+    ∇ Test_delete_busy_handler_blanks_slot_zero;db;err;fix
+      ⍝ Every other blanking test deliberately puts the connection under test
+      ⍝ at a NON-zero slot, to separate "blank this connection's entry" from
+      ⍝ "blank busy_reg[0]". That leaves the guard's own boundary uncovered,
+      ⍝ and `:If slot>0` in its place is a silent wrong answer: the entry
+      ⍝ survives the delete, so the next busy_exec RESTORES a handler the
+      ⍝ caller removed.
+      ⍝
+      ⍝ busy_slot takes the first free index, so one registration into a
+      ⍝ registry whose slots are all blank lands at 0. Asserted rather than
+      ⍝ assumed — a live registration leaked by an earlier test would
+      ⍝ otherwise make this test quietly cover slot 1 and pin nothing.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          T.Eq 0(BusySlotOf db)
+          sqlite3.delete_busy_handler db
+          T.Eq 0(BusySlotsOn db)
+          ⍝ The consequence, not only the bookkeeping: an entry that survived
+          ⍝ its delete is one busy_exec away from being live again.
+          {}({Other,←⍵ ⋄ _←Unblock ≢Other ⋄ 0}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          ⍝ Other is the positive control: the busy_exec has to have run and
+          ⍝ contended, or Seen staying empty below would say nothing at all.
+          T.Eq(,0)Other
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_timeout_negative_clears_a_registered_handler;db;err;fix
+      ⍝ sqlite3 reads any ms≤0 as "no busy handler", and test_core pins both
+      ⍝ 0 and ¯1 as the supported ways to switch a timeout off. The registry
+      ⍝ has to follow for BOTH: a blanking restricted to ms≥0 passes the zero
+      ⍝ test and leaves the negative one claiming a registration sqlite3 has
+      ⍝ dropped, which the README promises it does not.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          ⍝ Control: live before the clear, so the silence below is the
+          ⍝ clear's doing and not the fixture's.
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(0 1 2 3)Seen
+          sqlite3.busy_timeout db ¯1
+          T.Eq 0(BusySlotsOn db)
+          Seen←⍬
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_busy_timeout_zero_clears_a_registered_handler;calls;db;err;fix;rc
+      ⍝ sqlite3 reads ms≤0 as "no busy handler at all", so it is the case
+      ⍝ where the registry MUST follow: there is no leftover timeout to mask
+      ⍝ an entry that stayed, and the next busy_exec would restore a handler
+      ⍝ the caller had deliberately switched off. test_core pins
+      ⍝ busy_timeout db 0 and db ¯1 as the supported way to switch one off,
+      ⍝ so this is a stated contract and not a corner.
+      ⍝
+      ⍝ Untimed, unlike its positive sibling: with the handler gone there is
+      ⍝ nothing left to sleep, so the observable is the handler's silence and
+      ⍝ the registry, not the clock.
+      Seen←⍬ ⋄ Other←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          ⍝ Control: the registration is live before the clear, so the
+          ⍝ silence below is the clear's doing and not the fixture's.
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(0 1 2 3)Seen
+          sqlite3.busy_timeout db 0
+          T.Eq 0(BusySlotsOn db)
+          Seen←⍬
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq ⍬ Seen
+          ⍝ And nothing left to resurrect.
+          (rc calls)←({Other,←⍵ ⋄ _←Unblock ≢Other ⋄ 0}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq 1 calls
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_overrides_a_busy_timeout;db;err;fast;fix;slow;t
+      ⍝ The other direction of the same rule, and the one an implementation
+      ⍝ that only ADDED a handler would get wrong: registering clears the
+      ⍝ timeout, so the statement stops sleeping and starts asking APL.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_timeout db 300
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          slow←(⎕AI[2])-t
+          T.Ok'control: the timeout really is in force'(150<slow)
+          sqlite3.busy_handler db'Record'
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          fast←(⎕AI[2])-t
+          T.Eq(0 1 2 3)Seen
+          T.Ok'the timeout did not survive the registration'(150>fast)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_without_a_live_relay_gives_up;db;err;errmsg;fix;rc
+      ⍝ The raw ⎕NA sqlite3_exec runs SQL with no trampoline on the stack.
+      ⍝ Calling the stored one anyway is a syserror — the interpreter dies and
+      ⍝ no test reports anything — so the dispatcher refuses instead. A busy
+      ⍝ handler has no sqlite3_context to report an error through, so the
+      ⍝ refusal IS the answer "give up", and the caller sees the SQLITE_BUSY
+      ⍝ it would have seen with no handler registered.
+      ⍝
+      ⍝ The wrapper call afterwards is the positive control: Seen being empty
+      ⍝ above has to mean the relay was missing, not that nothing contended.
+      Seen←⍬ ⋄ Limit←0
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_handler db'Record'
+          (rc errmsg)←sqlite3.sqlite3_exec db'BEGIN IMMEDIATE' 0 0 1
+          sqlite3.sqlite3_free errmsg
+          T.Eq sqlite3.SQLITE_BUSY rc
+          T.Eq ⍬ Seen
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_raw_sql_is_refused_not_fatal;db;err;fix
+      ⍝ The dispatcher clears the user-function relay across its APL callback,
+      ⍝ exactly as the user-function dispatchers and busy_relay do. Without it
+      ⍝ a handler that reaches a user function through a ⎕NA call carrying no
+      ⍝ ∇ of its own resolves the stored trampoline against THAT call, which
+      ⍝ is a syserror rather than an error — so this test fails by killing the
+      ⍝ interpreter, which is what the bug does to a caller. RawRc is
+      ⍝ asserted, not just survival: a refusal that never reached sqlite3
+      ⍝ would also leave the process standing.
+      Seen←⍬ ⋄ Limit←0 ⋄ RawRc←¯1 ⋄ Probe←0
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          Probe←sqlite3.open':memory:'
+          sqlite3.create_function Probe'aplrev' 1 'Rev'
+          sqlite3.busy_handler db'RawProbe'
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Seen
+          T.Eq sqlite3.SQLITE_ERROR RawRc
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠Probe ⋄ :Trap 0 ⋄ sqlite3.close Probe ⋄ :EndTrap ⋄ :EndIf
+      Probe←0
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_may_run_sql_on_another_connection;db;err;fix
+      ⍝ Cleared is not the same as gone: an entry point called from inside the
+      ⍝ handler sets the relay again, so SQL run through this binding's own
+      ⍝ exec or step — user functions included — works from a busy handler.
+      ⍝ sqlite3's no-re-entry rule is about the handler's OWN connection, and
+      ⍝ Probe is a different one.
+      Seen←⍬ ⋄ Side←⍬ ⋄ Limit←0 ⋄ Probe←0
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          Probe←sqlite3.open':memory:'
+          sqlite3.create_function Probe'aplrev' 1 'Rev'
+          sqlite3.busy_handler db'WrapProbe'
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Eq(,0)Seen
+          T.Eq(1 1⍴⊂'ba')Side
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠Probe ⋄ :Trap 0 ⋄ sqlite3.close Probe ⋄ :EndTrap ⋄ :EndIf
+      Probe←0
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_registered_handler_restores_the_user_function_relay;db;err;fix;rows;sh
+      ⍝ The dispatcher must RESTORE the user-function relay after its APL
+      ⍝ callback, not merely clear it: the statement carries on once the
+      ⍝ handler answers, so a user function in it would be refused for the
+      ⍝ rest of the call. A registered handler and a registered function on
+      ⍝ one connection is a plain combination of two documented features.
+      ⍝
+      ⍝ Relent releases the blocker on its second call, so the INSERT — and
+      ⍝ with it the user function — runs AFTER the handler has fired. That
+      ⍝ ordering is the whole test.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.create_function db'aplrev' 1 'Rev'
+          sqlite3.busy_handler db'Relent'
+          sqlite3.exec db'INSERT INTO t VALUES (aplrev(''ab''))'
+          T.Eq(0 1)Seen
+          ⍝ Finalize before asserting: a failing T.Eq would otherwise leak sh,
+          ⍝ which makes Release's close return SQLITE_BUSY and leak the
+          ⍝ connection and the file with it (coderules 18).
+          sh←sqlite3.prepare_v2 db'SELECT x FROM t'
+          rows←''
+          :Trap 0 ⋄ rows←sqlite3.table sh ⋄ :EndTrap
+          sqlite3.finalize sh
+          T.Eq(1 1⍴⊂'ba')rows
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ r←HooksOn db;e
+      ⍝ How many hook_reg slots name this connection. test_hooks.apln reads
+      ⍝ the registry the same way and says why: a length comparison over a
+      ⍝ shared, order-dependent registry is a vacuous assertion.
+      r←0
+      :For e :In sqlite3.hook_reg
+          :If 4=≢e
+              :If db≡0⊃e
+                  r+←1
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ Test_change_hooks_coexist_with_a_registered_busy_handler;db;err;fix
+      ⍝ Four registrations on one connection, in two registries, reached by
+      ⍝ two different routes into sqlite3 — the busy handler through
+      ⍝ sqlite3_busy_handler's pArg, the three change hooks through their own.
+      ⍝ A shared registry, or a purge keyed on the connection alone, would let
+      ⍝ one kind's slot arithmetic disturb the other's.
+      ⍝
+      ⍝ Here rather than in test_hooks.apln because it needs the contended
+      ⍝ file fixture: a registered busy handler cannot fire without one, and
+      ⍝ coderules 17's scoped exception is for this file only.
+      ⍝
+      ⍝ Relent releases the blocker on its second call, so the INSERT runs
+      ⍝ AFTER the handler has fired — which is what puts the update hook's
+      ⍝ invocation downstream of the busy relay's clear-and-restore.
+      Seen←⍬ ⋄ Limit←3 ⋄ Changes←⍬ ⋄ Commits←⍬
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'{Changes,←⊂⍵ ⋄ 0}'
+          sqlite3.commit_hook db'{Commits,←⍵ ⋄ 0}'
+          sqlite3.rollback_hook db'{0}'
+          sqlite3.busy_handler db'Relent'
+          T.Eq 3(HooksOn db)
+          T.Eq 1(BusySlotsOn db)
+          sqlite3.exec db'INSERT INTO t VALUES (1)'
+          ⍝ The busy handler fired twice and then the statement went through,
+          ⍝ so both mechanisms ran in one exec.
+          T.Eq(0 1)Seen
+          T.Eq 1(≢Changes)
+          T.Eq sqlite3.SQLITE_INSERT(0⊃⊃Changes)
+          T.Eq(,db)Commits
+          ⍝ Re-counted, not re-read: neither registry disturbed the other.
+          T.Eq 3(HooksOn db)
+          T.Eq 1(BusySlotsOn db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+:EndNamespace

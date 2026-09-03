@@ -1,7 +1,9 @@
-# Claude Code tooling and process-internal state: stays out of the repo
-.claude/
+# Claude Code tooling and process-internal state: stays out of the repo.
+# No trailing slash, so a symlink to one of these directories is matched too.
+.claude
 CLAUDE.md
 CLAUDE.local.md
-docs/
-.skis/
+docs
+.skis
 aplcore*
+c/libsqlite3apl.dylib

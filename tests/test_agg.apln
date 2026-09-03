@@ -1,0 +1,1345 @@
+:Namespace test_agg
+⍝ Aggregate SQL functions: SUM-shaped APL functions called from inside SQL.
+⍝
+⍝ What is new here, and what is not. The relay, the accessors, the registry
+⍝ and the type rules are the scalar user-function machinery, reused unchanged
+⍝ — this file does not re-test them. What an aggregate adds is STATE: sqlite3
+⍝ calls xStep once per row and xFinal once at the end, and the two have to
+⍝ find the same accumulator.
+⍝
+⍝ The accumulator is an ordinary APL value and never crosses into C. sqlite3's
+⍝ own per-aggregate block — one per instance, zeroed on allocation, freed when
+⍝ the aggregate concludes — holds nothing but an index into sqlite3.agg_acc.
+⍝ Releasing that slot is xFinal's job, and sqlite3 promises xFinal exactly
+⍝ once per instance INCLUDING for a statement abandoned before the aggregate
+⍝ ever produced a value. Every test below that reaches a step therefore
+⍝ checks the same thing twice over: the right answer, and no live accumulator
+⍝ left behind.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Suffix←'!'
+    Seen←⍬
+    Result←0
+    Conn←0
+
+    ∇ r←LiveAcc dummy
+      ⍝ How many accumulators are live. Zero is the resting state: no
+      ⍝ accumulator survives the entry-point call that created it. ≢¨ over an
+      ⍝ empty table applies to the fill element, which is harmless here —
+      ⍝ ≢0 is 1.
+      r←+/{0≠≢⍵}¨sqlite3.agg_acc
+    ∇
+
+    ∇ r←NamesOn db;e
+      ⍝ The function names the registry holds for one connection. A :For,
+      ⍝ not ¨: f¨⍬ applies f to the fill element, and 1⊃0 on that fill is
+      ⍝ an INDEX ERROR rather than a 0.
+      r←⍬
+      :For e :In sqlite3.udf_reg
+          :If 6=≢e
+              :If db≡0⊃e
+                  r,←⊂1⊃e
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ db←Fixture
+      ⍝ Sum of i is 15; by group, 3, 7 and 5.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, g INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1,0),(2,0),(3,1),(4,1),(5,2)'
+    ∇
+
+    ∇ r←acc Sum args
+      ⍝ The workhorse. ⎕NULL is the accumulator's starting value, so the
+      ⍝ first-row case is explicit; a step function that forgets it faults
+      ⍝ rather than accumulating into something that swallows every row.
+      :If acc≡⎕NULL
+          r←⊃args
+      :Else
+          r←acc+⊃args
+      :EndIf
+    ∇
+
+    ∇ r←Id acc
+      ⍝ The plain final: hand back what was accumulated. With no rows that is
+      ⍝ ⎕NULL, which is SQL NULL — the same answer sqlite3's own sum() gives.
+      r←acc
+    ∇
+
+    ∇ r←IdSeen acc
+      ⍝ The same, recording that it ran: "exactly once" has to be an
+      ⍝ assertion, not a test name.
+      Seen,←⊂'final'
+      r←acc
+    ∇
+
+    ∇ r←acc Watch args
+      ⍝ Records the exact (accumulator, argument array) pair it was handed,
+      ⍝ and counts rows so the accumulator is observable in its own right.
+      Seen,←⊂acc args
+      :If acc≡⎕NULL
+          r←1
+      :Else
+          r←acc+1
+      :EndIf
+    ∇
+
+    ∇ r←acc Peek args
+      ⍝ Reports how many accumulators are live WHILE this aggregate is
+      ⍝ running. The positive control for every release assertion below: a
+      ⍝ resting count of 0 says nothing unless something was live first.
+      Seen,←LiveAcc ⍬
+      r←0
+    ∇
+
+    ∇ r←acc StepBoom args
+      Seen,←⊂'step',⍕⊃args
+      :If 2=⊃args
+          'step exploded'⎕SIGNAL 11
+      :EndIf
+      r←0
+    ∇
+
+    ∇ r←FinalBoom acc
+      Seen,←⊂'final'
+      'final exploded'⎕SIGNAL 11
+    ∇
+
+    ∇ r←Undefined acc
+      r←no_such_name_at_all
+    ∇
+
+    ∇ r←Ret acc
+      ⍝ Whatever the test asked for, so one aggregate covers every result
+      ⍝ class through the same udf_result that bind's parameters use.
+      r←Result
+    ∇
+
+    ∇ r←acc Decorate args
+      ⍝ Reads Suffix, a global of THIS namespace, so an implementation that
+      ⍝ resolves the step expression anywhere else cannot satisfy it.
+      :If acc≡⎕NULL
+          r←(⍕⊃args),Suffix
+      :Else
+          r←acc,(⍕⊃args),Suffix
+      :EndIf
+    ∇
+
+    ∇ r←acc NullAcc args
+      ⍝ Returns ⎕NULL as its accumulator, which is the one value that cannot
+      ⍝ be told from "not started yet".
+      Seen,←⊂acc
+      r←⎕NULL
+    ∇
+
+    ∇ r←CountSeen acc
+      r←≢Seen
+    ∇
+
+    ∇ r←acc CountRows args;inner;sh
+      ⍝ Runs a query on the connection this aggregate is itself running on.
+      sh←sqlite3.prepare_v2 Conn 'SELECT count(*) FROM t'
+      {}sqlite3.step sh
+      inner←sqlite3.column_int64 sh 0
+      {}sqlite3.finalize sh
+      :If acc≡⎕NULL
+          r←inner
+      :Else
+          r←acc+inner
+      :EndIf
+    ∇
+
+    ∇ r←Garnish acc
+      r←acc,Suffix
+    ∇
+
+    ∇ r←CountFinal acc
+      ⍝ count()-shaped: a NUMBER for no rows, where the identity final
+      ⍝ gives ⎕NULL. The difference is the whole of the no-rows result
+      ⍝ test below.
+      :If acc≡⎕NULL
+          r←0
+      :Else
+          r←acc
+      :EndIf
+    ∇
+
+    ∇ r←acc Gather args
+      ⍝ An accumulator that is EMPTY on its first row and grows after. The
+      ⍝ empty state is a real accumulator, not an absent one.
+      :If acc≡⎕NULL
+          r←⍬
+      :Else
+          r←acc,⊃args
+      :EndIf
+    ∇
+
+    ∇ r←Boom args
+      ⍝ A SCALAR function that always fails, for the nested case below.
+      'inner exploded'⎕SIGNAL 11
+    ∇
+
+    ∇ r←RawSql dummy;errmsg;rc
+      ⍝ Raw sqlite3_exec, deliberately: no ∇ on the call, so the innermost
+      ⍝ ⎕NA call carries no trampoline. A dispatcher that left the relay
+      ⍝ live across the APL callback would resolve the stored one against
+      ⍝ THIS call — a syserror, not an error.
+      (rc errmsg)←sqlite3.sqlite3_exec Conn 'SELECT aplinner(1)' 0 0 1
+      r←'reached'
+      :If rc≠sqlite3.SQLITE_OK
+          r←'refused'
+      :EndIf
+      sqlite3.sqlite3_free errmsg
+    ∇
+
+    ∇ r←acc RawStep args
+      Seen,←⊂RawSql ⍬
+      r←0
+    ∇
+
+    ∇ r←RawFinal acc
+      Seen,←⊂RawSql ⍬
+      r←≢Seen
+    ∇
+
+    ∇ r←InnerSum dummy;n;sh
+      ⍝ Drives a SECOND aggregate on the running connection, so that two
+      ⍝ aggregate instances are live at once inside one ⎕NA call.
+      sh←sqlite3.prepare_v2 Conn 'SELECT aplinnersum(i) FROM t'
+      {}sqlite3.step sh
+      n←sqlite3.column_int64 sh 0
+      {}sqlite3.finalize sh
+      r←n
+    ∇
+
+    ∇ r←acc NestStep args
+      :If acc≡⎕NULL
+          r←InnerSum ⍬
+      :Else
+          r←acc+InnerSum ⍬
+      :EndIf
+    ∇
+
+    ∇ r←NestFinal acc
+      r←acc+InnerSum ⍬
+    ∇
+
+    ∇ r←acc SwallowInner args
+      ⍝ Runs an inner statement whose user function fails, and catches it —
+      ⍝ what a step function doing a lookup that may legitimately fail
+      ⍝ looks like. The caught message is recorded so that the test can
+      ⍝ assert its own precondition: a bare :Trap over an inner call that
+      ⍝ silently stopped failing would leave the test passing about
+      ⍝ nothing.
+      :Trap 0
+          sqlite3.exec Conn 'SELECT aplinner(1)'
+      :Else
+          Seen,←⊂⎕DMX.EM
+      :EndTrap
+      :If acc≡⎕NULL
+          r←⊃args
+      :Else
+          r←acc+⊃args
+      :EndIf
+    ∇
+
+    ⍝ ─── the round trip ──────────────────────────────────────────────────────
+
+    ∇ Test_aggregate_is_called_from_sql;db;sh
+      ⍝ The load-bearing test: SQL calls an APL step function once per row
+      ⍝ and an APL final function once, and gets APL's answer back. It also
+      ⍝ pins that create_aggregate passes xFunc NULL — sqlite3 answers
+      ⍝ SQLITE_MISUSE to a registration carrying xFunc together with
+      ⍝ xStep/xFinal, so a dispatcher wired to the wrong slot never gets as
+      ⍝ far as being called.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplsum(i) FROM t'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_outlives_the_registering_call;db;sh
+      ⍝ ⎕NA's trampoline dies with the call that received it, so an
+      ⍝ implementation that only worked inside the registering call would
+      ⍝ pass nothing here: registration happens once and three later,
+      ⍝ separate calls each drive the aggregate.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sqlite3.exec db 'CREATE TABLE u AS SELECT aplsum(i) AS v FROM t'
+      sqlite3.exec db 'INSERT INTO u SELECT aplsum(g) FROM t'
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM u ORDER BY v'
+      T.Eq (2 1⍴4 15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_runs_under_step;db;rc;sh
+      ⍝ step must carry the relay for xStep and xFinal as it does for
+      ⍝ xFunc: a prepared statement is the route the README recommends.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplsum(i) FROM t'
+      rc←sqlite3.step sh
+      T.Eq sqlite3.SQLITE_ROW rc
+      T.Eq 15 (sqlite3.column_int64 sh 0)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_runs_under_busy_exec;db;calls;rc;sh
+      ⍝ busy_exec executes SQL too. Uncontended, so the busy handler never
+      ⍝ fires and the only thing measured is that its user-function relay
+      ⍝ reaches both aggregate dispatchers.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      (rc calls)←({0}sqlite3.busy_exec)db'CREATE TABLE u AS SELECT aplsum(i) AS v FROM t'
+      T.Eq sqlite3.SQLITE_OK rc
+      T.Eq 0 calls
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM u'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_steps_once_per_row_and_finalises_once;db;sh
+      ⍝ Five rows, five steps, one final — and the rows arrive in table
+      ⍝ order. An implementation that registered the step function as a
+      ⍝ SCALAR would be called five times too, so the count alone proves
+      ⍝ nothing; the single final, and the accumulator chaining below, are
+      ⍝ what separate the two.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplwatch' 1 'Watch' 'IdSeen'
+      sh←sqlite3.prepare_v2 db 'SELECT aplwatch(i) FROM t'
+      T.Eq (1 1⍴5) (sqlite3.table sh)
+      T.Eq 6 (≢Seen)
+      T.Eq (1 2 3 4 5) (⊃¨1⊃¨5↑Seen)
+      T.Eq (,⊂'final') (¯1↑Seen)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── the accumulator contract ────────────────────────────────────────────
+
+    ∇ Test_aggregate_accumulator_starts_null_and_then_chains;db;sh
+      ⍝ ⍺ is ⎕NULL on the first row and the previous step's RESULT on every
+      ⍝ row after it. Both halves matter: an implementation starting at 0
+      ⍝ fails the first, one that re-starts every row fails the second.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplwatch' 1 'Watch' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplwatch(i) FROM t'
+      T.Eq (1 1⍴5) (sqlite3.table sh)
+      T.Ok 'five rows were seen' (5=≢Seen)
+      T.Ok 'the first accumulator is ⎕NULL' (⎕NULL≡⊃0⊃Seen)
+      T.Eq (1 2 3 4) (⊃¨1↓Seen)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_step_is_called_dyadically_with_a_vector;db;sh
+      ⍝ ⍵ is a VECTOR of nargs values whatever the arity — a one-argument
+      ⍝ aggregate gets a one-element vector, not a scalar. Invisible to
+      ⍝ every test whose step function starts with ⊃, which is why the shape
+      ⍝ is asserted directly and at two arities.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplw1' 1 'Watch' 'Id'
+      sqlite3.create_aggregate db 'aplw2' 2 'Watch' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplw1(i) FROM t WHERE i=1'
+      {}sqlite3.table sh
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT aplw2(i,g) FROM t WHERE i=1'
+      {}sqlite3.table sh
+      sqlite3.finalize sh
+      T.Eq 2 (≢Seen)
+      T.Eq (,1) (⍴1⊃0⊃Seen)
+      T.Eq (,2) (⍴1⊃1⊃Seen)
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_with_no_rows_still_sets_a_result;db;sh
+      ⍝ The no-rows path has to deliver the final's RESULT, not merely call
+      ⍝ it. The identity case below cannot tell: a marshalled ⎕NULL is
+      ⍝ indistinguishable from sqlite3's UNSET result, which sqlite3 also
+      ⍝ reads as NULL — so an implementation that skipped udf_result
+      ⍝ whenever no block had been allocated answers 'null' either way, and
+      ⍝ takes that test's assertion vacuous with it. A count()-shaped
+      ⍝ aggregate is what separates them, and it is the shape a user
+      ⍝ reaches for first: sqlite3's own count() over no rows is 0, not
+      ⍝ NULL.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplcount' 1 'Watch' 'CountFinal'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplcount(i)), aplcount(i) FROM t WHERE 0=1'
+      T.Eq (1 2⍴'integer' 0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_with_no_rows_finalises_once_with_null;db;sh
+      ⍝ sqlite3 never calls xStep for an aggregate that matched no rows and
+      ⍝ calls xFinal exactly once, with no context allocated. The final
+      ⍝ function must therefore be handed ⎕NULL and not fault looking for an
+      ⍝ accumulator that was never claimed.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplwatch' 1 'Watch' 'IdSeen'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplwatch(i)) FROM t WHERE 0=1'
+      T.Eq (1 1⍴⊂'null') (sqlite3.table sh)
+      T.Eq (,⊂'final') Seen
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_accumulator_may_be_any_apl_value;db;sh
+      ⍝ The accumulator never crosses into C, so it is not bound by the type
+      ⍝ rules a RESULT is: only what the final function returns is. A nested
+      ⍝ vector of vectors here would be ⎕EN 8 "array values are not
+      ⍝ supported" if it were being marshalled at every step.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplcat' 1 '{⍺≡⎕NULL:,⊂⍕⊃⍵ ⋄ ⍺,⊂⍕⊃⍵}' '{∊⍵}'
+      sh←sqlite3.prepare_v2 db 'SELECT aplcat(i) FROM t'
+      T.Eq (1 1⍴⊂'12345') (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_accumulator_may_be_empty;db;sh
+      ⍝ An accumulator may be an EMPTY value, and that is not the same as
+      ⍝ no accumulator. Two instances, because one alone cannot see it: a
+      ⍝ table whose free/live test an empty accumulator can satisfy frees
+      ⍝ this slot at row one, and the next instance to claim a slot takes
+      ⍝ it — after which the two share one accumulator and both answers are
+      ⍝ wrong. With nothing beside it there is no one to steal the slot and
+      ⍝ the run is indistinguishable from a correct one.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplgather' 1 'Gather' '{≢⍵}'
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplgather(i), aplsum(i) FROM t'
+      T.Eq (1 2⍴4 15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_step_may_return_null_as_the_accumulator;db;sh
+      ⍝ ⎕NULL is the ONE accumulator value that cannot be told from "not
+      ⍝ started", by construction: it is the starting value. A step function
+      ⍝ that returns it therefore sees ⎕NULL again on the next row. Pinned
+      ⍝ because it is a contract, not an accident. A started flag INTERNAL
+      ⍝ to the table is not the alternative it rules out — measured, that
+      ⍝ is equivalent, because the contract is about what the step function
+      ⍝ SEES. What it rules out is a step branch that reads a ⎕NULL
+      ⍝ accumulator as "nothing to keep" and blanks the slot.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplnull' 1 'NullAcc' 'CountSeen'
+      sh←sqlite3.prepare_v2 db 'SELECT aplnull(i) FROM t'
+      T.Eq (1 1⍴5) (sqlite3.table sh)
+      T.Eq 5 (≢Seen)
+      T.Ok 'every accumulator seen was ⎕NULL' (5=+/{⎕NULL≡⍵}¨Seen)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_instances_do_not_share_an_accumulator;db;sh
+      ⍝ Two instances of ONE aggregate in one statement, stepped
+      ⍝ interleaved row by row. A single accumulator — or a table keyed on
+      ⍝ anything the two instances share, the registry slot included —
+      ⍝ answers 19 19 here instead of 15 4.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplsum(i), aplsum(g) FROM t'
+      T.Eq (1 2⍴15 4) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_groups_do_not_share_an_accumulator;db;sh
+      ⍝ GROUP BY gives one aggregate INSTANCE per group, run in sequence:
+      ⍝ each gets its own block, so each starts from ⎕NULL. An accumulator
+      ⍝ keyed on the function rather than the instance answers 3 10 15.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT g, aplsum(i) FROM t GROUP BY g ORDER BY g'
+      T.Eq (3 2⍴0 3 1 7 2 5) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_statement_may_be_reset_and_rerun;db;sh
+      ⍝ A reset statement runs the aggregate again from scratch. sqlite3
+      ⍝ allocates a fresh, zeroed block for the second run, so a stale index
+      ⍝ from the first cannot be read out of it.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplsum(i) FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 15 (sqlite3.column_int64 sh 0)
+      {}sqlite3.reset sh
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 15 (sqlite3.column_int64 sh 0)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── what crosses the boundary ───────────────────────────────────────────
+
+    ∇ Test_aggregate_argument_types;db;sh
+      ⍝ The step function's arguments come through udf_value, the same
+      ⍝ accessor a scalar function's do — one test that the path is shared,
+      ⍝ not a second copy of test_udf's per-class coverage.
+      db←Fixture
+      Seen←⍬
+      sqlite3.exec db 'CREATE TABLE v (a,b,c,d,e)'
+      sqlite3.exec db 'INSERT INTO v VALUES (7, 2.5, ''abc'', x''0102'', NULL)'
+      sqlite3.create_aggregate db 'aplwatch' 5 'Watch' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplwatch(a,b,c,d,e) FROM v'
+      {}sqlite3.table sh
+      T.Eq 1 (≢Seen)
+      T.Eq (7 2.5 'abc' (1 2) ⎕NULL) (1⊃0⊃Seen)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_result_follows_the_bind_rules;db;sh
+      ⍝ The final function's result is classified exactly as a scalar
+      ⍝ function's is, and as a bound parameter is — one rule, reached
+      ⍝ through valclass. The integer is 2*40, which no double could carry
+      ⍝ exactly enough to hide a 32-bit setter.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplret' 1 'Sum' 'Ret'
+      Result←⎕NULL
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplret(i)), aplret(i) FROM t'
+      T.Eq (1 2⍴'null' ⎕NULL) (sqlite3.table sh)
+      sqlite3.finalize sh
+      Result←2*40
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplret(i)), aplret(i) FROM t'
+      T.Eq (1 2⍴'integer' 1099511627776) (sqlite3.table sh)
+      sqlite3.finalize sh
+      Result←'text'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplret(i)), aplret(i) FROM t'
+      T.Eq (1 2⍴'text' 'text') (sqlite3.table sh)
+      sqlite3.finalize sh
+      Result←2.5
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplret(i)), aplret(i) FROM t'
+      T.Eq (1 2⍴'real' 2.5) (sqlite3.table sh)
+      sqlite3.finalize sh
+      Result←1 2 3
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplret(i)), aplret(i) FROM t'
+      T.Eq (1 2⍴'blob' (1 2 3)) (sqlite3.table sh)
+      sqlite3.finalize sh
+      Result←0
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_result_out_of_contract_names_itself;db;en;msg
+      ⍝ A refusal from the final function is worded as a RESULT fault, the
+      ⍝ same prefix a scalar function's carries — a caller reading the
+      ⍝ message has to be able to tell which side of the call it came from.
+      ⍝ And the accumulator is released even so, because it is released
+      ⍝ before the final function runs at all.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplmat' 1 'Sum' '{2 2⍴⍳4}'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplmat(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 8 en
+      T.Ok 'the message names the result' (∨/'result:'⍷msg)
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_variadic;db;sh
+      ⍝ nargs ¯1 takes any arity, and each call site is its own instance
+      ⍝ with its own accumulator. An arity baked into the relay answers this
+      ⍝ with one number three times.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplany' ¯1 '{⍺≡⎕NULL:≢⍵ ⋄ ⍺+≢⍵}' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplany(), aplany(i), aplany(i,g) FROM t'
+      T.Eq (1 3⍴0 5 10) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_nullary;db;sh
+      ⍝ Arity 0: ⍵ is an EMPTY vector. f¨⍬ applies f to the fill element, so
+      ⍝ reading the argument pointers with ¨ hands every accessor a NULL
+      ⍝ sqlite3_value* and takes the interpreter down — no failing test, no
+      ⍝ sentinel. The step path has to use the same :For the scalar path
+      ⍝ does, and this is what says so.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplnone' 0 'Watch' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplnone() FROM t'
+      T.Eq (1 1⍴5) (sqlite3.table sh)
+      T.Eq 5 (≢Seen)
+      T.Eq (,0) (⍴1⊃0⊃Seen)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── scope ───────────────────────────────────────────────────────────────
+
+    ∇ Test_aggregate_runs_in_the_callers_namespace;db;sh
+      ⍝ BOTH expressions, because they are resolved separately: Decorate and
+      ⍝ Garnish each read Suffix, a global of this test namespace. An
+      ⍝ implementation resolving either in the sqlite3 namespace raises
+      ⍝ VALUE ERROR here.
+      db←Fixture
+      sqlite3.create_aggregate db 'apldec' 1 'Decorate' 'Garnish'
+      sh←sqlite3.prepare_v2 db 'SELECT apldec(i) FROM t WHERE i=1'
+      T.Eq (1 1⍴⊂'1!!') (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_may_be_inline_dfns;db;sh
+      ⍝ Expressions, not just names — and both compiled in the caller's
+      ⍝ namespace, so both see Suffix.
+      db←Fixture
+      sqlite3.create_aggregate db 'apldfn' 1 '{⍺≡⎕NULL:⍕⊃⍵ ⋄ ⍺,⍕⊃⍵}' '{⍵,Suffix}'
+      sh←sqlite3.prepare_v2 db 'SELECT apldfn(i) FROM t'
+      T.Eq (1 1⍴⊂'12345!') (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_resolves_its_functions_at_call_time;db;sh
+      ⍝ The registry holds the expressions, not a snapshot of the
+      ⍝ functions, so redefining either takes effect without
+      ⍝ re-registering. BOTH, because they are two lookups: an
+      ⍝ implementation that cached one and resolved the other passes
+      ⍝ whichever half a single-sided test happened to check.
+      db←Fixture
+      {}⎕FX 'r←acc MutStep args' 'r←''first'''
+      {}⎕FX 'r←MutFinal acc' 'r←acc,''-A'''
+      sqlite3.create_aggregate db 'aplmut' 1 'MutStep' 'MutFinal'
+      sh←sqlite3.prepare_v2 db 'SELECT aplmut(i) FROM t'
+      T.Eq (1 1⍴⊂'first-A') (sqlite3.table sh)
+      sqlite3.finalize sh
+      {}⎕FX 'r←acc MutStep args' 'r←''second'''
+      sh←sqlite3.prepare_v2 db 'SELECT aplmut(i) FROM t'
+      T.Eq (1 1⍴⊂'second-A') (sqlite3.table sh)
+      sqlite3.finalize sh
+      {}⎕FX 'r←MutFinal acc' 'r←acc,''-B'''
+      sh←sqlite3.prepare_v2 db 'SELECT aplmut(i) FROM t'
+      T.Eq (1 1⍴⊂'second-B') (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_operator_expression_is_not_silently_wrong;db
+      ⍝ chkfn cannot refuse an operator: ⎕NC reads 3 for a primitive
+      ⍝ operator, the same as for a function. What must not follow is a
+      ⍝ wrong ANSWER. BOTH positions, because they are applied differently —
+      ⍝ the step dyadically, the final monadically — and an operator binds
+      ⍝ whatever is to its left as an operand in each case.
+      db←Fixture
+      sqlite3.create_aggregate db 'apls' 1 '¨' 'Id'
+      sqlite3.create_aggregate db 'aplf' 1 'Sum' '¨'
+      T.Eq 2 ({sqlite3.exec db 'SELECT apls(i) FROM t'} T.En 0)
+      T.Eq 2 ({sqlite3.exec db 'SELECT aplf(i) FROM t'} T.En 0)
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── errors ──────────────────────────────────────────────────────────────
+
+    ∇ Test_aggregate_step_error_reaches_the_caller;db;en;msg;sh
+      ⍝ A signalling step must not escape into C — there is no APL frame to
+      ⍝ unwind to through sqlite3's own — and its own ⎕EN and message must
+      ⍝ reach the caller rather than a generic SQLITE_ERROR. The connection
+      ⍝ has to survive.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplboom' 1 'StepBoom' 'Id'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplboom(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'step exploded' msg
+      T.Eq ('step1' 'step2') Seen
+      T.Eq 0 (LiveAcc ⍬)
+      sh←sqlite3.prepare_v2 db 'SELECT count(*) FROM t'
+      T.Eq (1 1⍴5) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_step_error_under_step_reaches_the_caller;db;en;msg;sh
+      ⍝ step needs its own parked-error slot, and the message pins that:
+      ⍝ errdb signals 11 too, so ⎕EN alone would pass against a step that
+      ⍝ dropped the parked error and reported SQLITE_ERROR instead. The
+      ⍝ interpreter-error half pins the SHAPE of the re-signal — for a text
+      ⍝ ⎕SIGNAL an EM-only re-signal is byte-identical to the list form, so
+      ⍝ only ⎕DMX.Message separates them.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplboom' 1 'StepBoom' 'Id'
+      sqlite3.create_aggregate db 'aplundef' 1 'Sum' 'Undefined'
+      sh←sqlite3.prepare_v2 db 'SELECT aplboom(i) FROM t'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.step sh
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'step exploded' msg
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT aplundef(i) FROM t'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.step sh
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.Message
+      :EndTrap
+      T.Eq 6 en
+      T.Ok 'the message names the undefined name' (∨/'no_such_name_at_all'⍷msg)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_error_under_busy_exec_reaches_the_caller;db;en;msg
+      ⍝ busy_exec's second trampoline reaches the aggregate dispatchers, so
+      ⍝ its failures have to come back the same way — a new interaction the
+      ⍝ happy-path test cannot see.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplboom' 1 'StepBoom' 'Id'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}({0}sqlite3.busy_exec)db'SELECT aplboom(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'step exploded' msg
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_final_error_reaches_the_caller;db;en;msg
+      ⍝ The sibling of the step failure, and it fails differently: the final
+      ⍝ runs once, at the end, on a statement that has otherwise succeeded.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplboom' 1 'Sum' 'FinalBoom'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplboom(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'final exploded' msg
+      T.Eq (,⊂'final') Seen
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_step_failure_aborts_the_statement;db;sh
+      ⍝ A failure is reported twice: parked for the APL caller, AND handed
+      ⍝ to sqlite3. Only the sqlite3 half stops the statement — without it
+      ⍝ sqlite3 reads the unset result as NULL and the UPDATE commits before
+      ⍝ the caller ever hears about the fault.
+      db←Fixture
+      Seen←⍬
+      sqlite3.exec db 'CREATE TABLE u (v INTEGER)'
+      sqlite3.exec db 'INSERT INTO u VALUES (0),(0)'
+      sqlite3.create_aggregate db 'aplboom' 1 'StepBoom' 'Id'
+      T.Eq 11 ({sqlite3.exec db 'UPDATE u SET v = (SELECT aplboom(i) FROM t)'} T.En 0)
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM u'
+      T.Eq (2 1⍴0 0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_final_failure_aborts_the_statement;db;sh
+      ⍝ The sibling of the step-failure case, and it fails differently: the
+      ⍝ final runs once, at the very end, on a statement sqlite3 is
+      ⍝ otherwise about to complete. A failure told only to the APL caller
+      ⍝ leaves sqlite3's result unset, and sqlite3 reads an unset result as
+      ⍝ NULL — so the UPDATE commits a NULL over both rows while the caller
+      ⍝ is being told the call failed.
+      db←Fixture
+      Seen←⍬
+      sqlite3.exec db 'CREATE TABLE u (v INTEGER)'
+      sqlite3.exec db 'INSERT INTO u VALUES (1),(2)'
+      sqlite3.create_aggregate db 'aplboom' 1 'Sum' 'FinalBoom'
+      T.Eq 11 ({sqlite3.exec db 'UPDATE u SET v = (SELECT aplboom(i) FROM t)'} T.En 0)
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM u'
+      T.Eq (2 1⍴1 2) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq (,⊂'final') Seen
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_final_is_not_run_after_a_failed_step;db;en;msg
+      ⍝ sqlite3 unwinds an aborted statement by running the pending xFinal
+      ⍝ of every aggregate still holding a block — which is what releases
+      ⍝ the accumulator, and must stay that way. But the VALUE that xFinal
+      ⍝ exists to produce is nobody's on that path, and running the final
+      ⍝ function anyway replaces the real diagnostic with whatever the
+      ⍝ cleanup produced: measured, a failing step reported as "final
+      ⍝ exploded".
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplboom' 1 'StepBoom' 'FinalBoom'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplboom(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'step exploded' msg
+      T.Eq ('step1' 'step2') Seen
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── the accumulator's lifetime ──────────────────────────────────────────
+
+    ∇ Test_aggregate_final_runs_after_a_swallowed_inner_error;db;sh
+      ⍝ Seen carries the inner failures, five of them, so the precondition
+      ⍝ this test turns on is asserted rather than assumed.
+      ⍝ The other side of the cleanup branch. It keys on THIS call's parked
+      ⍝ error, reached by dynamic scoping, and must not key on anything the
+      ⍝ whole namespace shares: an inner exec has a cb_err of its own, so a
+      ⍝ failure the step function catches leaves the outer call's empty and
+      ⍝ the aggregate still produces its value. Keyed on a shared flag the
+      ⍝ final is skipped, and the aggregate silently becomes SQL NULL with
+      ⍝ no error anywhere — the quietest failure in this file.
+      db←Fixture
+      Conn←db
+      Seen←⍬
+      sqlite3.create_function db 'aplinner' 1 'Boom'
+      sqlite3.create_aggregate db 'aplswallow' 1 'SwallowInner' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplswallow(i) FROM t'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      T.Eq (5⍴⊂'inner exploded') Seen
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+      Conn←0
+    ∇
+
+    ∇ Test_aggregate_holds_an_accumulator_and_releases_it;db;sh
+      ⍝ The positive control for every "no live accumulator" assertion in
+      ⍝ this file. A resting count of 0 is indistinguishable from an
+      ⍝ implementation that never claims anything, so this one watches from
+      ⍝ INSIDE the aggregate: one live accumulator on every row, none once
+      ⍝ control is back in APL.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplpeek' 1 'Peek' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplpeek(i) FROM t'
+      {}sqlite3.table sh
+      T.Eq 5 (≢Seen)
+      T.Eq (5⍴1) Seen
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_releases_its_accumulator_when_the_step_fails;db;live;sh
+      ⍝ The abandoned-statement case. The step fails on row
+      ⍝ two, so the statement never reaches the aggregate's value — and
+      ⍝ sqlite3 still runs the pending xFinal, from inside the same call,
+      ⍝ which is the only reason the accumulator can be released at all.
+      ⍝ The claim is checked before the statement is even finalized: an
+      ⍝ implementation that released at finalize time would pass a check
+      ⍝ made afterwards.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplboom' 1 'StepBoom' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplboom(i) FROM t'
+      T.Eq 11 ({sqlite3.step sh} T.En 0)
+      live←LiveAcc ⍬
+      sqlite3.finalize sh
+      T.Ok 'the step really ran twice' (2=≢Seen)
+      T.Eq 0 live
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_releases_its_accumulator_when_sqlite3_aborts;db;en;live
+      ⍝ The same abandonment with NO APL error anywhere: sqlite3 itself
+      ⍝ stops the scan at row two, on a zeroblob past SQLITE_LIMIT_LENGTH.
+      ⍝ Nothing about the APL side can notice this one, so an
+      ⍝ implementation that keyed the release on its own error state — the
+      ⍝ obvious way to write the cleanup branch — leaks exactly here.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplpeek' 1 'Peek' 'Id'
+      en←0
+      :Trap 0
+          sqlite3.exec db 'SELECT aplpeek(CASE WHEN i>1 THEN zeroblob(1500000000) ELSE i END) FROM t'
+      :Else
+          en←⎕EN
+      :EndTrap
+      live←LiveAcc ⍬
+      T.Eq 11 en
+      T.Ok 'the aggregate really started' (0<≢Seen)
+      T.Eq 0 live
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_releases_its_accumulator_when_the_final_fails;db;live
+      ⍝ The accumulator is released BEFORE the final function is applied,
+      ⍝ so a final that signals cannot strand it. Written the other way
+      ⍝ round — release after a successful call — this is a permanent leak
+      ⍝ on the one path that has no second chance.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_aggregate db 'aplboom' 1 'Sum' 'FinalBoom'
+      T.Eq 11 ({sqlite3.exec db 'SELECT aplboom(i) FROM t'} T.En 0)
+      live←LiveAcc ⍬
+      T.Eq (,⊂'final') Seen
+      T.Eq 0 live
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_releases_its_accumulator_when_an_expression_vanishes;db;en;live;msg
+      ⍝ The release has to sit above the final expression's ⍎, not merely
+      ⍝ above its application. Expressions are resolved at CALL time by
+      ⍝ design, so a name that stopped resolving after registration — ⎕EX, a
+      ⍝ rename, a namespace gone — faults before the accumulator has been
+      ⍝ read out at all. sqlite3 has already freed the block by then and
+      ⍝ agg_slot reuses only blank slots, so a slot stranded here is
+      ⍝ stranded for the life of the workspace.
+      ⍝
+      ⍝ The step side is asymmetric and needs no ordering of its own: its
+      ⍝ block is claimed before its ⍎, so sqlite3's unwind still runs the
+      ⍝ xFinal that releases it. Both halves are here because the asymmetry
+      ⍝ is the point — the ordering is right on one side for a different
+      ⍝ reason than on the other, and copying either across would leak.
+      ⍝ :Trap, not T.En: exec is result-less, so T.En answers 6 on a
+      ⍝ SILENT SUCCESS as well as on the VALUE ERROR this test is about —
+      ⍝ harness.apln says so — and the ⎕EX could stop happening without
+      ⍝ anything failing. The message is asserted for the same reason: it
+      ⍝ names which expression vanished, and nothing else here produces it.
+      db←Fixture
+      {}⎕FX 'r←Vanishing acc' 'r←acc'
+      sqlite3.create_aggregate db 'aplgonefinal' 1 'Sum' 'Vanishing'
+      {}⎕EX'Vanishing'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplgonefinal(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.Message
+      :EndTrap
+      T.Eq 6 en
+      T.Ok 'the message names the vanished final' (∨/'Vanishing'⍷msg)
+      live←LiveAcc ⍬
+      T.Eq 0 live
+      {}⎕FX 'r←acc VanishingStep args' 'r←acc'
+      sqlite3.create_aggregate db 'aplgonestep' 1 'VanishingStep' 'Id'
+      {}⎕EX'VanishingStep'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplgonestep(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.Message
+      :EndTrap
+      T.Eq 6 en
+      T.Ok 'the message names the vanished step' (∨/'VanishingStep'⍷msg)
+      live←LiveAcc ⍬
+      T.Eq 0 live
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_aggregate_is_shy
+      ⍝ Every entry point in this binding returns its result code shily; a
+      ⍝ create_aggregate that returned it explicitly would print a 0 into
+      ⍝ the session on every registration. ⎕AT rather than the display
+      ⍝ itself, because display is not route-independent: dyalogscript
+      ⍝ discards auto-display entirely and gritt surfaces it, both
+      ⍝ measured, so a test written on the display would pass vacuously on
+      ⍝ one of the two routes the suite has to be green on.
+      T.Eq ¯1 (⊃⊃sqlite3.⎕AT'create_aggregate')
+    ∇
+
+    ∇ Test_aggregate_reuses_freed_accumulator_slots;db;n;sh
+      ⍝ Slots are reused, so the table grows to the number of CONCURRENTLY
+      ⍝ live aggregates and no further. An implementation that appended one
+      ⍝ per instance grows it by five here, measured.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT g, aplsum(i) FROM t GROUP BY g'
+      {}sqlite3.table sh
+      sqlite3.finalize sh
+      n←≢sqlite3.agg_acc
+      T.Ok 'the table is not empty to begin with' (0<n)
+      sh←sqlite3.prepare_v2 db 'SELECT g, aplsum(i) FROM t GROUP BY g'
+      {}sqlite3.table sh
+      sqlite3.finalize sh
+      sqlite3.exec db 'SELECT aplsum(i) FROM t'
+      sqlite3.exec db 'SELECT aplsum(i) FROM t'
+      T.Eq n (≢sqlite3.agg_acc)
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_without_a_live_relay_is_refused;db;em;errmsg;rc
+      ⍝ The raw ⎕NA sqlite3_exec runs SQL with no trampoline on the stack.
+      ⍝ Calling the stored one anyway is a syserror — the interpreter dies
+      ⍝ and no test reports anything — so both aggregate dispatchers have to
+      ⍝ refuse instead. BOTH, because they are reached separately: the
+      ⍝ second query matches no rows, so xFinal is the only one called.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      (rc errmsg)←sqlite3.sqlite3_exec db 'SELECT aplsum(i) FROM t' 0 0 1
+      em←sqlite3.cstr errmsg
+      sqlite3.sqlite3_free errmsg
+      T.Eq sqlite3.SQLITE_ERROR rc
+      T.Ok 'the step refusal names the missing relay' (∨/'no live APL relay'⍷em)
+      (rc errmsg)←sqlite3.sqlite3_exec db 'SELECT aplsum(i) FROM t WHERE 0=1' 0 0 1
+      em←sqlite3.cstr errmsg
+      sqlite3.sqlite3_free errmsg
+      T.Eq sqlite3.SQLITE_ERROR rc
+      T.Ok 'the final refusal names the missing relay' (∨/'no live APL relay'⍷em)
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_aggregate_running_raw_sql_is_refused_not_fatal;db;sh
+      ⍝ An aggregate may run SQL of its own, but only through this
+      ⍝ binding's exec/step/busy_exec. Through the RAW ⎕NA bindings the
+      ⍝ innermost ⎕NA call carries no trampoline, and the stored dispatcher
+      ⍝ would resolve against it — a syserror, not an error, so the
+      ⍝ interpreter dies and no test reports anything.
+      ⍝
+      ⍝ BOTH dispatchers, from inside each in turn, because each clears the
+      ⍝ relay for the duration of its own APL callback. The scalar path has
+      ⍝ this test already and the aggregate path inherited the REASONING —
+      ⍝ that all three dispatchers share one body in C — which is a claim
+      ⍝ about shape standing where a test belongs.
+      db←Fixture
+      Conn←db
+      Seen←⍬
+      sqlite3.create_function db 'aplinner' 1 'Boom'
+      sqlite3.create_aggregate db 'aplrawstep' 1 'RawStep' 'Id'
+      sqlite3.create_aggregate db 'aplrawfinal' 1 'Sum' 'RawFinal'
+      sh←sqlite3.prepare_v2 db 'SELECT aplrawstep(i) FROM t'
+      T.Eq (1 1⍴0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq (5⍴⊂'refused') Seen
+      Seen←⍬
+      sh←sqlite3.prepare_v2 db 'SELECT aplrawfinal(i) FROM t'
+      T.Eq (1 1⍴1) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq (,⊂'refused') Seen
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+      Conn←0
+    ∇
+
+    ∇ Test_aggregate_may_drive_another_aggregate;db;sh
+      ⍝ Re-entrancy, which is what this whole issue is about: a step
+      ⍝ function — and, separately, a final function — running a statement
+      ⍝ of its own that drives a SECOND aggregate. Two aggregate instances
+      ⍝ are then live at once, one of them suspended mid-flight inside the
+      ⍝ other's callback.
+      ⍝
+      ⍝ Nothing else in the file or in the scalar suite reaches this: the
+      ⍝ nested tests there run inner statements containing no APL aggregate,
+      ⍝ so the inner call never claims a slot while an outer one holds one.
+      ⍝ udf_call's slot and accumulator index have to be per-INVOCATION —
+      ⍝ kept anywhere the two frames share, the outer's accumulator goes to
+      ⍝ the inner's slot, the outer aggregate answers SQL NULL, and two
+      ⍝ accumulators are stranded for good.
+      db←Fixture
+      Conn←db
+      sqlite3.create_aggregate db 'aplinnersum' 1 'Sum' 'Id'
+      sqlite3.create_aggregate db 'aplneststep' 1 'NestStep' 'Id'
+      sqlite3.create_aggregate db 'aplnestfinal' 1 'Sum' 'NestFinal'
+      sh←sqlite3.prepare_v2 db 'SELECT aplneststep(i) FROM t'
+      T.Eq (1 1⍴75) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sh←sqlite3.prepare_v2 db 'SELECT aplnestfinal(i) FROM t'
+      T.Eq (1 1⍴30) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+      Conn←0
+    ∇
+
+    ∇ Test_aggregate_may_run_sql_on_its_own_connection;db;sh
+      ⍝ Unlike a busy handler, a user function may use the connection that
+      ⍝ is running it — and the step function is the harder case, because it
+      ⍝ does so with an aggregate mid-flight on that same connection.
+      db←Fixture
+      Conn←db
+      sqlite3.create_aggregate db 'aplcount' 1 'CountRows' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplcount(i) FROM t WHERE i<3'
+      T.Eq (1 1⍴10) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+      ⍝ Cleared with the connection it names: a later test that reached
+      ⍝ CountRows through a stale handle would be a syserror, not a failure.
+      Conn←0
+    ∇
+
+    ⍝ ─── registration ────────────────────────────────────────────────────────
+
+    ∇ Test_create_aggregate_refuses_a_non_function;db;sh
+      ⍝ BOTH expressions are validated, and BEFORE any slot is claimed.
+      ⍝ Half-validating leaves a registration that fails on its first query
+      ⍝ instead of at the call that made it; claiming first overwrites a
+      ⍝ live registration on the way to refusing one — so a typo in a
+      ⍝ re-registration silently breaks a working aggregate after the caller
+      ⍝ has been told the registration failed. aplkeep is that control.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplkeep' 1 'Sum' 'Id'
+      T.Eq 8 ({sqlite3.create_aggregate db 'aplx' 1 'NoSuchAplFunction' 'Id'} T.En 0)
+      T.Eq 8 ({sqlite3.create_aggregate db 'aplx' 1 'Sum' 'NoSuchAplFunction'} T.En 0)
+      T.Eq 8 ({sqlite3.create_aggregate db 'aplx' 1 'Suffix' 'Id'} T.En 0)
+      T.Eq 8 ({sqlite3.create_aggregate db 'aplx' 1 'Sum' 'Suffix'} T.En 0)
+      T.Eq 8 ({sqlite3.create_aggregate db 'aplkeep' 1 'Sum' 'NoSuchAplFunction'} T.En 0)
+      T.Eq 8 ({sqlite3.create_aggregate db ('aplkeep',(⎕UCS 0),'x') 1 'Sum' 'Id'} T.En 0)
+      ⍝ The control comes first and says so: ~(⊂'aplx')∊⍬ is 1, so an
+      ⍝ empty registry would read as "nothing was wrongly registered"
+      ⍝ rather than as "nothing was checked".
+      T.Ok 'the registry is not empty to search' ((⊂'aplkeep')∊NamesOn db)
+      T.Ok 'no refused name was registered' (~(⊂'aplx')∊NamesOn db)
+      sh←sqlite3.prepare_v2 db 'SELECT aplkeep(i) FROM t'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_aggregate_names_the_failing_expression;db;en;msg
+      ⍝ Two guards, two messages, and the one for the final expression is
+      ⍝ reached only when the step expression is good — so a test that
+      ⍝ probes the step alone leaves half the diagnostic unpinned.
+      db←Fixture
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_aggregate db 'aplx' 1 'Sum' 'NoSuchFinalFn'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 8 en
+      T.Ok 'the message names the final expression' (∨/'NoSuchFinalFn'⍷msg)
+      T.Ok 'and says it was the final position' (∨/'final function'⍷msg)
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_aggregate db 'aplx' 1 'Suffix' 'Id'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 8 en
+      T.Ok 'the message names the step expression' (∨/'Suffix'⍷msg)
+      T.Ok 'the message says it is not a function' (∨/'not evaluate to a function'⍷msg)
+      ⍝ chkfn builds TWO messages and the position noun goes into both. This
+      ⍝ is the other one — and the one the same-string case reaches, which
+      ⍝ is what the noun exists for.
+      T.Ok 'and this branch says the position too' (∨/'step function'⍷msg)
+      ⍝ Both bad at once, which is the only probe that can see which guard
+      ⍝ runs first. Unpinned, the two chkfn calls swap without any test
+      ⍝ noticing — and the design's claim that the step is validated first
+      ⍝ becomes false while every other assertion here still holds.
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_aggregate db 'aplx' 1 'NoSuchStepFn' 'NoSuchFinalFn'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 8 en
+      T.Ok 'with both bad, the message names the step' (∨/'NoSuchStepFn'⍷msg)
+      T.Ok 'and not the final' (~∨/'NoSuchFinalFn'⍷msg)
+      ⍝ The position, not just the expression: an aggregate's two
+      ⍝ expressions may be the same string, and then the expression alone
+      ⍝ names nothing a caller can act on.
+      T.Ok 'and says it was the step position' (∨/'step function'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_aggregate_refused_by_sqlite3_keeps_the_live_one;db;sh
+      ⍝ The other cell of the sqlite3-refusal square: an EXISTING name.
+      ⍝ udf_slot returns that name's own slot, and sqlite3 refuses with
+      ⍝ SQLITE_BUSY when it would replace a function while a statement is
+      ⍝ active — so an implementation that writes the entry first and undoes
+      ⍝ it on failure destroys a registration sqlite3 is still dispatching
+      ⍝ to. The caller has been told only that the REGISTRATION failed; the
+      ⍝ aggregate they already had would be gone, and the next call to it a
+      ⍝ bare INDEX ERROR. The refused-NEW-name cell below cannot see this:
+      ⍝ there the slot was fresh, so undoing it is harmless.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplsum(i) FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 11 ({sqlite3.create_aggregate db 'aplsum' 1 'Watch' 'Id'} T.En 0)
+      sqlite3.finalize sh
+      T.Ok 'the live registration survives the refusal' ((⊂'aplsum')∊NamesOn db)
+      sh←sqlite3.prepare_v2 db 'SELECT aplsum(i) FROM t'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_aggregate_signals_a_refusal_from_sqlite3;db;sh
+      ⍝ A first-hand rc from sqlite3 is a fault, not data (coderules 3):
+      ⍝ nargs below ¯1 is SQLITE_MISUSE. The scalar path pins this already,
+      ⍝ and an unchecked rc here turns a registration that did not happen
+      ⍝ into a registry entry claiming it did.
+      ⍝
+      ⍝ The slot claimed for the refused registration has to be released
+      ⍝ too. Asserting ≢udf_reg would be vacuous — any blank slot an earlier
+      ⍝ test left absorbs the next registration — so the refused NAME is
+      ⍝ what is checked, with a live one beside it as the positive control.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplgood' 1 'Sum' 'Id'
+      T.Eq 11 ({sqlite3.create_aggregate db 'aplbad' ¯2 'Sum' 'Id'} T.En 0)
+      T.Ok 'the refused name holds no registry entry' (~(⊂'aplbad')∊NamesOn db)
+      T.Ok 'the live registration is untouched' ((⊂'aplgood')∊NamesOn db)
+      sh←sqlite3.prepare_v2 db 'SELECT aplgood(i) FROM t'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_aggregate_replaces_a_previous_registration;db;names;sh
+      ⍝ One registry entry per (connection, name, arity), whichever kind
+      ⍝ replaced which. sqlite3 keys its own registration the same way, so a
+      ⍝ registry that appended would leave the earlier slot occupied for the
+      ⍝ life of the connection while sqlite3 dispatched to the later one.
+      db←Fixture
+      sqlite3.create_function db 'aplf' 1 '{⌽⍕⊃⍵}'
+      sqlite3.create_aggregate db 'aplf' 1 'Sum' 'Id'
+      names←NamesOn db
+      T.Eq 1 (+/(⊂'aplf')≡¨names)
+      sh←sqlite3.prepare_v2 db 'SELECT aplf(i) FROM t'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.create_function db 'aplf' 1 '{⌽⍕⊃⍵}'
+      names←NamesOn db
+      T.Eq 1 (+/(⊂'aplf')≡¨names)
+      sh←sqlite3.prepare_v2 db 'SELECT aplf(123) FROM t WHERE i=1'
+      T.Eq (1 1⍴⊂'321') (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_delete_function_unregisters_an_aggregate;db;en;msg
+      ⍝ delete_function is the same C call with all three pointers NULL, so
+      ⍝ it takes an aggregate away exactly as it takes a scalar away — and
+      ⍝ blanks the registry slot, which is what stops the slot leaking.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sqlite3.create_aggregate db 'aplkeep' 1 'Sum' 'Id'
+      sqlite3.delete_function db 'aplsum' 1
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplsum(i) FROM t'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'sqlite3 reports the function is gone' (∨/'no such function: aplsum'⍷msg)
+      T.Ok 'its registry entry is gone' (~(⊂'aplsum')∊NamesOn db)
+      T.Ok 'the other registration survives' ((⊂'aplkeep')∊NamesOn db)
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_close_releases_aggregate_registrations;a;b;sh
+      ⍝ Aggregate entries are six-element like every other, so close has to
+      ⍝ reach them by the same test. b is the control: over-purging frees an
+      ⍝ index sqlite3 still holds as another connection's user data.
+      a←Fixture
+      b←Fixture
+      sqlite3.create_aggregate a 'aplsum' 1 'Sum' 'Id'
+      sqlite3.create_aggregate b 'aplsum' 1 'Sum' 'Id'
+      T.Ok 'registered before close' ((⊂'aplsum')∊NamesOn a)
+      sqlite3.close a
+      T.Ok 'no entry survives the close' (~(⊂'aplsum')∊NamesOn a)
+      sh←sqlite3.prepare_v2 b 'SELECT aplsum(i) FROM t'
+      T.Eq (1 1⍴15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close b
+    ∇
+
+    ∇ Test_aggregate_is_per_connection_and_per_arity;a;b;sh
+      ⍝ sqlite3's own key is (connection, name, arity) and the registry's
+      ⍝ has to match it: a key that ignores either leaves two live sqlite3
+      ⍝ registrations selecting one APL aggregate.
+      a←Fixture
+      b←Fixture
+      sqlite3.create_aggregate a 'aplf' 1 'Sum' 'Id'
+      sqlite3.create_aggregate a 'aplf' 2 '{⍺≡⎕NULL:99 ⋄ ⍺}' 'Id'
+      sqlite3.create_aggregate b 'aplf' 1 'Watch' 'Id'
+      sh←sqlite3.prepare_v2 a 'SELECT aplf(i), aplf(i,g) FROM t'
+      T.Eq (1 2⍴15 99) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 b 'SELECT aplf(i) FROM t'
+      T.Eq (1 1⍴5) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close a
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close b
+    ∇
+
+    ∇ Test_scalar_and_aggregate_coexist;db;sh
+      ⍝ Three dispatchers, one relay. A shim that let one overwrite another
+      ⍝ — or an APL side that handed sqlite3 the wrong address — answers
+      ⍝ this with a refusal or the wrong number, whichever registration was
+      ⍝ made last.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 '{⌽⍕⊃⍵}'
+      sqlite3.create_aggregate db 'aplsum' 1 'Sum' 'Id'
+      sh←sqlite3.prepare_v2 db 'SELECT aplrev(123), aplsum(i) FROM t'
+      T.Eq (1 2⍴'321' 15) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 0 (LiveAcc ⍬)
+      sqlite3.close db
+    ∇
+
+:EndNamespace

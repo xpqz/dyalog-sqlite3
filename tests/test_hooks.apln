@@ -1,0 +1,1894 @@
+:Namespace test_hooks
+⍝ Change notification: sqlite3 tells APL about row-level changes and about
+⍝ transaction boundaries, and for one of the three the APL answer decides
+⍝ whether the transaction happens at all.
+⍝
+⍝ The mechanism is the user-function shim's, with three more kinds on it.
+⍝ sqlite3_update_hook,
+⍝ sqlite3_commit_hook and sqlite3_rollback_hook each STORE a function pointer
+⍝ and call it during arbitrarily many later statements, which is exactly the
+⍝ shape ⎕NA's ∇ trampoline cannot take: it dies with the call that received
+⍝ it. So c/sqlite3apl.c registers three fixed dispatchers and each reads
+⍝ whichever relay is live — the relay that exec, step and busy_exec supply for
+⍝ the duration of their own call.
+⍝
+⍝ :memory: databases throughout (coderules 17). None of these hooks can cause
+⍝ a retry, so this file needs no runaway guard: the one in test_callback.apln
+⍝ exists because a busy handler answering "retry" against a lock nothing
+⍝ releases hangs the suite, and no hook here has that shape.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ⍝ What the hooks under test recorded. Cleared by Reset, never by a hook.
+    Upd←⍬
+    Com←⍬
+    Rbk←⍬
+    ⍝ A second connection some hooks write to, so that "ran SQL of its own"
+    ⍝ has an observable outside the hook's own namespace.
+    Other←0
+
+    ∇ Reset dummy
+      Upd←⍬ ⋄ Com←⍬ ⋄ Rbk←⍬
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db'CREATE TABLE t (a TEXT)'
+    ∇
+
+    ∇ Close db
+      ⍝ Best effort: close signals on a non-OK rc, and an unfinalized
+      ⍝ statement left by a failing assertion must not replace the diagnostic
+      ⍝ the test is actually reporting.
+      :If 0≠≢db
+          :Trap 0 ⋄ sqlite3.close db ⋄ :EndTrap
+      :EndIf
+    ∇
+
+    ∇ Rethrow err;dmx
+      ⍝ Re-raise what the body signalled, once the connections are closed. EN
+      ⍝ is carried across so an assertion failure stays ⎕EN 8 and a library
+      ⍝ fault stays 11, and the failing statement is folded into the message:
+      ⍝ the re-signal discards the stack that would otherwise locate it.
+      :If 0≠≢err
+          dmx←⊃err
+          (dmx.EM,' at ',1⊃dmx.DM)⎕SIGNAL dmx.EN
+      :EndIf
+    ∇
+
+    ∇ r←HookSlotsOn db;e
+      ⍝ How many hook_reg slots name this connection — at most one per kind.
+      ⍝ Counted by connection, never as ≢hook_reg: the registry is shared and
+      ⍝ order-dependent, so a blank slot an earlier test left absorbs the next
+      ⍝ registration and a length comparison is a vacuous assertion wearing a
+      ⍝ number.
+      ⍝
+      ⍝ A :For, not ¨: f¨⍬ applies f to the fill element, and 0⊃0 on that fill
+      ⍝ is an INDEX ERROR rather than a miss.
+      r←0
+      :For e :In sqlite3.hook_reg
+          :If 4=≢e
+              :If db≡0⊃e
+                  r+←1
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ r←HookSlotOf(db kind);e;i
+      ⍝ The registry slot holding this connection's hook of this kind, or ¯1.
+      ⍝ Read out of the registry rather than through sqlite3.hook_find, so
+      ⍝ these tests pin the observable and not an internal function's name or
+      ⍝ its not-found convention.
+      r←¯1
+      :For i :In ⍳≢sqlite3.hook_reg
+          e←i⊃sqlite3.hook_reg
+          :If 4=≢e
+              :If (db kind)≡2↑e
+                  r←i
+                  :Leave
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ r←Blanks
+      ⍝ The indices of the free slots, so a test can assert that a
+      ⍝ registration REUSED one rather than appending. A count would not: the
+      ⍝ registry is shared, so the number of blanks moves for reasons outside
+      ⍝ any one test.
+      r←(0=≢¨sqlite3.hook_reg)/⍳≢sqlite3.hook_reg
+    ∇
+
+    ∇ r←Vals db;sh
+      ⍝ Every value in t, in rowid order. The observable for "did the change
+      ⍝ land": a commit hook's veto is only interesting against the rows.
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t ORDER BY rowid'
+      r←,sqlite3.table sh
+      {}sqlite3.finalize sh
+    ∇
+
+    ∇ r←T2Vals db;sh
+      ⍝ t2's rows, for the cb_err/msg interaction test: whether a SECOND
+      ⍝ same-statement failure of a context-bearing kind actually aborted
+      ⍝ its own write, or landed with a NULL nothing refused.
+      sh←sqlite3.prepare_v2 db'SELECT b FROM t2'
+      r←,sqlite3.table sh
+      {}sqlite3.finalize sh
+    ∇
+
+    ⍝ ───────── the hooks under test ─────────
+    ⍝ Every one returns a value. Two of the three kinds discard it, but APL
+    ⍝ has no way to apply a function VALUE and discard a result it may not
+    ⍝ have, so the contract is that there is one. Written as tradfns for the
+    ⍝ same reason it matters: inside a dfn a result-less call is a VALUE ERROR
+    ⍝ in every form, which would make a hook body fail for a reason that has
+    ⍝ nothing to do with what is under test.
+
+    ∇ r←Record args
+      r←0
+      Upd,←⊂args
+    ∇
+
+    ∇ r←Record2 args
+      r←0
+      Upd,←⊂'second'
+    ∇
+
+    ∇ r←OnCommit db
+      r←0
+      Com,←db
+    ∇
+
+    ∇ r←OnCommit2 db
+      r←0
+      Com,←¯1
+    ∇
+
+    ∇ r←Veto db
+      ⍝ Non-zero: turn the commit into a rollback.
+      r←1
+      Com,←db
+    ∇
+
+    ∇ r←OnRoll db
+      r←0
+      Rbk,←db
+    ∇
+
+    ∇ r←OnRoll2 db
+      r←0
+      Rbk,←¯1
+    ∇
+
+    ∇ r←BoomUpd args
+      ⍝ Signals from inside the hook. r is never assigned: the undefined name
+      ⍝ is the error, and it must reach the caller rather than the process.
+      ⍝ Its own undefined name, distinct from its siblings', so a test with
+      ⍝ more than one of these live can tell which one's diagnostic arrived.
+      Upd,←⊂args
+      r←nosuchname_UPDATE
+    ∇
+
+    ∇ r←BoomCom db
+      Com,←db
+      r←nosuchname_COMMIT
+    ∇
+
+    ∇ r←BoomRoll db
+      Rbk,←db
+      r←nosuchname_ROLLBACK
+    ∇
+
+    ∇ r←BoomScalar args
+      ⍝ A scalar SQL function that always fails, distinct from the hooks'
+      ⍝ own undefined names so a test where both a hook and this fire can
+      ⍝ tell which diagnostic the caller actually got.
+      r←nosuchname_SCALAR
+    ∇
+
+    ⍝ An ordinary, succeeding aggregate, for the cb_kind test group: a
+    ⍝ fire-and-forget hook's earlier failure in the same call must not
+    ⍝ stop a LATER, unrelated aggregate from reporting its own real
+    ⍝ result.
+    ∇ r←acc SumStep x
+      :If acc≡⎕NULL
+          r←⊃x
+      :Else
+          r←acc+⊃x
+      :EndIf
+    ∇
+
+    ∇ r←SumFinal acc
+      r←acc
+    ∇
+
+    ∇ r←JunkCom db
+      ⍝ Answers something that is not a decision at all.
+      Com,←db
+      r←'nope'
+    ∇
+
+    ∇ r←ShapeUpd args
+      r←0
+      Upd,←⊂(⍴args)(≢args)(⍴1⊃args)(⍴2⊃args)
+    ∇
+
+    ∇ r←ShapeCom db
+      r←0
+      Com,←⊂(⍴db)(≡db)
+    ∇
+
+    ∇ r←ShapeRoll db
+      r←0
+      Rbk,←⊂(⍴db)(≡db)
+    ∇
+
+    ∇ r←Cross args
+      ⍝ Runs SQL of its own, on ANOTHER connection, through this binding's own
+      ⍝ entry points and including an APL user function — the nesting sqlite3
+      ⍝ permits, as against re-entering the connection that invoked the hook.
+      ⍝ DBL, not a sqlite3 built-in: a core scalar function is resolved inside
+      ⍝ sqlite3 and never reaches the relay, so it would prove nothing about
+      ⍝ the nested call having one.
+      r←0
+      Upd,←⊂args
+      sqlite3.exec Other'INSERT INTO log VALUES(DBL(21))'
+    ∇
+
+    ∇ r←Dbl args
+      r←2×⊃args
+    ∇
+
+    ⍝ A third connection, uncontended, carrying a user function the hooks
+    ⍝ below reach through the RAW ⎕NA binding, and the rc they got.
+    Probe←0
+    RawRc←¯1
+
+    ∇ r←RawCall
+      ⍝ SQL through the raw binding, which carries no ∇ of its own. With the
+      ⍝ relay left in place the user function resolves the STORED trampoline
+      ⍝ against this call, which is a syserror rather than an error — so a
+      ⍝ dispatcher that fails to clear it takes the interpreter down here.
+      r←⊃sqlite3.sqlite3_exec Probe'SELECT DBL(1)'0 0 1
+    ∇
+
+    ∇ r←RawUpd args
+      r←0
+      Upd,←⊂args
+      RawRc←RawCall
+    ∇
+
+    ∇ r←RawCom db
+      r←0
+      Com,←db
+      RawRc←RawCall
+    ∇
+
+    ∇ r←RawRoll db
+      r←0
+      Rbk,←db
+      RawRc←RawCall
+    ∇
+
+    ∇ r←JunkUpd args
+      ⍝ Answers something that is not a decision. For a fire-and-forget hook
+      ⍝ that is not an error: there is no decision to make.
+      r←'nope'
+      Upd,←⊂args
+    ∇
+
+    ∇ r←JunkRoll db
+      r←'nope'
+      Rbk,←db
+    ∇
+
+⍝ ───────────────────────── update_hook ─────────────────────────
+
+    ∇ Test_update_hook_reports_an_insert;db;err
+      ⍝ The round trip, and the whole payload in one assertion: a dispatcher
+      ⍝ that packs the two strings in the wrong order, or reads the rowid from
+      ⍝ the wrong word of the pack, cannot produce this.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO t VALUES(''x'')'
+          T.Eq(,⊂sqlite3.SQLITE_INSERT'main'(,'t')1)Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_reports_an_update;db;err
+      ⍝ SQLITE_UPDATE, and the rowid is the one AFTER the change — sqlite3
+      ⍝ documents that and a rowid-changing UPDATE is the only statement that
+      ⍝ can tell the two apart.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'INSERT INTO t(rowid,a) VALUES(50,''r'')'
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'UPDATE t SET rowid=77 WHERE rowid=50'
+          T.Eq(,⊂sqlite3.SQLITE_UPDATE'main'(,'t')77)Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_reports_a_delete;db;err
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'INSERT INTO t(rowid,a) VALUES(9,''d'')'
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'DELETE FROM t WHERE rowid=9'
+          T.Eq(,⊂sqlite3.SQLITE_DELETE'main'(,'t')9)Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_fires_once_per_row;db;err
+      ⍝ Per ROW, not per statement. A dispatcher that fires once and stops, or
+      ⍝ an entry point that consumes the registration on first use, gives one.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO t VALUES(''a''),(''b''),(''c'')'
+          T.Eq 3(≢Upd)
+          T.Eq(1 2 3)(3⊃¨Upd)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_fires_under_step;db;err;sh
+      ⍝ step supplies its own relay. An implementation that routes only exec
+      ⍝ leaves a prepared statement's changes unreported.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ sh←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sh←sqlite3.prepare_v2 db'INSERT INTO t VALUES(''s'')'
+          T.Eq sqlite3.SQLITE_DONE(sqlite3.step sh)
+          {}sqlite3.finalize sh
+          sh←⍬
+          T.Eq(,⊂sqlite3.SQLITE_INSERT'main'(,'t')1)Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_reports_a_negative_rowid;db;err
+      ⍝ A rowid is SIGNED. Read through peek_ptr instead of peek_i64 this
+      ⍝ comes back as a value near 2*64, which every positive-rowid test in
+      ⍝ this file passes over.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO t(rowid,a) VALUES(-5,''neg'')'
+          T.Eq(,⊂sqlite3.SQLITE_INSERT'main'(,'t')¯5)Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ r←RowidText(db a);sh
+      ⍝ The rowid sqlite3 stored for row a, as TEXT — sqlite3's own CAST, so
+      ⍝ nothing on the way to the assertion can be a float.
+      ⍝ Parenthesised: db'…',a would catenate to the two-item argument vector
+      ⍝ rather than to the SQL string.
+      sh←sqlite3.prepare_v2 db('SELECT CAST(rowid AS TEXT) FROM t WHERE a=''',(,a),'''')
+      r←⊃,sqlite3.table sh
+      {}sqlite3.finalize sh
+    ∇
+
+    ∇ r←Digits n;⎕PP
+      ⍝ A number as its full decimal digits, with APL's high minus mapped to
+      ⍝ SQL's so the two are comparable.
+      ⍝
+      ⍝ ⎕PP←34 rather than the default 10, and the comparison against text
+      ⍝ rather than against a number, because ≡ CANNOT tell an exact int64 from
+      ⍝ an F8 that lost it: a mixed DECF/F8 match collapses to the F8 at any
+      ⍝ ⎕CT, so (0+rowid)≡rowid is 1 and rowid≡<a wide APL literal> is 1 as
+      ⍝ well. Measured. Reading the expected value back through column_int64
+      ⍝ instead of writing a literal does not help, for the same reason.
+      ⍝ test_udf's above-2*53 test names the same trap on the way IN.
+      ⎕PP←34
+      r←⍕n
+      ((r='¯')/r)←'-'
+    ∇
+
+    ∇ Test_update_hook_reports_a_wide_rowid;db;err
+      ⍝ A rowid is a full signed 64-bit integer, and two separate defects can
+      ⍝ narrow it.
+      ⍝
+      ⍝ WIDTH: every other rowid in this file fits in eight bits, which leaves
+      ⍝ a SIGNED narrowing — the C parameter declared int, or the ⎕NA peek
+      ⍝ declared >I4[] — passing all of them: 77 stays 77 and ¯5 stays ¯5. 2*40
+      ⍝ and its negative are what separate them. coderules 9's whole subject is
+      ⍝ a ⎕NA width that is wrong and silent, and on the C side of the shim
+      ⍝ there is no prototype either: the dispatcher reaches sqlite3 through a
+      ⍝ cast, so -Wall -Wextra says nothing.
+      ⍝
+      ⍝ PRECISION: 2*62+1 is past 2*53, so an F8 anywhere on the path loses it.
+      ⍝ A power of two would not show that, and neither would ≡ — see Digits.
+      ⍝ Hence the comparison is against sqlite3's own CAST(rowid AS TEXT), and
+      ⍝ the last assertion states the digits outright so the instrument itself
+      ⍝ is pinned rather than trusted.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO t(rowid,a) VALUES(1099511627776,''w'')'
+          sqlite3.exec db'INSERT INTO t(rowid,a) VALUES(-1099511627776,''n'')'
+          sqlite3.exec db'INSERT INTO t(rowid,a) VALUES(4611686018427387905,''h'')'
+          T.Eq 3(≢Upd)
+          T.Eq(RowidText db'w')(Digits 3⊃0⊃Upd)
+          T.Eq(RowidText db'n')(Digits 3⊃1⊃Upd)
+          T.Eq(RowidText db'h')(Digits 3⊃2⊃Upd)
+          T.Eq'1099511627776'(RowidText db'w')
+          T.Eq'-1099511627776'(RowidText db'n')
+          T.Eq'4611686018427387905'(RowidText db'h')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_names_the_schema_it_changed;db;err
+      ⍝ The third callback argument is the SCHEMA, not always 'main'. A
+      ⍝ dispatcher that hard-codes it, or hands the table name twice, passes
+      ⍝ every main-schema test in this file.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'CREATE TEMP TABLE tmp (a TEXT)'
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO tmp VALUES(''x'')'
+          T.Eq(,⊂sqlite3.SQLITE_INSERT'temp' 'tmp'1)Upd
+          ⍝ The names cross as UTF-8 BYTES and reach APL through cstr. An
+          ⍝ ASCII-only fixture cannot tell a byte count from a character count,
+          ⍝ which is the defect this binding has already shipped once on the
+          ⍝ text path.
+          Reset ⍬
+          sqlite3.exec db'CREATE TABLE "⍳⎕≢" (a TEXT)'
+          sqlite3.exec db'INSERT INTO "⍳⎕≢" VALUES(''u'')'
+          T.Eq(,⊂sqlite3.SQLITE_INSERT'main' '⍳⎕≢'1)Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_reports_changes_made_by_a_trigger;db;err
+      ⍝ Rows a TRIGGER writes are row-level changes like any other, and the
+      ⍝ hook is told about them under the table the trigger wrote — which is
+      ⍝ the property an application invalidating a cache depends on.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'CREATE TABLE audit (a TEXT)'
+          sqlite3.exec db'CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO audit VALUES(NEW.a); END'
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO t VALUES(''trig'')'
+          T.Eq 2(≢Upd)
+          T.Eq((,'t')'audit')(2⊃¨Upd)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_argument_is_a_four_item_vector;db;err
+      ⍝ The shape, separately from the values: the argument's own rank and
+      ⍝ each item's. `ShapeUpd` records `⍴` only, so this pins rank and shape,
+      ⍝ not type — the schema and table being CHARACTER VECTORS is pinned by
+      ⍝ the value assertions in Test_update_hook_reports_an_insert and its
+      ⍝ siblings instead. ≢Upd is the positive control: nothing below is
+      ⍝ asserted about an observable that could have come out empty.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'ShapeUpd'
+          sqlite3.exec db'INSERT INTO t VALUES(''sh'')'
+          T.Eq 1(≢Upd)
+          T.Eq((,4)4(,4)(,1))(⊃Upd)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_error_reaches_the_caller_and_the_row_lands;db;dmx;db2;err
+      ⍝ Fire-and-forget has a consequence worth pinning: the C callback
+      ⍝ returns void, so nothing an update hook does can abort the statement.
+      ⍝ The row IS written and the caller is told about the APL fault
+      ⍝ afterwards — which is the opposite of what a commit hook's failure
+      ⍝ does, and the reason both are tested rather than assumed alike.
+      ⍝
+      ⍝ An unguarded relay would take the process with it, so a test that
+      ⍝ merely reports a failure is already evidence the relay caught it.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬
+      :Trap 0
+          sqlite3.update_hook db'BoomUpd'
+          :Trap 0
+              sqlite3.exec db'INSERT INTO t VALUES(''ubad'')'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the hook failure' (0≠≢dmx)
+          T.Eq 6(⊃dmx).EN
+          T.Ok 'message names the undefined name' (∨/'nosuchname'⍷(⊃dmx).Message)
+          T.Eq 1(≢Upd)
+          T.Eq(,⊂'ubad')(Vals db)
+          ⍝ The connection is still usable, which an escape into C would not
+          ⍝ have left behind.
+          sqlite3.delete_update_hook db
+          sqlite3.exec db'INSERT INTO t VALUES(''after'')'
+          T.Eq('ubad' 'after')(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_fails_on_every_row_of_a_multi_row_insert;db;dmx;err
+      ⍝ update_hook is fire-and-forget: sqlite3 gets nothing to report the
+      ⍝ hook's failure through (see udf_relay's guard on which kinds it
+      ⍝ reports to sqlite3 at all), so a hook that fails on every row does not
+      ⍝ stop any of them landing. The single-row sibling above cannot show
+      ⍝ that three failures still land as "one report", only that one does.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬
+      :Trap 0
+          sqlite3.update_hook db'BoomUpd'
+          :Trap 0
+              sqlite3.exec db'INSERT INTO t VALUES(''r1''),(''r2''),(''r3'')'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the hook failure' (0≠≢dmx)
+          T.Eq 6(⊃dmx).EN
+          T.Eq 3(≢Upd)
+          ⍝ All three rows landed: the hook cannot abort what it has no
+          ⍝ channel to abort.
+          T.Eq('r1' 'r2' 'r3')(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_skips_a_without_rowid_table;db;err
+      ⍝ sqlite3 documents this exclusion; a caller relying on the hook for
+      ⍝ cache invalidation has to know it. The rowid-table insert in the same
+      ⍝ test is the positive control: without it, Upd staying empty would say
+      ⍝ nothing about WITHOUT ROWID and everything about a broken fixture.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'CREATE TABLE wo (k TEXT PRIMARY KEY, v INT) WITHOUT ROWID'
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO wo VALUES(''k'',1)'
+          T.Eq ⍬ Upd
+          sqlite3.exec db'INSERT INTO t VALUES(''rowid'')'
+          T.Eq(,⊂sqlite3.SQLITE_INSERT'main'(,'t')1)Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_skips_the_truncate_optimisation;db;err
+      ⍝ DELETE with no WHERE takes sqlite3's truncate path, which reports no
+      ⍝ rows at all. The WHERE-qualified delete afterwards is the positive
+      ⍝ control for the empty observable above.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'INSERT INTO t VALUES(''d1''),(''d2'')'
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'DELETE FROM t'
+          T.Eq ⍬ Upd
+          T.Eq ⍬(Vals db)
+          sqlite3.exec db'INSERT INTO t VALUES(''d3'')'
+          Reset ⍬
+          sqlite3.exec db'DELETE FROM t WHERE a=''d3'''
+          T.Eq 1(≢Upd)
+          T.Eq sqlite3.SQLITE_DELETE(0⊃⊃Upd)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_resolves_the_expression_at_call_time;db;err
+      ⍝ The expression is resolved on EVERY invocation, as create_function's
+      ⍝ and busy_handler's are: an implementation that snapshots the function
+      ⍝ at registration keeps calling the old one.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          ⎕FX'r←Mutable args' 'r←0' 'Upd,←⊂''first'''
+          sqlite3.update_hook db'Mutable'
+          sqlite3.exec db'INSERT INTO t VALUES(''m1'')'
+          ⎕FX'r←Mutable args' 'r←0' 'Upd,←⊂''second'''
+          sqlite3.exec db'INSERT INTO t VALUES(''m2'')'
+          T.Eq('first' 'second')Upd
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      {}⎕EX'Mutable'
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_update_hook_may_run_sql_on_another_connection;db;err;sh
+      ⍝ sqlite3 forbids a hook touching the connection that invoked it and
+      ⍝ says nothing about any other. Through this binding's own exec, and
+      ⍝ with a SQL function in the statement, so the relay has to be live for
+      ⍝ the nested call too.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ Other←0 ⋄ sh←⍬
+      :Trap 0
+          Other←sqlite3.open ':memory:'
+          sqlite3.exec Other'CREATE TABLE log (x INT)'
+          sqlite3.create_function Other'DBL'1 'Dbl'
+          sqlite3.update_hook db'Cross'
+          sqlite3.exec db'INSERT INTO t VALUES(''cross'')'
+          T.Eq 1(≢Upd)
+          sh←sqlite3.prepare_v2 Other'SELECT x FROM log'
+          T.Eq(,42)(,sqlite3.table sh)
+          {}sqlite3.finalize sh
+          sh←⍬
+          sqlite3.delete_function Other'DBL'1
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Close Other
+      Other←0
+      Rethrow err
+    ∇
+
+⍝ ───────────────────────── commit_hook ─────────────────────────
+
+    ∇ Test_commit_hook_fires_before_an_explicit_commit;db;err
+      ⍝ Once per commit, and told which connection. The handle is the one
+      ⍝ piece of context sqlite3's own callback does not carry — pArg belongs
+      ⍝ to this binding — so a hook registered on several connections could
+      ⍝ not otherwise tell them apart.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''tx'')'
+          sqlite3.exec db'COMMIT'
+          T.Eq(,db)Com
+          T.Eq(,⊂'tx')(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_fires_for_an_autocommit_statement;db;err
+      ⍝ A bare INSERT is a transaction too. An implementation that only ever
+      ⍝ saw explicit COMMIT statements would leave the common case unreported.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.exec db'INSERT INTO t VALUES(''auto'')'
+          T.Eq(,db)Com
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_fires_under_step;db;err;sh
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ sh←⍬
+      :Trap 0
+          sqlite3.commit_hook db'OnCommit'
+          sh←sqlite3.prepare_v2 db'INSERT INTO t VALUES(''s'')'
+          T.Eq sqlite3.SQLITE_DONE(sqlite3.step sh)
+          {}sqlite3.finalize sh
+          sh←⍬
+          T.Eq(,db)Com
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_zero_allows_the_commit;db;err
+      ⍝ The other half of the decision, and the case a veto test alone cannot
+      ⍝ distinguish from a dispatcher that always vetoes.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.exec db'INSERT INTO t VALUES(''allowed'')'
+          T.Eq 1(≢Com)
+          T.Eq(,⊂'allowed')(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_veto_converts_the_commit_to_a_rollback;db;dmx;err
+      ⍝ The API's whole purpose, and the only relayed callback whose answer
+      ⍝ overrides an operation sqlite3 would otherwise have completed. A
+      ⍝ dispatcher that ignores the APL decision leaves the row in place with
+      ⍝ no error anywhere.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬
+      :Trap 0
+          sqlite3.commit_hook db'Veto'
+          :Trap 0
+              sqlite3.exec db'INSERT INTO t VALUES(''vetoed'')'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the veto' (0≠≢dmx)
+          T.Eq 11(⊃dmx).EN
+          T.Ok 'message names SQLITE_CONSTRAINT' (∨/'SQLITE_CONSTRAINT'⍷(⊃dmx).EM)
+          T.Eq 1(≢Com)
+          T.Eq ⍬(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_veto_fires_the_rollback_hook;db;err
+      ⍝ sqlite3 states that the rollback a vetoing commit hook causes is a
+      ⍝ rollback like any other. Both hooks on one connection, so this also
+      ⍝ pins that a commit hook firing does not clear or shadow the rollback
+      ⍝ hook's own registration.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.commit_hook db'Veto'
+          sqlite3.rollback_hook db'OnRoll'
+          :Trap 11 ⋄ sqlite3.exec db'INSERT INTO t VALUES(''v'')' ⋄ :EndTrap
+          T.Eq(,db)Com
+          T.Eq(,db)Rbk
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_error_vetoes_the_commit;db;dmx;err
+      ⍝ The shim's decision slot starts at VETO for this kind, the opposite of
+      ⍝ the busy handler's "give up", and this is the test that says why: a
+      ⍝ relay that traps an error writes nothing, so the initialiser is the
+      ⍝ answer sqlite3 gets. Initialised to 0 the transaction LANDS while the
+      ⍝ caller is being told its hook failed, which is the silent wrong answer
+      ⍝ the choice exists to prevent.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬
+      :Trap 0
+          sqlite3.commit_hook db'BoomCom'
+          sqlite3.rollback_hook db'OnRoll'
+          :Trap 0
+              sqlite3.exec db'INSERT INTO t VALUES(''boom'')'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the hook failure' (0≠≢dmx)
+          T.Eq 6(⊃dmx).EN
+          T.Ok 'message names the undefined name' (∨/'nosuchname'⍷(⊃dmx).Message)
+          T.Eq 1(≢Com)
+          ⍝ The veto, not merely the diagnostic: the row is gone and the
+          ⍝ rollback hook saw the rollback the veto caused.
+          T.Eq ⍬(Vals db)
+          T.Eq(,db)Rbk
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_result_must_be_a_number;db;dmx;err
+      ⍝ Coercion alone will not do — 0≠'n' is 1, so junk would silently mean
+      ⍝ "roll back". The message has to name the COMMIT HOOK: chkdecision is
+      ⍝ shared with the busy handler and a single hard-coded message would
+      ⍝ tell a caller to fix the wrong contract.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬
+      :Trap 0
+          sqlite3.commit_hook db'JunkCom'
+          :Trap 0
+              sqlite3.exec db'INSERT INTO t VALUES(''junk'')'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the bad decision' (0≠≢dmx)
+          T.Eq 8(⊃dmx).EN
+          ⍝ Both halves: the noun, and the contract. The prefix alone is also
+          ⍝ satisfied by this hook's own chkfn refusal at the same ⎕EN, so it
+          ⍝ does not separate "your answer is not a decision" from "your
+          ⍝ expression is not a function".
+          T.Eq'commit hook '(12↑(⊃dmx).EM)
+          T.Ok 'message states the commit contract' (∨/'roll back the transaction'⍷(⊃dmx).EM)
+          T.Eq 1(≢Com)
+          T.Eq ⍬(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_is_not_asked_for_a_read_only_transaction;db;err;sh
+      ⍝ sqlite3 starts no write transaction for a SELECT, so its COMMIT has
+      ⍝ nothing to commit and the hook is not consulted. The writing
+      ⍝ transaction afterwards is the positive control for the empty
+      ⍝ observable.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ sh←⍬
+      :Trap 0
+          sqlite3.exec db'INSERT INTO t VALUES(''ro'')'
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.exec db'BEGIN'
+          sh←sqlite3.prepare_v2 db'SELECT a FROM t'
+          T.Eq(,⊂'ro')(,sqlite3.table sh)
+          {}sqlite3.finalize sh
+          sh←⍬
+          sqlite3.exec db'COMMIT'
+          T.Eq ⍬ Com
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''wr'')'
+          sqlite3.exec db'COMMIT'
+          T.Eq(,db)Com
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_argument_is_a_scalar;db;err
+      ⍝ Its own assertion, because a relay handing the hook a one-element
+      ⍝ VECTOR is invisible to every test above: db≡⊃,vector is true of both.
+      ⍝ ≢Com is the positive control.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.commit_hook db'ShapeCom'
+          sqlite3.exec db'INSERT INTO t VALUES(''sc'')'
+          T.Eq 1(≢Com)
+          T.Eq(⍬ 0)(⊃Com)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+⍝ ──────────────────────── rollback_hook ────────────────────────
+
+    ∇ Test_rollback_hook_fires_on_an_explicit_rollback;db;err
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.rollback_hook db'OnRoll'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''gone'')'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq(,db)Rbk
+          T.Eq ⍬(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_rollback_hook_fires_on_an_implicit_rollback;db;err
+      ⍝ sqlite3's definition covers a rollback an error or constraint causes,
+      ⍝ not only a ROLLBACK statement. INSERT OR ROLLBACK on a UNIQUE conflict
+      ⍝ is the cheapest one to construct, and it discards a row the same
+      ⍝ transaction had already written — which is what the hook exists to
+      ⍝ tell an application about.
+      Reset ⍬
+      db←⍬ ⋄ err←⍬
+      :Trap 0
+          db←sqlite3.open ':memory:'
+          sqlite3.exec db'CREATE TABLE t (a TEXT UNIQUE)'
+          sqlite3.exec db'INSERT INTO t VALUES(''dup'')'
+          sqlite3.rollback_hook db'OnRoll'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''extra'')'
+          :Trap 11 ⋄ sqlite3.exec db'INSERT OR ROLLBACK INTO t VALUES(''dup'')' ⋄ :EndTrap
+          T.Eq(,db)Rbk
+          T.Eq(,⊂'dup')(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_rollback_hook_error_reaches_the_caller;db;dmx;err
+      ⍝ Fire-and-forget like the update hook: nothing it answers can change
+      ⍝ the rollback, which has already happened. The fault still has to reach
+      ⍝ the caller rather than the process.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬
+      :Trap 0
+          sqlite3.rollback_hook db'BoomRoll'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''x'')'
+          :Trap 0
+              sqlite3.exec db'ROLLBACK'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the hook failure' (0≠≢dmx)
+          T.Eq 6(⊃dmx).EN
+          T.Ok 'message names the undefined name' (∨/'nosuchname'⍷(⊃dmx).Message)
+          T.Eq 1(≢Rbk)
+          ⍝ The rollback happened regardless, and the connection is usable.
+          T.Eq ⍬(Vals db)
+          sqlite3.delete_rollback_hook db
+          sqlite3.exec db'INSERT INTO t VALUES(''after'')'
+          T.Eq(,⊂'after')(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_rollback_hook_argument_is_a_scalar;db;err
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.rollback_hook db'ShapeRoll'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq 1(≢Rbk)
+          T.Eq(⍬ 0)(⊃Rbk)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+⍝ ─────────── the registration path, shared by all three ───────────
+
+    ∇ Test_hooks_are_registered_independently;db;err
+      ⍝ Three hooks, one connection, three registry slots, and each fires for
+      ⍝ its own event only. This is the test that pins the kind-to-dispatcher
+      ⍝ pairing: hook_addr choosing the wrong one of three, or hook_api
+      ⍝ calling the wrong sqlite3 function, shows up here as the wrong
+      ⍝ recorder filling.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.rollback_hook db'OnRoll'
+          T.Eq 3(HookSlotsOn db)
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''i'')'
+          T.Eq 1(≢Upd)
+          T.Eq ⍬ Com
+          T.Eq ⍬ Rbk
+          sqlite3.exec db'ROLLBACK'
+          T.Eq 1(≢Upd)
+          T.Eq ⍬ Com
+          T.Eq(,db)Rbk
+          Reset ⍬
+          sqlite3.exec db'INSERT INTO t VALUES(''c'')'
+          T.Eq 1(≢Upd)
+          T.Eq(,db)Com
+          T.Eq ⍬ Rbk
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_replace_a_previous_registration;db;err
+      ⍝ sqlite3 holds one hook of each kind per connection, so re-registering
+      ⍝ replaces rather than adds — and the SECOND expression has to be the
+      ⍝ one dispatched to. A registry that appends unconditionally leaves the
+      ⍝ first entry live and grows a slot per call.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.rollback_hook db'OnRoll'
+          sqlite3.update_hook db'Record2'
+          sqlite3.commit_hook db'OnCommit2'
+          sqlite3.rollback_hook db'OnRoll2'
+          T.Eq 3(HookSlotsOn db)
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''r'')'
+          sqlite3.exec db'ROLLBACK'
+          sqlite3.exec db'INSERT INTO t VALUES(''c'')'
+          T.Eq('second' 'second')Upd
+          T.Eq(,¯1)Com
+          T.Eq(,¯1)Rbk
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_are_per_connection;a;b;err
+      ⍝ Independent slots, and each connection's hooks fire only for its own
+      ⍝ statements. A registry keyed on the kind alone would dispatch both
+      ⍝ connections' changes to whichever registered last.
+      Reset ⍬
+      a←⍬ ⋄ b←⍬ ⋄ err←⍬
+      :Trap 0
+          a←Fixture
+          b←Fixture
+          sqlite3.update_hook a'Record'
+          sqlite3.commit_hook a'OnCommit'
+          sqlite3.update_hook b'Record2'
+          sqlite3.commit_hook b'OnCommit2'
+          T.Eq 2(HookSlotsOn a)
+          T.Eq 2(HookSlotsOn b)
+          sqlite3.exec a'INSERT INTO t VALUES(''x'')'
+          T.Eq 1(≢Upd)
+          T.Eq(,sqlite3.SQLITE_INSERT)(0⊃¨Upd)
+          T.Eq(,a)Com
+          Reset ⍬
+          sqlite3.exec b'INSERT INTO t VALUES(''y'')'
+          T.Eq(,⊂'second')Upd
+          T.Eq(,¯1)Com
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close a
+      Close b
+      Rethrow err
+    ∇
+
+    ∇ Test_delete_hooks_unregister;a;b;err
+      ⍝ Each delete has to do BOTH halves: tell sqlite3 to stop asking, and
+      ⍝ blank the registry entry. One without the other leaves either a hook
+      ⍝ dispatching through an entry nothing owns or a registry claiming a
+      ⍝ registration sqlite3 has dropped.
+      ⍝
+      ⍝ The second connection keeps its own three registered throughout, so a
+      ⍝ delete that clears more than its own connection's is visible — and it
+      ⍝ is registered AFTER a, so its slots sit ABOVE the ones being deleted.
+      ⍝ That ordering is what makes the design's blank-never-REMOVE rule
+      ⍝ observable: removing a slot renumbers every slot above it, and sqlite3
+      ⍝ still holds b's old indices as its pArgs.
+      Reset ⍬
+      a←⍬ ⋄ b←⍬ ⋄ err←⍬
+      :Trap 0
+          a←Fixture
+          b←Fixture
+          sqlite3.update_hook a'Record'
+          sqlite3.commit_hook a'OnCommit'
+          sqlite3.rollback_hook a'OnRoll'
+          sqlite3.update_hook b'Record2'
+          sqlite3.commit_hook b'OnCommit2'
+          sqlite3.rollback_hook b'OnRoll2'
+          T.Ok 'b sits above a in the registry' ((HookSlotOf a sqlite3.UDF_UPDATE)<HookSlotOf b sqlite3.UDF_UPDATE)
+          ⍝ One kind at a time first. A delete keyed on the CONNECTION alone —
+          ⍝ which is the shape close's purge loop has, so the copy-paste
+          ⍝ outcome — takes all three and is invisible to any test that only
+          ⍝ ever has one kind live, or deletes all three at once.
+          sqlite3.delete_update_hook a
+          T.Eq 2(HookSlotsOn a)
+          Reset ⍬
+          sqlite3.exec a'BEGIN'
+          sqlite3.exec a'INSERT INTO t VALUES(''k1'')'
+          sqlite3.exec a'ROLLBACK'
+          T.Eq ⍬ Upd
+          T.Eq(,a)Rbk
+          Reset ⍬
+          sqlite3.exec a'INSERT INTO t VALUES(''k2'')'
+          T.Eq ⍬ Upd
+          T.Eq(,a)Com
+          sqlite3.delete_commit_hook a
+          T.Eq 1(HookSlotsOn a)
+          Reset ⍬
+          sqlite3.exec a'BEGIN'
+          sqlite3.exec a'ROLLBACK'
+          T.Eq ⍬ Com
+          T.Eq(,a)Rbk
+          sqlite3.delete_rollback_hook a
+          T.Eq 0(HookSlotsOn a)
+          T.Eq 3(HookSlotsOn b)
+          Reset ⍬
+          sqlite3.exec a'BEGIN'
+          sqlite3.exec a'INSERT INTO t VALUES(''q'')'
+          sqlite3.exec a'ROLLBACK'
+          sqlite3.exec a'INSERT INTO t VALUES(''q2'')'
+          T.Eq ⍬ Upd
+          T.Eq ⍬ Com
+          T.Eq ⍬ Rbk
+          ⍝ Positive control for the three empty observables above: b's hooks
+          ⍝ are registered on the same registry and still answer — all THREE
+          ⍝ kinds, so no empty observable above rests on the other two.
+          sqlite3.exec b'BEGIN'
+          sqlite3.exec b'INSERT INTO t VALUES(''b'')'
+          sqlite3.exec b'ROLLBACK'
+          T.Eq(,⊂'second')Upd
+          T.Eq(,¯1)Rbk
+          Reset ⍬
+          sqlite3.exec b'INSERT INTO t VALUES(''b2'')'
+          T.Eq(,⊂'second')Upd
+          T.Eq(,¯1)Com
+          ⍝ sqlite3's own idiom is a NULL callback, which is a no-op where
+          ⍝ nothing was registered — a delete turned into a refusal breaks
+          ⍝ every caller who unregisters unconditionally.
+          sqlite3.delete_update_hook a
+          sqlite3.delete_commit_hook a
+          sqlite3.delete_rollback_hook a
+          T.Eq 0(HookSlotsOn a)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close a
+      Close b
+      Rethrow err
+    ∇
+
+    ∇ Test_delete_hooks_blank_slot_zero;db;err
+      ⍝ Every other blanking test here puts other registrations around the one
+      ⍝ under test, to separate "blank this entry" from "blank hook_reg[0]".
+      ⍝ That leaves the guard's own boundary uncovered, and `:If slot>0` in
+      ⍝ its place is a silent wrong answer: the entry survives its delete and
+      ⍝ goes on claiming a registration sqlite3 no longer holds.
+      ⍝
+      ⍝ hook_slot takes the first free index, so one registration into a
+      ⍝ registry whose slots are all blank lands at 0. Asserted rather than
+      ⍝ assumed — a live registration leaked by an earlier test would
+      ⍝ otherwise make this test quietly cover slot 1 and pin nothing.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          T.Eq 0(HookSlotOf db sqlite3.UDF_UPDATE)
+          sqlite3.delete_update_hook db
+          T.Eq 0(HookSlotsOn db)
+          ⍝ The consequence, not only the bookkeeping.
+          sqlite3.exec db'INSERT INTO t VALUES(''z'')'
+          T.Eq ⍬ Upd
+          ⍝ Positive control for that empty observable: the same connection,
+          ⍝ the same statement, with the hook back.
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO t VALUES(''z2'')'
+          T.Eq 1(≢Upd)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_close_releases_hook_registrations;a;b;c;closed;err;freed;len
+      ⍝ malloc reuses addresses, so an entry outliving its connection is not
+      ⍝ untidiness: a later connection at the same address inherits a dead
+      ⍝ registration as a live one. The freed slots must also be reusable, and
+      ⍝ the sweep must take only the closed connection's.
+      ⍝
+      ⍝ THREE connections, with the one under test in the middle, because the
+      ⍝ design says a slot is BLANKED and never removed: removing renumbers
+      ⍝ every slot above it and silently re-points sqlite3's live
+      ⍝ registrations. With b last, removal would renumber nothing.
+      Reset ⍬
+      a←⍬ ⋄ b←⍬ ⋄ c←⍬ ⋄ closed←0 ⋄ err←⍬
+      :Trap 0
+          a←Fixture
+          b←Fixture
+          c←Fixture
+          sqlite3.update_hook a'Record'
+          sqlite3.update_hook b'Record2'
+          sqlite3.commit_hook b'OnCommit2'
+          sqlite3.rollback_hook b'OnRoll2'
+          sqlite3.update_hook c'Record'
+          sqlite3.commit_hook c'OnCommit'
+          T.Eq 3(HookSlotsOn b)
+          len←≢sqlite3.hook_reg
+          sqlite3.close b
+          closed←1
+          ⍝ b, not ⍬. The handle has to stay in hand for this assertion: read
+          ⍝ against an emptied variable it measures HookSlotsOn ⍬, which is 0
+          ⍝ for any registry at all and would pass against a close that purges
+          ⍝ nothing. The closed flag is what keeps the cleanup below safe.
+          T.Eq 0(HookSlotsOn b)
+          T.Eq 1(HookSlotsOn a)
+          T.Eq 2(HookSlotsOn c)
+          ⍝ c is above the freed slots, so a removal rather than a blanking
+          ⍝ leaves sqlite3 dispatching c's changes through an entry that now
+          ⍝ names someone else.
+          sqlite3.exec c'INSERT INTO t VALUES(''c'')'
+          T.Eq 1(≢Upd)
+          T.Eq(,c)Com
+          ⍝ The freed slots are REUSED, not merely free. Asserted as the slot
+          ⍝ landing in one of them AND the registry not growing — either alone
+          ⍝ holds for an implementation that appends into a registry some
+          ⍝ earlier test had already lengthened.
+          freed←Blanks
+          T.Ok 'there is a freed slot to reuse' (0≠≢freed)
+          sqlite3.commit_hook a'OnCommit'
+          T.Eq 2(HookSlotsOn a)
+          T.Ok 'the new registration reused a freed slot' ((HookSlotOf a sqlite3.UDF_COMMIT)∊freed)
+          T.Eq len(≢sqlite3.hook_reg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close a
+      :If ~closed ⋄ Close b ⋄ :EndIf
+      Close c
+      Rethrow err
+    ∇
+
+    ∇ Test_close_keeps_hook_registrations_when_it_fails;db;dmx;err;sh
+      ⍝ SQLITE_BUSY from close means the connection did NOT close, so its
+      ⍝ hooks are still sqlite3's. A purge placed before the signal throws
+      ⍝ them away and the next statement on a perfectly good connection
+      ⍝ reports nothing.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬ ⋄ sh←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.rollback_hook db'OnRoll'
+          sh←sqlite3.prepare_v2 db'SELECT a FROM t'
+          :Trap 0
+              sqlite3.close db
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'close refused an unfinalized statement' (0≠≢dmx)
+          T.Eq 11(⊃dmx).EN
+          T.Ok 'message names SQLITE_BUSY' (∨/'SQLITE_BUSY'⍷(⊃dmx).EM)
+          T.Eq 3(HookSlotsOn db)
+          ⍝ Still REACHED, not merely still recorded.
+          sqlite3.exec db'INSERT INTO t VALUES(''alive'')'
+          T.Eq 1(≢Upd)
+          T.Eq(,db)Com
+          {}sqlite3.finalize sh
+          sh←⍬
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_refuse_a_non_function;db;err;other
+      ⍝ Both chkfn branches, for each of the three kinds, each naming its own
+      ⍝ POSITION — the noun is what tells a caller which of three
+      ⍝ registrations to fix. And no slot may be claimed or filled by a
+      ⍝ refused registration.
+      Reset ⍬
+      db←⍬ ⋄ other←⍬ ⋄ err←⍬
+      :Trap 0
+          other←Fixture
+          db←Fixture
+          ⍝ A live registration elsewhere, so "the registry is untouched"
+          ⍝ below is about the refusal and not about an empty registry.
+          sqlite3.update_hook other'Record'
+          T.Eq 8({sqlite3.update_hook db'NoSuchName'}T.En 0)
+          T.Eq 8({sqlite3.commit_hook db'NoSuchName'}T.En 0)
+          T.Eq 8({sqlite3.rollback_hook db'NoSuchName'}T.En 0)
+          T.Eq 8({sqlite3.update_hook db'42'}T.En 0)
+          T.Eq 8({sqlite3.commit_hook db'42'}T.En 0)
+          T.Eq 8({sqlite3.rollback_hook db'42'}T.En 0)
+          ⍝ An empty expression is refused rather than read as "clear": a
+          ⍝ computed expression that came out empty must not silently
+          ⍝ unregister a working hook.
+          T.Eq 8({sqlite3.update_hook db''}T.En 0)
+          T.Eq 8({sqlite3.commit_hook db''}T.En 0)
+          T.Eq 8({sqlite3.rollback_hook db''}T.En 0)
+          T.Eq 0(HookSlotsOn db)
+          T.Eq 1(HookSlotsOn other)
+          Nouns db
+          ⍝ Not just the registry: sqlite3 itself must never have been told.
+          ⍝ A registration that reached sqlite3_update_hook etc. before the
+          ⍝ refusal, leaving the entry blank, is invisible to the registry
+          ⍝ checks above — sqlite3 would then hold a live dispatcher whose
+          ⍝ pArg names a slot nothing owns, and every later write on db
+          ⍝ dereferences it.
+          sqlite3.exec db'INSERT INTO t VALUES(''survived'')'
+          T.Eq ⍬ Upd
+          ⍝ The live registration elsewhere survived every refusal.
+          sqlite3.exec other'INSERT INTO t VALUES(''o'')'
+          T.Eq 1(≢Upd)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Close other
+      Rethrow err
+    ∇
+
+    ∇ Nouns db;dmx
+      ⍝ The three refusal nouns, checked out of line so the test above reads
+      ⍝ as one property per line. Each message must open with its own hook's
+      ⍝ name: hook_noun answering the same string for all three would leave a
+      ⍝ caller with three registrations and no idea which was refused.
+      dmx←Refused'sqlite3.update_hook db''42'''
+      T.Eq'update hook '(12↑dmx.EM)
+      dmx←Refused'sqlite3.commit_hook db''42'''
+      T.Eq'commit hook '(12↑dmx.EM)
+      dmx←Refused'sqlite3.rollback_hook db''42'''
+      T.Eq'rollback hook '(14↑dmx.EM)
+    ∇
+
+    ∇ r←Refused expr
+      ⍝ The ⎕DMX from an expression that must signal. Signalling is the
+      ⍝ point, so not signalling is itself a failure rather than an empty
+      ⍝ result the caller has to remember to check.
+      r←⍬
+      :Trap 0
+          ⍎expr
+      :Else
+          r←⎕DMX
+      :EndTrap
+      ('expected a refusal from ',expr)⎕SIGNAL 8/⍨0=≢r
+    ∇
+
+    ∇ Test_hooks_signal_on_a_bad_handle;db;err
+      ⍝ These three C functions return the PREVIOUS pArg, not a result code:
+      ⍝ sqlite3 has no channel to report a refusal through, so a registration
+      ⍝ on a handle it rejects is silently ignored and the caller's hook never
+      ⍝ fires. All six entry points refuse a NULL handle themselves, with the
+      ⍝ code the same mistake gets from busy_handler, and leave no registry
+      ⍝ entry behind.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq 11({sqlite3.update_hook 0'Record'}T.En 0)
+          T.Eq 11({sqlite3.commit_hook 0'OnCommit'}T.En 0)
+          T.Eq 11({sqlite3.rollback_hook 0'OnRoll'}T.En 0)
+          T.Eq 11({sqlite3.delete_update_hook 0}T.En 0)
+          T.Eq 11({sqlite3.delete_commit_hook 0}T.En 0)
+          T.Eq 11({sqlite3.delete_rollback_hook 0}T.En 0)
+          T.Ok 'message names SQLITE_MISUSE' (∨/'SQLITE_MISUSE'⍷(Refused'sqlite3.update_hook 0''Record''').EM)
+          T.Eq 0(HookSlotsOn 0)
+          ⍝ Positive control: HookSlotsOn is not answering 0 for everything.
+          sqlite3.update_hook db'Record'
+          T.Eq 1(HookSlotsOn db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_operator_expression_is_not_silently_wrong;db;err
+      ⍝ chkfn cannot refuse an operator: inside a scripted namespace ⎕NC reads
+      ⍝ 3 for a primitive operator and 4 only for a defined one. So the
+      ⍝ protection is where the expression is APPLIED — on its own line, with
+      ⍝ the argument already built. Written inline, an operator would take
+      ⍝ whatever stood beside it as its operand and answer something with no
+      ⍝ error at any layer, which is how the registered busy handler shipped
+      ⍝ once.
+      ⍝
+      ⍝ All three kinds, because each has its own application site.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'¨'
+          T.Eq 2({sqlite3.exec db'INSERT INTO t VALUES(''o1'')'}T.En 0)
+          sqlite3.delete_update_hook db
+          sqlite3.commit_hook db'¨'
+          T.Eq 2({sqlite3.exec db'INSERT INTO t VALUES(''o2'')'}T.En 0)
+          sqlite3.delete_commit_hook db
+          sqlite3.rollback_hook db'¨'
+          sqlite3.exec db'BEGIN'
+          T.Eq 2({sqlite3.exec db'ROLLBACK'}T.En 0)
+          sqlite3.delete_rollback_hook db
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_resolve_in_the_callers_namespace;db;err
+      ⍝ The expression is evaluated in ⊃⎕RSI — the namespace that CALLED the
+      ⍝ entry point — and that has to be read in the public entry point, not
+      ⍝ in the shared helper it delegates to: from there ⊃⎕RSI is #.sqlite3
+      ⍝ and every registration would resolve against the library instead.
+      ⍝
+      ⍝ Record and Upd are locals of THIS namespace and exist nowhere else, so
+      ⍝ an implementation that resolves anywhere but here cannot satisfy this;
+      ⍝ the refusal half names the namespace it tried.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.exec db'INSERT INTO t VALUES(''ns'')'
+          T.Eq 1(≢Upd)
+          T.Ok 'refusal names this namespace' (∨/(⍕⎕THIS)⍷(Refused'sqlite3.commit_hook db''NoSuchName''').EM)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+⍝ ───────────── the relay, and what it is shared with ─────────────
+
+    ∇ Test_hooks_without_a_live_relay_are_silent;db;err;rc
+      ⍝ A statement run through the RAW ⎕NA binding carries no trampoline, so
+      ⍝ the shim's dispatchers find no relay. A dispatcher that called the
+      ⍝ stored one anyway is a syserror, not an error — this test standing at
+      ⍝ all is part of what it asserts.
+      ⍝
+      ⍝ The refusal has to read as "no hook registered", and for the commit
+      ⍝ hook that means ALLOWING the commit: a registered veto that cannot be
+      ⍝ reached must not turn into silent data loss.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.commit_hook db'Veto'
+          sqlite3.rollback_hook db'OnRoll'
+          rc←⊃sqlite3.sqlite3_exec db'INSERT INTO t VALUES(''raw'')'0 0 1
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq ⍬ Upd
+          T.Eq ⍬ Com
+          T.Eq(,⊂'raw')(Vals db)
+          ⍝ Rbk needs a statement that actually rolls back, or asserting it
+          ⍝ empty says nothing: a successful autocommit INSERT causes no
+          ⍝ rollback whether the hook is reachable or not. sqlite3_exec runs
+          ⍝ every statement it is given, so one raw call can do the whole
+          ⍝ transaction.
+          rc←⊃sqlite3.sqlite3_exec db'BEGIN; INSERT INTO t VALUES(''gone''); ROLLBACK'0 0 1
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq ⍬ Rbk
+          T.Eq(,⊂'raw')(Vals db)
+          ⍝ Positive control for all three empty observables: the same hooks,
+          ⍝ the same connection, the same two statements, through the wrapper.
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.exec db'INSERT INTO t VALUES(''wrapped'')'
+          T.Eq 1(≢Upd)
+          T.Eq(,db)Com
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq(,db)Rbk
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_restore_the_user_function_relay;db;err;sh
+      ⍝ Each dispatcher clears the relay across its APL callback and restores
+      ⍝ it after. Clearing without restoring leaves the rest of the statement
+      ⍝ running with the relay dead, so a user function later in it is
+      ⍝ refused — with all three hooks registered there are three places to
+      ⍝ get that wrong.
+      Reset ⍬
+      db←⍬ ⋄ err←⍬ ⋄ sh←⍬
+      :Trap 0
+          db←sqlite3.open ':memory:'
+          sqlite3.exec db'CREATE TABLE t (a INT)'
+          sqlite3.create_function db'DBL'1 'Dbl'
+          sqlite3.update_hook db'Record'
+          sqlite3.commit_hook db'OnCommit'
+          sqlite3.rollback_hook db'OnRoll'
+          sqlite3.exec db'INSERT INTO t VALUES(DBL(21))'
+          T.Eq 1(≢Upd)
+          T.Eq(,db)Com
+          sh←sqlite3.prepare_v2 db'SELECT DBL(a) FROM t'
+          T.Eq(,84)(,sqlite3.table sh)
+          {}sqlite3.finalize sh
+          sh←⍬
+          ⍝ A rollback hook fires at the END of its statement, so nothing in
+          ⍝ that statement can need the relay afterwards — which leaves a
+          ⍝ rollback dispatcher that clears without restoring invisible. One
+          ⍝ exec running SEVERAL statements is what exposes it: sqlite3_exec
+          ⍝ carries on with the relay this call installed.
+          Reset ⍬
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'ROLLBACK; INSERT INTO t VALUES(DBL(5))'
+          T.Eq(,db)Rbk
+          T.Eq 1(≢Upd)
+          sh←sqlite3.prepare_v2 db'SELECT DBL(a) FROM t ORDER BY rowid'
+          T.Eq(84 20)(,sqlite3.table sh)
+          {}sqlite3.finalize sh
+          sh←⍬
+          sqlite3.delete_function db'DBL'1
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_raw_sql_is_refused_not_fatal;db;err
+      ⍝ Each dispatcher clears the relay across its APL callback, exactly as
+      ⍝ the user-function dispatchers and busy_relay do. Without it a hook
+      ⍝ that reaches a user function through a ⎕NA call carrying no ∇ of its
+      ⍝ own resolves the stored trampoline against THAT call, which is a
+      ⍝ syserror rather than an error — so this test fails by killing the
+      ⍝ interpreter, which is what the bug does to a caller.
+      ⍝
+      ⍝ RawRc is asserted, not just survival: a refusal that never reached
+      ⍝ sqlite3 would also leave the process standing. All three kinds,
+      ⍝ because each dispatcher clears for itself.
+      Reset ⍬
+      db←⍬ ⋄ err←⍬ ⋄ Probe←0
+      :Trap 0
+          Probe←sqlite3.open ':memory:'
+          sqlite3.create_function Probe'DBL'1 'Dbl'
+          db←Fixture
+          sqlite3.update_hook db'RawUpd'
+          RawRc←¯1
+          sqlite3.exec db'INSERT INTO t VALUES(''u'')'
+          T.Eq 1(≢Upd)
+          T.Eq sqlite3.SQLITE_ERROR RawRc
+          sqlite3.delete_update_hook db
+          sqlite3.commit_hook db'RawCom'
+          RawRc←¯1
+          sqlite3.exec db'INSERT INTO t VALUES(''c'')'
+          T.Eq 1(≢Com)
+          T.Eq sqlite3.SQLITE_ERROR RawRc
+          sqlite3.delete_commit_hook db
+          sqlite3.rollback_hook db'RawRoll'
+          RawRc←¯1
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq 1(≢Rbk)
+          T.Eq sqlite3.SQLITE_ERROR RawRc
+          sqlite3.delete_rollback_hook db
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Close Probe
+      Probe←0
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_failure_is_not_reported_through_its_slot;db;dmx;err;occ
+      ⍝ For the four relayed kinds with no sqlite3_context, 0⊃v is the
+      ⍝ registry SLOT — a small integer — so reporting the failure to sqlite3
+      ⍝ the way a user function's is reported writes through it. Slot 0 hides
+      ⍝ that: under ENABLE_API_ARMOR sqlite3_result_error returns harmlessly
+      ⍝ on a NULL context, and every other failing-hook test in this file
+      ⍝ registers into an empty registry and lands there.
+      ⍝
+      ⍝ occ's three registrations are the occupiers that push db's above 0,
+      ⍝ and they RECORD rather than merely answering: an inert occupier is
+      ⍝ silently substitutable for the connection under test.
+      Reset ⍬
+      db←⍬ ⋄ occ←⍬ ⋄ err←⍬
+      :Trap 0
+          occ←Fixture
+          sqlite3.update_hook occ'Record2'
+          sqlite3.commit_hook occ'OnCommit2'
+          sqlite3.rollback_hook occ'OnRoll2'
+          db←Fixture
+          sqlite3.update_hook db'BoomUpd'
+          sqlite3.commit_hook db'BoomCom'
+          sqlite3.rollback_hook db'BoomRoll'
+          T.Ok 'the update hook under test is above slot 0' (0<HookSlotOf db sqlite3.UDF_UPDATE)
+          T.Ok 'the commit hook under test is above slot 0' (0<HookSlotOf db sqlite3.UDF_COMMIT)
+          T.Ok 'the rollback hook under test is above slot 0' (0<HookSlotOf db sqlite3.UDF_ROLLBACK)
+          ⍝ Three hooks fail in one statement. udf_relay's cb_err write is
+          ⍝ unconditional, so without a guard the LAST failure to run wins —
+          ⍝ contradicting udf_call's own UDF_FINAL branch, which already
+          ⍝ treats a parked cb_err as first-wins (see its own comment). Fixed
+          ⍝ to match: the FIRST failure — the update hook's, since it runs
+          ⍝ before the commit sqlite3 is about to attempt — is the one whose
+          ⍝ ⎕EN and message reach the caller. The commit hook's own failure
+          ⍝ still vetoes the commit and the rollback hook still fires on the
+          ⍝ rollback that veto causes; only the reported diagnostic is pinned
+          ⍝ to the first. Three DISTINCT undefined names are what let this
+          ⍝ test tell first from last at all.
+          dmx←⍬
+          :Trap 0
+              sqlite3.exec db'INSERT INTO t VALUES(''x'')'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported a hook failure' (0≠≢dmx)
+          T.Eq 6(⊃dmx).EN
+          T.Ok 'the FIRST failure (update) reaches the caller' (∨/'nosuchname_UPDATE'⍷(⊃dmx).Message)
+          T.Ok 'not the commit hook''s own failure' (~∨/'nosuchname_COMMIT'⍷(⊃dmx).Message)
+          T.Ok 'not the rollback hook''s own failure' (~∨/'nosuchname_ROLLBACK'⍷(⊃dmx).Message)
+          ⍝ Each recorder holds exactly the failing hook's own record and not
+          ⍝ occ's — a count alone could not tell "db's fired" from "occ's
+          ⍝ fired instead", which is the wrong-slot outcome this pins.
+          T.Eq(,⊂sqlite3.SQLITE_INSERT'main'(,'t')1)Upd
+          T.Eq(,db)Com
+          T.Eq(,db)Rbk
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Close occ
+      Rethrow err
+    ∇
+
+    ∇ Test_fire_and_forget_hooks_ignore_their_result;db;err
+      ⍝ Only the commit hook's answer is a decision. An update or rollback
+      ⍝ hook's result is DISCARDED — its C callback returns void, so there is
+      ⍝ nothing for the result to mean — and it must not be put through
+      ⍝ chkdecision, which would refuse a hook that answered a string for a
+      ⍝ contract it is not party to.
+      ⍝
+      ⍝ This is also what separates a rollback hook dispatched as itself from
+      ⍝ one dispatched down the commit hook's branch: both record, and only
+      ⍝ one validates.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'JunkUpd'
+          sqlite3.exec db'INSERT INTO t VALUES(''jj'')'
+          T.Eq 1(≢Upd)
+          T.Eq(,⊂'jj')(Vals db)
+          sqlite3.rollback_hook db'JunkRoll'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq 1(≢Rbk)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_hooks_fire_during_busy_exec;calls;db;err;rc
+      ⍝ busy_exec supplies the relay for its own call like exec and step, so a
+      ⍝ statement run through it reports its changes and asks about its
+      ⍝ commit. No contention is needed to show that, and none is used: the
+      ⍝ property under test is the relay, not the busy handler.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          sqlite3.commit_hook db'OnCommit'
+          (rc calls)←({0}sqlite3.busy_exec)db'INSERT INTO t VALUES(''be'')'
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq 0 calls
+          T.Eq 1(≢Upd)
+          T.Eq(,db)Com
+          ⍝ And the registrations are untouched by busy_exec's own
+          ⍝ registration dance, which is about the busy handler alone.
+          T.Eq 2(HookSlotsOn db)
+          Reset ⍬
+          sqlite3.exec db'INSERT INTO t VALUES(''after'')'
+          T.Eq 1(≢Upd)
+          T.Eq(,db)Com
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_commit_hook_is_not_asked_when_a_statement_is_reset;db;err;sh
+      ⍝ A limitation, pinned so that it is a known one. An abandoned write
+      ⍝ statement's commit completes inside sqlite3_reset or sqlite3_finalize,
+      ⍝ and neither routes through the shim — so no relay is live, the
+      ⍝ dispatcher takes its no-relay refusal, and the commit is ALLOWED
+      ⍝ without the hook being consulted. Measured with an instrumented shim:
+      ⍝ sqlite3 does invoke the dispatcher there; it is the relay that is
+      ⍝ absent, not the call.
+      ⍝
+      ⍝ The rows are the positive control — the changes really did land, so
+      ⍝ Com staying empty is about the hook and not about a statement that
+      ⍝ did nothing.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ sh←⍬
+      :Trap 0
+          sqlite3.exec db'INSERT INTO t VALUES(''p1''),(''p2''),(''p3'')'
+          sqlite3.update_hook db'Record'
+          sqlite3.commit_hook db'Veto'
+          sh←sqlite3.prepare_v2 db'DELETE FROM t RETURNING a'
+          T.Eq sqlite3.SQLITE_ROW(sqlite3.step sh)
+          ⍝ The update hook DID fire, from inside step, for all three rows:
+          ⍝ the relay is live there.
+          T.Eq 3(≢Upd)
+          {}sqlite3.reset sh
+          {}sqlite3.finalize sh
+          sh←⍬
+          T.Eq ⍬ Com
+          T.Eq ⍬(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_rollback_hook_is_not_asked_when_the_connection_closes;db;err
+      ⍝ The same limitation on the other hook, and sqlite3's documentation
+      ⍝ says the callback is not invoked here at all. Measured with an
+      ⍝ instrumented shim, that is not what this build does: sqlite3 DOES
+      ⍝ invoke the dispatcher from inside sqlite3_close, and what stops the
+      ⍝ APL hook is the missing relay. Pinned as the observable either way.
+      ⍝
+      ⍝ The second connection is the positive control: its rollback hook is
+      ⍝ registered on the same registry and does fire.
+      Reset ⍬
+      db←⍬ ⋄ err←⍬
+      :Trap 0
+          db←Fixture
+          sqlite3.rollback_hook db'OnRoll'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES(''open'')'
+          sqlite3.close db
+          db←⍬
+          T.Eq ⍬ Rbk
+          db←Fixture
+          sqlite3.rollback_hook db'OnRoll'
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq(,db)Rbk
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_second_same_statement_failure_still_reaches_sqlite3;db;dmx;err
+      ⍝ udf_relay's cb_err is guarded to first-wins across the whole
+      ⍝ call. msg, this invocation's OWN report, must not be guarded
+      ⍝ the same way, or a second same-statement failure of a
+      ⍝ context-bearing kind never reaches sqlite3_result_error at all.
+      ⍝
+      ⍝ First failure: an update hook, fire-and-forget, no context, does
+      ⍝ not abort its statement, and parks cb_err. Second failure, in
+      ⍝ the SAME exec call: a scalar UDF used to compute a value being
+      ⍝ inserted into t2. The caller sees the FIRST failure's message
+      ⍝ either way (first-wins is correct and this test does not
+      ⍝ challenge it). What it challenges is whether the SECOND
+      ⍝ failure's own context was told. If not, sqlite3 reads an unset
+      ⍝ result as NULL and the row lands. If so, the INSERT computing
+      ⍝ it fails and t2 gets nothing.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬
+      :Trap 0
+          sqlite3.exec db'CREATE TABLE t2 (b INT)'
+          sqlite3.create_function db'BOOMSCALAR'1 'BoomScalar'
+          sqlite3.update_hook db'BoomUpd'
+          :Trap 0
+              sqlite3.exec db'INSERT INTO t VALUES(''trigger''); INSERT INTO t2 VALUES(BOOMSCALAR(1))'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported a failure' (0≠≢dmx)
+          ⍝ First-wins: the update hook's diagnostic, not the UDF's.
+          T.Ok 'message names the update hook''s undefined name' (∨/'nosuchname_UPDATE'⍷(⊃dmx).Message)
+          T.Eq ⍬(T2Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_aggregate_after_a_failed_update_hook_still_reports_its_result;db;dmx;err;sh;vals
+      ⍝ udf_call's UDF_FINAL branch skips writing a result whenever
+      ⍝ cb_err is parked, on the premise that a parked error means THIS
+      ⍝ statement is unwinding. That premise fails for update_hook: it
+      ⍝ is fire-and-forget and does not stop anything, so a LATER,
+      ⍝ unrelated aggregate in the same exec call is still live and
+      ⍝ must still report its own real value, not silently write
+      ⍝ nothing (which sqlite3 reads as NULL).
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬ ⋄ sh←⍬
+      :Trap 0
+          sqlite3.exec db 'CREATE TABLE nums (n INT)'
+          sqlite3.exec db 'CREATE TABLE agg (v)'
+          sqlite3.exec db 'INSERT INTO nums VALUES(9)'
+          sqlite3.create_aggregate db 'aplsum' 1 'SumStep' 'SumFinal'
+          sqlite3.update_hook db 'BoomUpd'
+          :Trap 0
+              sqlite3.exec db 'INSERT INTO nums VALUES(4); INSERT INTO agg SELECT aplsum(n) FROM nums'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the hook failure' (0≠≢dmx)
+          T.Ok 'message names the update hook''s undefined name' (∨/'nosuchname_UPDATE'⍷(⊃dmx).Message)
+          sh←sqlite3.prepare_v2 db 'SELECT v FROM agg'
+          vals←,sqlite3.table sh
+          {}sqlite3.finalize sh
+          sh←⍬
+          T.Eq(,13)vals
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+    ∇ Test_aggregate_after_a_failed_rollback_hook_still_reports_its_result;db;dmx;err;sh;vals
+      ⍝ The same guard, the other fire-and-forget kind: rollback_hook
+      ⍝ parks cb_err but does not stop the connection being used
+      ⍝ afterwards, so a later aggregate in the same exec call is still
+      ⍝ live.
+      Reset ⍬
+      db←Fixture ⋄ err←⍬ ⋄ dmx←⍬ ⋄ sh←⍬
+      :Trap 0
+          sqlite3.exec db 'CREATE TABLE nums (n INT)'
+          sqlite3.exec db 'CREATE TABLE agg (v)'
+          sqlite3.exec db 'INSERT INTO nums VALUES(7)'
+          sqlite3.create_aggregate db 'aplsum' 1 'SumStep' 'SumFinal'
+          sqlite3.rollback_hook db 'BoomRoll'
+          :Trap 0
+              sqlite3.exec db 'BEGIN; INSERT INTO nums VALUES(99); ROLLBACK; INSERT INTO agg SELECT aplsum(n) FROM nums'
+          :Else
+              dmx←,⊂⎕DMX
+          :EndTrap
+          T.Ok 'exec reported the hook failure' (0≠≢dmx)
+          T.Ok 'message names the rollback hook''s undefined name' (∨/'nosuchname_ROLLBACK'⍷(⊃dmx).Message)
+          sh←sqlite3.prepare_v2 db 'SELECT v FROM agg'
+          vals←,sqlite3.table sh
+          {}sqlite3.finalize sh
+          sh←⍬
+          ⍝ The rollback undid the 99, so the surviving row is only 7.
+          T.Eq(,7)vals
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      :If 0≠≢sh ⋄ :Trap 0 ⋄ {}sqlite3.finalize sh ⋄ :EndTrap ⋄ :EndIf
+      Close db
+      Rethrow err
+    ∇
+
+:EndNamespace

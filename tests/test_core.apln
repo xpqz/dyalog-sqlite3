@@ -516,7 +516,7 @@
     ⍝ ─── the result contract ─────────────────────────────────────────────────
     ⍝
     ⍝ Every APL-defined function in the library belongs to exactly one of the
-    ⍝ four sets below, and Test_wrapper_result_contract_is_complete checks
+    ⍝ five sets below, and Test_wrapper_result_contract_is_complete checks
     ⍝ that the partition still covers the library. The sets are functions
     ⍝ rather than literals inside one test so that the completeness check and
     ⍝ the two ⎕AT checks cannot disagree about what the library contains.
@@ -526,7 +526,7 @@
 
     ∇ r←NiladicValue
       ⍝ Result IS the requested value, no argument.
-      r←'libversion' 'libversion_number' 'sourceid' 'threadsafe'
+      r←'libversion' 'libversion_number' 'sourceid' 'threadsafe' 'agg_slot'
     ∇
 
     ∇ r←MonadicValue
@@ -537,7 +537,14 @@
       r,←'column_count' 'data_count' 'stmt_readonly' 'column_text' 'column_int' 'column_int64' 'column_bytes' 'column_double' 'column_blob' 'column_name' 'column_decltype' 'column_type'
       r,←'last_insert_rowid' 'changes' 'total_changes' 'limit'
       r,←'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index'
-      r,←'rcsym' 'sqlmsg' 'cstr' 'isblob' 'isbytes' 'istext' 'dylibext' 'nonfinite'
+      r,←'rcsym' 'sqlmsg' 'cstr' 'isblob' 'isbytes' 'istext' 'dylibext' 'nonfinite' 'valclass'
+      r,←'busy_find' 'busy_slot' 'hook_noun' 'hook_addr' 'hook_find' 'hook_slot'
+      r,←'udf_find' 'udf_slot' 'udf_args' 'udf_value' 'agg_ctx' 'agg_find'
+    ∇
+
+    ∇ r←DyadicValue
+      ⍝ Result IS the requested value, two arguments.
+      r←'chkdecision' 'hook_api'
     ∇
 
     ∇ r←ShyStatus
@@ -546,11 +553,14 @@
       ⍝ NOT here: its rc is first-hand information (ROW, DONE, or a real
       ⍝ error) and shying it would silence the only report of a failed step.
       r←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings' 'busy_timeout' 'extended_result_codes'
+      r,←'busy_handler' 'delete_busy_handler' 'create_function' 'create_aggregate' 'delete_function'
     ∇
 
     ∇ r←NoResult
       ⍝ Nothing to return: these check and discard, or signal, or declare.
-      r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx'
+      r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx' 'chkdb' 'chkfn'
+      r,←'update_hook' 'commit_hook' 'rollback_hook' 'delete_update_hook' 'delete_commit_hook' 'delete_rollback_hook'
+      r,←'hook_register' 'hook_unregister' 'hook_call' 'busy_relay' 'busy_call' 'udf_relay' 'udf_call' 'udf_result'
     ∇
 
     ∇ r←Join names
@@ -569,7 +579,7 @@
       ⍝ and a train 3.3, and either would otherwise slip past undeclared.
       defined←{⍵/⍨3.6≠sqlite3.⎕NC ⍵}{⍵~' '}¨↓sqlite3.⎕NL 3
       T.Ok 'the library defines APL functions at all' (0≠≢defined)
-      covered←NiladicValue,MonadicValue,ShyStatus,NoResult
+      covered←NiladicValue,MonadicValue,DyadicValue,ShyStatus,NoResult
       missing←defined~covered
       extra←covered~defined
       :If 0≠≢missing
@@ -587,13 +597,17 @@
     ∇
 
     ∇ Test_value_wrappers_are_not_shy;fn
-      ⍝ Split by valence, since ⎕AT's second element is it: the four library
-      ⍝ metadata calls take no argument, everything else takes one.
+      ⍝ Split by valence, since ⎕AT's second element is it: the library
+      ⍝ metadata calls and agg_slot take no argument, two helpers take two,
+      ⍝ everything else takes one.
       :for fn :in NiladicValue
           T.Eq (fn (1 0 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
       :for fn :in MonadicValue
           T.Eq (fn (1 1 0)) (fn (⊃sqlite3.⎕AT fn))
+      :endfor
+      :for fn :in DyadicValue
+          T.Eq (fn (1 2 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
     ∇
 
@@ -1052,6 +1066,21 @@
     ∇ Test_exec_signals_on_bad_sql;db
       db←sqlite3.open ':memory:'
       T.Eq 11 ({sqlite3.exec db 'THIS IS NOT SQL'} T.En 0)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_exec_localises_its_error_message;db
+      ⍝ coderules 7. exec's msg was an accidental global: a failed exec left
+      ⍝ sqlite3.msg holding sqlite3's error text, invisible until it
+      ⍝ collided with something. The positive control comes first, because
+      ⍝ "the name does not exist" is also what a test that never ran the
+      ⍝ failing statement reports.
+      db←sqlite3.open ':memory:'
+      ⍝ T.Ok, not T.Eq: ⎕NC of a simple character vector answers with a
+      ⍝ shape T.Eq's ≡ would compare and Brief would print identically.
+      T.Ok 'msg is not a global to begin with' (0=sqlite3.⎕NC'msg')
+      T.Eq 11 ({sqlite3.exec db 'THIS IS NOT SQL'} T.En 0)
+      T.Ok 'a failed exec did not leave one' (0=sqlite3.⎕NC'msg')
       sqlite3.close db
     ∇
 

@@ -1,0 +1,1164 @@
+:Namespace test_udf
+⍝ User-defined SQL functions: APL code called from inside SQL.
+⍝
+⍝ The mechanism, and why it is shaped like this. sqlite3_create_function
+⍝ STORES a function pointer and calls it during arbitrarily many later,
+⍝ unrelated statements. ⎕NA's callback type ∇ hands C a trampoline that is
+⍝ live only for the duration of the ⎕NA call that received it — calling it
+⍝ afterwards is a syserror. The two cannot meet directly, and unlike
+⍝ busy_exec there is no single call to wrap them both in.
+⍝
+⍝ So c/sqlite3apl.c registers a fixed dispatcher once, and every entry point
+⍝ here that can execute SQL — exec, step, busy_exec — hands the shim a fresh
+⍝ trampoline that stays live for its own call. A function invoked with no
+⍝ such call on the stack is refused by sqlite3, not crashed into.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Suffix←'!'
+    Seen←⍬
+
+    ∇ r←BlankSlots dummy
+      ⍝ How many registry slots are free. ≢¨ over an empty registry applies
+      ⍝ to the fill element, which is harmless here — ≢0 is 1.
+      r←+/0=≢¨sqlite3.udf_reg
+    ∇
+
+    ∇ r←NamesOn db;e
+      ⍝ The function names the registry holds for one connection. A :For,
+      ⍝ not ¨: f¨⍬ applies f to the fill element, and 1⊃0 on that fill is
+      ⍝ an INDEX ERROR rather than a 0.
+      r←⍬
+      :For e :In sqlite3.udf_reg
+          :If 6=≢e
+              :If db≡0⊃e
+                  r,←⊂1⊃e
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, r REAL, s TEXT, b BLOB, n INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (7, 2.5, ''abc'', x''0102'', NULL)'
+    ∇
+
+    ∇ r←Rev args
+      ⍝ The workhorse: reverses its one text argument.
+      r←⌽⊃args
+    ∇
+
+    ∇ r←Decorate args
+      ⍝ Reads Suffix, a global of THIS namespace, so an implementation that
+      ⍝ runs the function anywhere else cannot satisfy it.
+      r←(⊃args),Suffix
+    ∇
+
+    ∇ r←Watch args
+      ⍝ Records the exact argument array it was handed.
+      Seen,←⊂args
+      r←0
+    ∇
+
+    ∇ r←Explode args
+      Seen,←⊂args
+      'user function exploded'⎕SIGNAL 11
+    ∇
+
+    ∇ r←Undefined args
+      r←no_such_name_at_all
+    ∇
+
+    ∇ r←Matrix args
+      r←2 2⍴1 2 3 4
+    ∇
+
+    ∇ r←Echo args
+      r←⊃args
+    ∇
+
+    ⍝ ─── the round trip ──────────────────────────────────────────────────────
+
+    ∇ Test_udf_is_called_from_sql;db;sh
+      ⍝ The load-bearing test: SQL calls APL and gets APL's answer back.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      sh←sqlite3.prepare_v2 db 'SELECT aplrev(''hello'')'
+      T.Eq (1 1⍴⊂'olleh') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_operator_expression_is_not_silently_wrong;db;en
+      ⍝ chkfn cannot refuse an operator: inside a tradfn in a namespace
+      ⍝ script ⎕NC reads 3 for a primitive operator such as ¨, the same as
+      ⍝ for a function. What must not follow is a wrong ANSWER. Written as
+      ⍝ one expression, ctx udf_result fn args binds fn to udf_result as
+      ⍝ its OPERAND when fn is an operator, and ¨ then returns its argument
+      ⍝ unchanged with no error at any layer. Applying fn on its own line
+      ⍝ makes it a fault at the call site instead.
+      db←Fixture
+      sqlite3.create_function db 'apleach' 1 '¨'
+      en←0
+      :Trap 0
+          sqlite3.exec db 'SELECT apleach(''ab'')'
+      :Else
+          en←⎕EN
+      :EndTrap
+      T.Eq 2 en
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_outlives_the_registering_call;db;sh
+      ⍝ THE property the whole design turns on. ⎕NA's trampoline dies with the
+      ⍝ call that received it, so an implementation that only worked inside
+      ⍝ the registering call would pass nothing here: registration happens
+      ⍝ once and three later, separate calls each invoke the function.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      sqlite3.exec db 'CREATE TABLE u AS SELECT aplrev(''one'') AS v'
+      sqlite3.exec db 'INSERT INTO u VALUES (aplrev(''two''))'
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM u ORDER BY v'
+      T.Eq (2 1⍴'eno' 'owt') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_runs_under_step;db;rc;sh
+      ⍝ step must carry its own trampoline: exec is not the only route into
+      ⍝ SQL, and a prepared statement is the one the README recommends.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      sh←sqlite3.prepare_v2 db 'SELECT aplrev(s) FROM t'
+      rc←sqlite3.step sh
+      T.Eq sqlite3.SQLITE_ROW rc
+      T.Eq 'cba' (sqlite3.column_text sh 0)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_runs_under_busy_exec;db;calls;rc;sh
+      ⍝ busy_exec executes SQL too, so it needs the user-function trampoline
+      ⍝ as well as its own busy one. Uncontended, so the busy handler never
+      ⍝ fires and the only thing measured is the second trampoline.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      (rc calls)←({0}sqlite3.busy_exec)db'CREATE TABLE u AS SELECT aplrev(''xyz'') AS v'
+      T.Eq sqlite3.SQLITE_OK rc
+      T.Eq 0 calls
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM u'
+      T.Eq (1 1⍴⊂'zyx') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── what crosses the boundary ───────────────────────────────────────────
+
+    ∇ Test_udf_argument_types;db;sh
+      ⍝ Every sqlite3 storage class arrives as the APL value row would give
+      ⍝ for the same column.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplwatch' 5 'Watch'
+      sh←sqlite3.prepare_v2 db 'SELECT aplwatch(i, r, s, b, n) FROM t'
+      T.Eq (1 1⍴0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      T.Eq 1 (≢Seen)
+      T.Eq (7 2.5 'abc' (1 2) ⎕NULL) (⊃Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_one_byte_blob_argument_stays_a_vector;db
+      ⍝ >U1[] collapses a length-1 result to a SCALAR — the trap
+      ⍝ column_blob documents and Test_bind_blob_roundtrips_one_byte pins
+      ⍝ for the column path. It matters beyond shape: a one-byte blob
+      ⍝ arriving as a scalar is no longer isblob, so returning it or
+      ⍝ binding it would be classified as an integer. T.Eq matches, so the
+      ⍝ shape is what this assertion is about.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplwatch' 1 'Watch'
+      sqlite3.exec db 'SELECT aplwatch(x''41'')'
+      T.Eq 1 (≢Seen)
+      T.Eq (,65) (⊃⊃Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_nonfinite_real_argument_is_named;db;en;msg
+      ⍝ Arguments follow row's type rules, and row NAMES a non-finite REAL
+      ⍝ rather than passing on Dyalog's bare refusal of the F8 conversion —
+      ⍝ test_core.Test_column_double_nonfinite_is_named pins that for the
+      ⍝ column direction, for both signs. The argument direction reaches
+      ⍝ the same conversion and needs the same message: otherwise a ±Inf
+      ⍝ value arrives as DOMAIN ERROR with an empty ⎕DMX.Message and
+      ⍝ nothing anywhere says why.
+      db←Fixture
+      sqlite3.create_function db 'aplwatch' 1 'Watch'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplwatch(9e999)'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'message says non-finite' (∨/'non-finite'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_argument_is_a_vector;db
+      ⍝ The APL function is always called monadically with a VECTOR of that
+      ⍝ many arguments — a one-argument function gets a one-element vector,
+      ⍝ not a scalar. A relay that discloses for arity 1 is invisible to
+      ⍝ every test whose function starts with ⊃.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplwatch1' 1 'Watch'
+      sqlite3.create_function db 'aplwatch3' 3 'Watch'
+      ⍝ One statement each: the order SQLite evaluates result columns in is
+      ⍝ an implementation detail, and a change to it would surface here as
+      ⍝ a mysterious ordering failure rather than as anything about
+      ⍝ user functions.
+      sqlite3.exec db 'SELECT aplwatch1(1)'
+      sqlite3.exec db 'SELECT aplwatch3(1, 2, 3)'
+      T.Eq 2 (≢Seen)
+      T.Eq (,1) (⍴0⊃Seen)
+      T.Eq (,3) (⍴1⊃Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_is_called_once_per_row;db
+      ⍝ Registration passes SQLITE_UTF8 and nothing else — in particular
+      ⍝ NOT SQLITE_DETERMINISTIC, which is what sqlite3's own
+      ⍝ documentation recommends for scalar functions and what would let
+      ⍝ it hoist a constant-argument call out of the row loop and reuse
+      ⍝ one answer for every row. An APL function is not deterministic in
+      ⍝ sqlite3's sense: it may read APL globals that change between rows,
+      ⍝ which Decorate does and which the whole late-binding design turns
+      ⍝ on. Measured: with the flag set, the two rows here get one call.
+      db←Fixture
+      sqlite3.exec db 'INSERT INTO t VALUES (8, 3.5, ''def'', x''03'', NULL)'
+      Seen←⍬
+      sqlite3.create_function db 'aplwatch' 1 'Watch'
+      sqlite3.exec db 'SELECT aplwatch(''c'') FROM t'
+      T.Eq 2 (≢Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_nullary;db
+      ⍝ A zero-argument function. Its own case because reading the argument
+      ⍝ pointers with ¨ rather than a loop applies the accessor to the fill
+      ⍝ element — a NULL sqlite3_value* — and takes the interpreter down
+      ⍝ with a syserror instead of failing a test.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplnone' 0 'Watch'
+      sqlite3.exec db 'SELECT aplnone()'
+      T.Eq 1 (≢Seen)
+      T.Eq (,0) (⍴⊃Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_result_types;db;sh
+      ⍝ Each APL result class becomes the sqlite3 type bind would give it.
+      db←Fixture
+      sqlite3.create_function db 'aplnull' 1 'Null'
+      sqlite3.create_function db 'aplint' 1 'Int'
+      sqlite3.create_function db 'apldbl' 1 'Dbl'
+      sqlite3.create_function db 'apltext' 1 'Text'
+      sqlite3.create_function db 'aplblob' 1 'Blob'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplnull(1)), typeof(aplint(1)), typeof(apldbl(1)), typeof(apltext(1)), typeof(aplblob(1))'
+      T.Eq (1 5⍴'null' 'integer' 'real' 'text' 'blob') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT aplint(1), apldbl(1), apltext(1), aplblob(1)'
+      T.Eq (1 4⍴1099511627776 2.5 'hi' (1 2 3)) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ r←Null args
+      r←⎕NULL
+    ∇
+    ∇ r←Int args
+      ⍝ 2*40 does not fit an int: a 32-bit result setter truncates it, and
+      ⍝ nothing else here would notice.
+      r←1099511627776
+    ∇
+    ∇ r←Dbl args
+      r←2.5
+    ∇
+    ∇ r←Text args
+      r←'hi'
+    ∇
+    ∇ r←Blob args
+      r←1 2 3
+    ∇
+
+    ∇ Test_udf_blob_argument_may_contain_nul;db
+      ⍝ The same STRLEN trap as the text argument, on the other storage
+      ⍝ class that can carry a NUL — and the more dangerous of the two,
+      ⍝ because a truncated blob is still isblob and round-trips back into
+      ⍝ the database with no error at any layer. test_blob pins it for the
+      ⍝ blob COLUMN direction with this same value. Two cases: a leading
+      ⍝ NUL truncates to nothing, an interior one truncates to a prefix,
+      ⍝ and a length-only check would let the second through.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplwatch' 1 'Watch'
+      sqlite3.exec db 'SELECT aplwatch(x''00ff10'')'
+      sqlite3.exec db 'SELECT aplwatch(x''6100ff'')'
+      T.Eq 2 (≢Seen)
+      T.Eq (0 255 16) (⊃⊃Seen)
+      T.Eq (97 0 255) (⊃1⊃Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_text_argument_may_contain_nul;db
+      ⍝ sqlite3 TEXT may hold NUL bytes, and both STRLEN and STRNCPY stop at
+      ⍝ the first one — so the length has to come from value_bytes, exactly
+      ⍝ as column_text takes it from column_bytes. Nothing else here can see
+      ⍝ the difference: for NUL-free text STRLEN gives the same answer.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplwatch' 1 'Watch'
+      sqlite3.exec db 'SELECT aplwatch(CAST(x''610062'' AS TEXT))'
+      T.Eq 1 (≢Seen)
+      T.Eq (97 0 98) (⎕UCS⊃⊃Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_integer_argument_is_int64;db
+      ⍝ 2*40 does not fit an int, so a value_int accessor truncates it.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplwatch' 1 'Watch'
+      sqlite3.exec db 'SELECT aplwatch(1099511627776)'
+      T.Eq 1 (≢Seen)
+      T.Eq (,1099511627776) (⊃Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_empty_results;db;sh
+      ⍝ '' is empty TEXT and ⍬ is an empty BLOB, neither of them NULL —
+      ⍝ bind's contract, which results follow, and Test_bind_sole_empty_blob
+      ⍝ pins the same thing on the way in. A setter that treats an empty
+      ⍝ value as "nothing to set" leaves sqlite3's result unset, and sqlite3
+      ⍝ reads an unset result as NULL.
+      db←Fixture
+      sqlite3.create_function db 'aplempty' 1 'Empty'
+      sqlite3.create_function db 'aplnoblob' 1 'EmptyBlob'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplempty(1)), length(aplempty(1)), typeof(aplnoblob(1)), length(aplnoblob(1))'
+      T.Eq (1 4⍴'text' 0 'blob' 0) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ r←Empty args
+      r←''
+    ∇
+    ∇ r←EmptyBlob args
+      r←⍬
+    ∇
+
+    ∇ Test_udf_near_integral_result_stays_real;db;sh
+      ⍝ valclass carries its OWN ⎕DCT←0. bind localises ⎕DCT too and that
+      ⍝ localisation is dynamically scoped, so every bind test passes
+      ⍝ whether valclass has it or not; a user function's result has no
+      ⍝ such caller. Under the default tolerance a near-integral DECF
+      ⍝ value passes val=⌊val and its fraction vanishes through the I8
+      ⍝ route, storing the exact integer where bind stores REAL for the
+      ⍝ identical value — the two directions of one contract disagreeing.
+      ⍝ Same value as Test_bind_int64_boundaries' tolerance row.
+      db←Fixture
+      sqlite3.create_function db 'aplnear' 1 'NearInt'
+      sh←sqlite3.prepare_v2 db 'SELECT typeof(aplnear(1))'
+      T.Eq (1 1⍴⊂'real') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ r←NearInt args;⎕FR
+      ⍝ ⎕FR is namespace-scoped and does not reach here from the test.
+      ⎕FR←1287
+      r←(2*62)+÷1E14
+    ∇
+
+    ∇ Test_udf_integer_argument_above_2p53_is_exact;db;sh
+      ⍝ 2*40 separates value_int64 from the 32-bit value_int and from
+      ⍝ nothing else: every accessor that reaches APL as a number carries
+      ⍝ it exactly, value_double included. A value beyond 2*53 is what
+      ⍝ separates int64 from double, and this repository has shipped that
+      ⍝ defect once already on the way IN — see
+      ⍝ Test_bind_decf_above_2p53_is_exact. Read back through CAST AS TEXT
+      ⍝ so no APL float conversion in the assertion can mask the value; an
+      ⍝ APL literal would be the wrong instrument, Dyalog having no 64-bit
+      ⍝ integer type.
+      db←Fixture
+      sqlite3.create_function db 'aplecho' 1 'Echo'
+      sh←sqlite3.prepare_v2 db 'SELECT CAST(aplecho(4611686018427387905) AS TEXT)'
+      T.Eq (1 1⍴⊂'4611686018427387905') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_text_is_utf8;db;sh
+      ⍝ Text crosses in both directions as UTF-8 bytes, not as characters:
+      ⍝ a length taken in characters truncates every non-ASCII argument.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      sh←sqlite3.prepare_v2 db 'SELECT aplrev(''⍳⎕≢'')'
+      T.Eq (1 1⍴⊂'≢⎕⍳') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── scope ───────────────────────────────────────────────────────────────
+
+    ∇ Test_udf_runs_in_the_callers_namespace;db;sh
+      ⍝ Decorate reads Suffix, a global of this test namespace. An
+      ⍝ implementation that took the function by ⎕OR, or resolved it in the
+      ⍝ sqlite3 namespace, would raise VALUE ERROR here instead.
+      db←Fixture
+      sqlite3.create_function db 'apldec' 1 'Decorate'
+      sh←sqlite3.prepare_v2 db 'SELECT apldec(''x'')'
+      T.Eq (1 1⍴⊂'x!') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_may_be_an_inline_dfn;db;sh
+      ⍝ An expression, not just a name — and it too is compiled in the
+      ⍝ caller's namespace, so it sees Suffix.
+      db←Fixture
+      sqlite3.create_function db 'apldfn' 1 '{(⊃⍵),Suffix,Suffix}'
+      sh←sqlite3.prepare_v2 db 'SELECT apldfn(''y'')'
+      T.Eq (1 1⍴⊂'y!!') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── errors ──────────────────────────────────────────────────────────────
+
+    ∇ Test_udf_error_reaches_the_caller;db;en;msg;sh
+      ⍝ A signalling function must not escape into C — there is no APL frame
+      ⍝ to unwind to through sqlite3's own — and its own ⎕EN and message
+      ⍝ must reach the caller rather than a generic SQLITE_ERROR. The
+      ⍝ connection has to survive: sqlite3 unwinds the statement.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplboom' 1 'Explode'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplboom(1)'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'user function exploded' msg
+      T.Eq 1 (≢Seen)
+      sh←sqlite3.prepare_v2 db 'SELECT count(*) FROM t'
+      T.Eq (1 1⍴1) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_failure_aborts_the_statement;db;sh
+      ⍝ A failure is reported twice over: parked for the APL caller, AND
+      ⍝ handed to sqlite3. Only the sqlite3 half stops the statement — with
+      ⍝ it the UPDATE touches nothing and the handler runs once; without it
+      ⍝ sqlite3 sees a NULL result, writes every row, commits, and the
+      ⍝ caller's signal arrives after the damage. No other test can see the
+      ⍝ difference, because the signal reaches the caller either way.
+      db←Fixture
+      sqlite3.exec db 'INSERT INTO t VALUES (8, 3.5, ''def'', x''03'', NULL)'
+      Seen←⍬
+      sqlite3.create_function db 'aplboom' 1 'Explode'
+      T.Eq 11 ({sqlite3.exec db 'UPDATE t SET s = aplboom(i)'} T.En 0)
+      T.Eq 1 (≢Seen)
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t ORDER BY i'
+      T.Eq (2 1⍴'abc' 'def') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_error_with_no_message_still_aborts;db;en;msg;sh
+      ⍝ The relay reports on WHETHER the call failed, not on whether it
+      ⍝ produced text. ⎕DMX.EM can be empty — the list form of ⎕SIGNAL sets
+      ⍝ it so, and that is the form this library's own re-signals use — and
+      ⍝ a report keyed on the message length would then leave sqlite3's
+      ⍝ result unset, which sqlite3 reads as NULL: a value where an error
+      ⍝ belongs, with the statement running on to overwrite every row.
+      db←Fixture
+      sqlite3.exec db 'INSERT INTO t VALUES (8, 3.5, ''def'', x''03'', NULL)'
+      Seen←⍬
+      sqlite3.create_function db 'aplsilent' 1 'SilentBoom'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'UPDATE t SET s = aplsilent(i)'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.Message
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'silent user function' msg
+      T.Eq 1 (≢Seen)
+      sh←sqlite3.prepare_v2 db 'SELECT s FROM t ORDER BY i'
+      T.Eq (2 1⍴'abc' 'def') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ r←SilentBoom args
+      Seen,←⊂args
+      ⎕SIGNAL⊂('EN' 11)('EM' '')('Message' 'silent user function')
+    ∇
+
+    ∇ Test_udf_interpreter_error_keeps_its_message;db;en;msg
+      ⍝ An interpreter error carries its payload in ⎕DMX.Message, which a
+      ⍝ re-signal setting EM alone silently drops. The text-⎕SIGNAL test
+      ⍝ above cannot see that, because there EM is the whole message.
+      db←Fixture
+      sqlite3.create_function db 'aplundef' 1 'Undefined'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplundef(1)'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.Message
+      :EndTrap
+      T.Eq 6 en
+      T.Ok 'message names the undefined name' (∨/'no_such_name_at_all'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_error_under_step_reaches_the_caller;db;en;msg;sh
+      ⍝ step has its own parked-error slot; exec's cannot cover it. ⎕EN
+      ⍝ alone does not pin it — errdb signals 11 too, so a step that never
+      ⍝ reads cb_err gives the same code with sqlite3's wrapping round the
+      ⍝ message. The undecorated message is what distinguishes them.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplboom' 1 'Explode'
+      sh←sqlite3.prepare_v2 db 'SELECT aplboom(i) FROM t'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.step sh
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'user function exploded' msg
+      T.Eq 1 (≢Seen)
+      sqlite3.finalize sh
+      ⍝ And an interpreter error through step, which is what pins the
+      ⍝ re-signal's SHAPE rather than just that it happens: for a text
+      ⍝ ⎕SIGNAL an EM-only re-signal is byte-identical to the list form,
+      ⍝ and only an interpreter error separates them. Every other test in
+      ⍝ this file that pins ⎕DMX.Message, or a ⎕EN other than 11, goes
+      ⍝ through exec.
+      sqlite3.create_function db 'aplundef' 1 'Undefined'
+      sh←sqlite3.prepare_v2 db 'SELECT aplundef(i) FROM t'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.step sh
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.Message
+      :EndTrap
+      T.Eq 6 en
+      T.Ok 'message names the undefined name' (∨/'no_such_name_at_all'⍷msg)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_error_under_busy_exec_reaches_the_caller;db;en;msg
+      ⍝ busy_exec carries two trampolines and one parked-error slot shared
+      ⍝ between them, which Test_udf_runs_under_busy_exec, a happy path,
+      ⍝ cannot exercise. A
+      ⍝ user function failing here must surface exactly as it does under
+      ⍝ exec — otherwise the statement runs to completion and the caller
+      ⍝ hears nothing.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplboom' 1 'Explode'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}({0}sqlite3.busy_exec)db'UPDATE t SET s = aplboom(i)'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Eq 'user function exploded' msg
+      T.Eq 1 (≢Seen)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_result_out_of_contract;db;en;msg;name;pair
+      ⍝ Every result class bind refuses is refused here too, by the same
+      ⍝ rule and with a message that says it was the RESULT — one case per
+      ⍝ fault code, so a dispatcher that maps them all to one message, or
+      ⍝ misroutes one, cannot pass.
+      db←Fixture
+      sqlite3.create_function db 'aplmat' 1 'Matrix'
+      sqlite3.create_function db 'aplhuge' 1 'Huge'
+      sqlite3.create_function db 'aplbadbyte' 1 'BadByte'
+      sqlite3.create_function db 'aplnested' 1 'Nested2'
+      :For pair :In ('aplmat' 'array')('aplhuge' 'out of range')('aplbadbyte' '0…255')('aplnested' 'unsupported type')
+          (name msg)←pair
+          en←0
+          :Trap 0
+              sqlite3.exec db ('SELECT ',name,'(1)')
+          :Else
+              en←⎕EN
+              T.Ok ('message names the fault for ',name) (∨/msg⍷⎕DMX.EM)
+              T.Ok ('message says it was the result for ',name) (∨/'result:'⍷⎕DMX.EM)
+          :EndTrap
+          T.Eq 8 en
+      :EndFor
+      sqlite3.close db
+    ∇
+
+    ∇ r←Huge args;⎕FR
+      ⍝ ⎕FR is namespace-scoped and does not reach here from the test, and
+      ⍝ under the default 645 the literal itself is a DOMAIN ERROR.
+      ⎕FR←1287
+      r←1×1E400
+    ∇
+    ∇ r←BadByte args
+      r←1 2 300
+    ∇
+    ∇ r←Nested2 args
+      r←⊂1 2
+    ∇
+
+    ∇ Test_udf_result_rejects_embedded_nul;db;en;msg
+      ⍝ Same rule as bind_text: <0UTF8[] marshalling stops at a NUL, so a
+      ⍝ text result carrying one would be silently truncated.
+      db←Fixture
+      sqlite3.create_function db 'aplnul' 1 'NulText'
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplnul(1)'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 8 en
+      T.Ok 'message names the NUL' (∨/'NUL'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ r←NulText args
+      r←'a',(⎕UCS 0),'b'
+    ∇
+
+    ∇ Test_create_function_refused_by_sqlite3_keeps_the_live_one;db;sh
+      ⍝ The other cell of the sqlite3-refusal square: an EXISTING name.
+      ⍝ udf_slot returns that name's own slot, and sqlite3 refuses with
+      ⍝ SQLITE_BUSY when it would replace a function while a statement is
+      ⍝ active — so an implementation that writes the entry first and
+      ⍝ undoes it on failure destroys a registration sqlite3 is still
+      ⍝ dispatching to. The caller has been told only that the
+      ⍝ REGISTRATION failed; the function they already had would be gone,
+      ⍝ and the next call to it a bare INDEX ERROR.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      sh←sqlite3.prepare_v2 db 'SELECT aplrev(s) FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 11 ({sqlite3.create_function db 'aplrev' 1 'Echo'} T.En 0)
+      sqlite3.finalize sh
+      T.Ok 'the live registration survives the refusal' ((⊂'aplrev')∊NamesOn db)
+      sh←sqlite3.prepare_v2 db 'SELECT aplrev(''ab'')'
+      T.Eq (1 1⍴⊂'ba') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_function_rejected_by_sqlite3_frees_its_slot;db
+      ⍝ nargs below ¯1 is SQLITE_MISUSE. Nothing is registered, so the slot
+      ⍝ the registration claimed must go back: otherwise every refused
+      ⍝ create_function leaks one.
+      ⍝
+      ⍝ The check is that the NAME is absent, not that ≢udf_reg held still:
+      ⍝ a blank slot left by an earlier test absorbs the next registration,
+      ⍝ so a length comparison passes whatever this call did. The good
+      ⍝ registration comes first as the positive control — without it the
+      ⍝ absence test would pass against an empty registry.
+      db←Fixture
+      sqlite3.create_function db 'aplgood' 1 'Rev'
+      T.Eq 11 ({sqlite3.create_function db 'aplbad' ¯2 'Rev'} T.En 0)
+      T.Ok 'the good registration is there' ((⊂'aplgood')∊NamesOn db)
+      T.Ok 'the refused registration left no entry' (~(⊂'aplbad')∊NamesOn db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_close_keeps_registrations_when_it_fails;db;sh
+      ⍝ close purges only PAST errdb. SQLITE_BUSY means the connection did
+      ⍝ NOT close, so its functions are still registered and sqlite3 still
+      ⍝ holds their slot indices; freeing them would hand a live
+      ⍝ registration's index to the next create_function.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      sh←sqlite3.prepare_v2 db 'SELECT 1'
+      {}sqlite3.step sh
+      T.Eq 11 ({sqlite3.close db} T.En 0)
+      T.Ok 'the registration survives a failed close' ((⊂'aplrev')∊NamesOn db)
+      sqlite3.finalize sh
+      ⍝ and it is still the function sqlite3 reaches through that slot
+      sh←sqlite3.prepare_v2 db 'SELECT aplrev(''ab'')'
+      T.Eq (1 1⍴⊂'ba') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_resolves_the_function_at_call_time;db;sh
+      ⍝ The registry holds the expression, not a snapshot of the function,
+      ⍝ so redefining the APL function takes effect without re-registering.
+      ⍝ That is what makes create_function usable in a live session, and it
+      ⍝ is the observable difference from an implementation that copies the
+      ⍝ function into a namespace of its own at registration.
+      db←Fixture
+      {}⎕FX 'r←Mutable args' 'r←''first'''
+      sqlite3.create_function db 'aplmut' 1 'Mutable'
+      sh←sqlite3.prepare_v2 db 'SELECT aplmut(1)'
+      T.Eq (1 1⍴⊂'first') (sqlite3.table sh)
+      sqlite3.finalize sh
+      {}⎕FX 'r←Mutable args' 'r←''second'''
+      sh←sqlite3.prepare_v2 db 'SELECT aplmut(1)'
+      T.Eq (1 1⍴⊂'second') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_without_a_live_relay_is_refused;db;em;errmsg;rc
+      ⍝ The raw ⎕NA sqlite3_exec runs SQL with no trampoline on the stack.
+      ⍝ Calling the stored one anyway is a syserror — the interpreter dies
+      ⍝ and no test reports anything — so the shim has to refuse instead.
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      (rc errmsg)←sqlite3.sqlite3_exec db 'SELECT aplrev(''q'')' 0 0 1
+      em←sqlite3.cstr errmsg
+      sqlite3.sqlite3_free errmsg
+      T.Eq sqlite3.SQLITE_ERROR rc
+      T.Ok 'error names the missing relay' (∨/'no live APL relay'⍷em)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── registration ────────────────────────────────────────────────────────
+
+    ∇ Test_create_function_refuses_a_non_function;db;msg;sh
+      ⍝ aplkeep is the positive control. A caller fault must not touch the
+      ⍝ registry: an implementation that claims and fills its slot BEFORE
+      ⍝ validating leaks an entry on a fresh name, and on a name that
+      ⍝ already HAS one it overwrites the live registration — so a typo in
+      ⍝ a re-registration silently breaks a function that was working,
+      ⍝ after the caller has been told the registration failed. The
+      ⍝ sqlite3-refusal path has the same control; this one had none.
+      db←Fixture
+      sqlite3.create_function db 'aplkeep' 1 'Rev'
+      T.Eq 8 ({sqlite3.create_function db 'aplx' 1 'NoSuchAplFunction'} T.En 0)
+      T.Eq 8 ({sqlite3.create_function db 'aplx' 1 'Suffix'} T.En 0)
+      T.Eq 8 ({sqlite3.create_function db 'aplkeep' 1 'NoSuchAplFunction'} T.En 0)
+      T.Ok 'the refused registration left no entry' (~(⊂'aplx')∊NamesOn db)
+      ⍝ coderules 5: the message has to name the fault. A refusal that says
+      ⍝ only "not a function" leaves the caller to guess which of its
+      ⍝ registrations was rejected and in which namespace it was looked up.
+      msg←''
+      :Trap 8
+          sqlite3.create_function db 'aplx' 1 'NoSuchAplFunction'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'message names the expression' (∨/'NoSuchAplFunction'⍷msg)
+      T.Ok 'message names the namespace it was looked up in' (∨/'test_udf'⍷msg)
+      ⍝ chkfn is shared with create_aggregate, which names WHICH of its two
+      ⍝ expressions failed. A scalar function has one, so the noun is just
+      ⍝ "function" — pinned here because it is the only call site of the
+      ⍝ three that a test_agg assertion cannot reach.
+      T.Ok 'message opens with the position' ('function '≡9↑msg)
+      ⍝ Both refusal branches: a name that does not resolve at all, and one
+      ⍝ that resolves to something that is not a function. They are separate
+      ⍝ messages and only one of them is on the path above.
+      msg←''
+      :Trap 8
+          sqlite3.create_function db 'aplx' 1 'Suffix'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'message names the non-function' (∨/'Suffix'⍷msg)
+      T.Ok 'message says what it evaluated to instead' (∨/'does not evaluate to a function'⍷msg)
+      T.Ok 'and this branch opens with the position too' ('function '≡9↑msg)
+      sh←sqlite3.prepare_v2 db 'SELECT aplkeep(''ab'')'
+      T.Eq (1 1⍴⊂'ba') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_function_refusal_survives_an_odd_fn;db;en;msg
+      ⍝ The refusal path builds a message out of fn, so it has to survive
+      ⍝ an fn that is not a simple character vector — otherwise the guard
+      ⍝ faults where it should diagnose, and the caller gets a bare
+      ⍝ DOMAIN ERROR or LENGTH ERROR instead of ⎕EN 8. chknul's
+      ⍝ depth-blind policy does not cover this: fn never reaches ⎕NA, so
+      ⍝ there is no layer below to fail loudly at.
+      db←Fixture
+      T.Eq 8 ({sqlite3.create_function db 'aplx' 1 (⊂'Rev')} T.En 0)
+      T.Eq 8 ({sqlite3.create_function db 'aplx' 1 42} T.En 0)
+      T.Eq 8 ({sqlite3.create_function db 'aplx' 1 (2 3⍴'RevRev')} T.En 0)
+      ⍝ A niladic function is CALLED by the check — ⍎ of its name calls it —
+      ⍝ so what the expression evaluates to is a value, and the message has
+      ⍝ to say that rather than "is not a function", which would be false.
+      en←0 ⋄ msg←''
+      :Trap 8
+          sqlite3.create_function db 'aplnil' 1 'Nilad'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 8 en
+      T.Ok 'message names the expression' (∨/'Nilad'⍷msg)
+      T.Ok 'no registration survived any of them' (~(⊂'aplx')∊NamesOn db)
+      sqlite3.close db
+    ∇
+
+    ∇ r←Nilad
+      r←'called'
+    ∇
+
+    ∇ Test_create_function_rejects_embedded_nul;db;sh
+      ⍝ Same positive control as the non-function refusal, and for the same
+      ⍝ reason: chknul is the other guard a slot must not be claimed ahead of.
+      db←Fixture
+      sqlite3.create_function db 'aplkeep' 1 'Rev'
+      T.Eq 8 ({sqlite3.create_function db ('apl',(⎕UCS 0),'x') 1 'Rev'} T.En 0)
+      T.Eq 8 ({sqlite3.create_function db ('aplkeep',(⎕UCS 0),'x') 1 'Rev'} T.En 0)
+      sh←sqlite3.prepare_v2 db 'SELECT aplkeep(''ab'')'
+      T.Eq (1 1⍴⊂'ba') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_create_function_replaces_a_previous_registration;db;sh
+      ⍝ Re-registering one name reuses its slot: sqlite3 keeps a single
+      ⍝ function per (name, arity), so an implementation that appended would
+      ⍝ leak a slot on every re-registration.
+      db←Fixture
+      sqlite3.create_function db 'aplf' 1 'Rev'
+      sqlite3.create_function db 'aplf' 1 'Echo'
+      ⍝ Counted by NAME, not by ≢udf_reg: a length comparison holds
+      ⍝ whenever a blank slot an earlier test left absorbs the second
+      ⍝ registration, which makes it pass whatever this call did.
+      T.Eq 1 (+/(⊂'aplf')≡¨NamesOn db)
+      sh←sqlite3.prepare_v2 db 'SELECT aplf(''ab'')'
+      T.Eq (1 1⍴⊂'ab') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_delete_function_unregisters;db;en;msg
+      db←Fixture
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      ⍝ aplkeep is the positive control for the registry assertions below:
+      ⍝ without it "aplrev is absent" would pass against an empty registry.
+      sqlite3.create_function db 'aplkeep' 1 'Rev'
+      sqlite3.delete_function db 'aplrev' 1
+      T.Ok 'the other registration is untouched' ((⊂'aplkeep')∊NamesOn db)
+      T.Ok 'the registry entry is gone too' (~(⊂'aplrev')∊NamesOn db)
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'SELECT aplrev(''x'')'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'sqlite3 reports the function is gone' (∨/'no such function: aplrev'⍷msg)
+      ⍝ Deleting a name that was never registered is sqlite3's own no-op,
+      ⍝ pinned so it cannot become an error by accident.
+      sqlite3.delete_function db 'never_registered_at_all' 1
+      ⍝ But a first-hand rc from sqlite3 is a fault, coderules 3: nargs
+      ⍝ below ¯1 is SQLITE_MISUSE on the delete path as much as on the
+      ⍝ create path, and create's is already pinned.
+      T.Eq 11 ({sqlite3.delete_function db 'aplrev' ¯2} T.En 0)
+      ⍝ delete_function marshals its name through <0UTF8[] exactly as
+      ⍝ create_function does, so it needs the same NUL guard. Without it
+      ⍝ the name truncates and sqlite3 unregisters a DIFFERENT function
+      ⍝ from the one the registry then goes on claiming is registered —
+      ⍝ the two disagree permanently, with no diagnostic.
+      T.Eq 8 ({sqlite3.delete_function db ('aplkeep',(⎕UCS 0),'x') 1} T.En 0)
+      T.Ok 'the live registration is untouched' ((⊂'aplkeep')∊NamesOn db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_delete_function_leaves_the_other_slots_addressable;db;sh
+      ⍝ sqlite3 holds the slot INDEX as each function's user data, so
+      ⍝ removing a registry entry rather than blanking it renumbers every
+      ⍝ slot above and silently re-points live registrations.
+      db←Fixture
+      sqlite3.create_function db 'aplfirst' 1 'Rev'
+      sqlite3.create_function db 'aplsecond' 1 'Decorate'
+      sqlite3.delete_function db 'aplfirst' 1
+      sh←sqlite3.prepare_v2 db 'SELECT aplsecond(''z'')'
+      T.Eq (1 1⍴⊂'z!') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_close_releases_registrations;a;b;blanks;live;sh
+      ⍝ Both directions, because they fail differently. Under-purge: malloc
+      ⍝ reuses addresses, so an entry outliving its connection could be
+      ⍝ matched by a later, unrelated one. Over-purge is the quieter and
+      ⍝ worse of the two — blanking another connection's slot frees an index
+      ⍝ sqlite3 still holds as that function's user data, and the next
+      ⍝ registration re-points it.
+      a←Fixture
+      b←Fixture
+      sqlite3.create_function a 'aplrev' 1 'Rev'
+      sqlite3.create_function b 'apldec' 1 'Decorate'
+      T.Ok 'registered before close' (∨/{(6=≢⍵)∧a≡⊃⍵}¨sqlite3.udf_reg)
+      sqlite3.close a
+      live←{(6=≢⍵)∧a≡⊃⍵}¨sqlite3.udf_reg
+      ⍝ The 0, prepend says the observable may be empty: ∨/⍬ is 0, which
+      ⍝ would read as "clean" rather than "nothing was checked".
+      T.Ok 'no entry survives the close' (~∨/0,live)
+      ⍝ Now make a freed slot available and check both that it IS reused
+      ⍝ and that the other connection's function is still reached through
+      ⍝ the index sqlite3 recorded for it. Counted in BLANKS, not in
+      ⍝ length: a length comparison over this shared, order-dependent
+      ⍝ structure is the idiom that made two earlier assertions in this
+      ⍝ file vacuous.
+      blanks←BlankSlots ⍬
+      T.Ok 'there is a freed slot to reuse' (0<blanks)
+      sqlite3.create_function b 'aplthird' 1 'Rev'
+      T.Eq (blanks-1) (BlankSlots ⍬)
+      sh←sqlite3.prepare_v2 b 'SELECT apldec(''z'')'
+      T.Eq (1 1⍴⊂'z!') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close b
+    ∇
+
+    ∇ Test_udf_is_per_connection;a;b;sh
+      ⍝ Two connections, one name, two different functions.
+      a←Fixture
+      b←Fixture
+      sqlite3.create_function a 'aplf' 1 'Rev'
+      sqlite3.create_function b 'aplf' 1 'Decorate'
+      sh←sqlite3.prepare_v2 a 'SELECT aplf(''ab'')'
+      T.Eq (1 1⍴⊂'ba') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 b 'SELECT aplf(''ab'')'
+      T.Eq (1 1⍴⊂'ab!') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close a
+      sqlite3.close b
+    ∇
+
+    ∇ Test_udf_is_per_arity;db;sh
+      ⍝ The registry key is (db, name, nargs) because sqlite3's own key
+      ⍝ for a function is (name, arity, encoding): two arities of one name
+      ⍝ are two live sqlite3 registrations. A registry matching on the
+      ⍝ name alone gives the second one the first's slot and silently
+      ⍝ re-points the arity-1 registration at the arity-2 APL function —
+      ⍝ and delete_function, which uses the same lookup, would then blank
+      ⍝ the slot a live registration is still using.
+      db←Fixture
+      sqlite3.create_function db 'aplf' 1 'Rev'
+      sqlite3.create_function db 'aplf' 2 'Echo'
+      sh←sqlite3.prepare_v2 db 'SELECT aplf(''ab'')'
+      T.Eq (1 1⍴⊂'ba') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT aplf(''cd'',''x'')'
+      T.Eq (1 1⍴⊂'cd') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_udf_variadic;db
+      ⍝ nargs ¯1 is sqlite3's "any arity", and the APL function sees the
+      ⍝ actual count.
+      db←Fixture
+      Seen←⍬
+      sqlite3.create_function db 'aplany' ¯1 'Watch'
+      ⍝ One statement each — see Test_udf_argument_is_a_vector.
+      sqlite3.exec db 'SELECT aplany()'
+      sqlite3.exec db 'SELECT aplany(1)'
+      sqlite3.exec db 'SELECT aplany(1,2,3)'
+      T.Eq 3 (≢Seen)
+      T.Eq (0 1 3) (≢¨Seen)
+      sqlite3.close db
+    ∇
+
+    ⍝ ─── re-entry ────────────────────────────────────────────────────────────
+
+    ∇ Test_udf_may_run_sql_on_its_own_connection;db;sh
+      ⍝ Unlike a busy handler, a user function MAY use the connection whose
+      ⍝ statement is running — sqlite3 forbids the first and allows the
+      ⍝ second — so the restriction busy_exec documents must not be carried
+      ⍝ over to here by assumption.
+      db←Fixture
+      Own←db
+      sqlite3.create_function db 'aplcount' 1 'CountRows'
+      sh←sqlite3.prepare_v2 db 'SELECT aplcount(1)'
+      T.Eq (1 1⍴1) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+      Own←0
+    ∇
+
+    Own←0
+
+    ∇ r←CountRows args;sh
+      sh←sqlite3.prepare_v2 Own 'SELECT count(*) FROM t'
+      r←⊃⊃sqlite3.table sh
+      sqlite3.finalize sh
+    ∇
+
+    ∇ Test_nested_udf_error_does_not_leak_outward;db;sh
+      ⍝ cb_err is a LOCAL of each entry point, one slot per call. A user
+      ⍝ function may run SQL of its own, so a slot shared between calls
+      ⍝ lets an INNER statement's failure resurface as the outer call's —
+      ⍝ after the outer function has already caught and dealt with it.
+      ⍝ Both re-entry tests above are happy paths and cannot see it.
+      db←Fixture
+      Own←db
+      Caught←0
+      Seen←⍬
+      sqlite3.create_function db 'aplswallow' 1 'SwallowInner'
+      sqlite3.create_function db 'aplswallowx' 1 'SwallowInnerExec'
+      sqlite3.create_function db 'aplboom' 1 'Explode'
+      sh←sqlite3.prepare_v2 db 'SELECT aplswallow(1)'
+      T.Eq (1 1⍴⊂'caught') (sqlite3.table sh)
+      T.Eq 1 Caught
+      T.Eq 1 (≢Seen)
+      sqlite3.finalize sh
+      ⍝ Again with exec on BOTH levels. exec and step hold their own slot
+      ⍝ each, and only a nesting whose inner and outer calls are the same
+      ⍝ entry point can see that entry point's slot being shared — an
+      ⍝ exec outside a step still shadows correctly under a step-only
+      ⍝ defect.
+      Caught←0
+      Seen←⍬
+      sqlite3.exec db 'CREATE TABLE w AS SELECT aplswallowx(1) AS v'
+      T.Eq 1 Caught
+      T.Eq 1 (≢Seen)
+      sh←sqlite3.prepare_v2 db 'SELECT v FROM w'
+      T.Eq (1 1⍴⊂'caught') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+      Own←0
+    ∇
+
+    Caught←0
+
+    ∇ r←SwallowInner args;sh
+      ⍝ Runs an inner statement whose user function fails, and swallows it.
+      ⍝ Through step, to pair with an outer step. Caught is the calling
+      ⍝ test's namespace variable.
+      r←'not caught'
+      sh←sqlite3.prepare_v2 Own 'SELECT aplboom(1)'
+      :Trap 0
+          {}sqlite3.table sh
+      :Else
+          Caught←1
+          r←'caught'
+      :EndTrap
+      {}sqlite3.finalize sh
+    ∇
+
+    ∇ r←SwallowInnerExec args
+      ⍝ The same, through exec, to pair with an outer exec.
+      r←'not caught'
+      :Trap 0
+          sqlite3.exec Own 'SELECT aplboom(1)'
+      :Else
+          Caught←1
+          r←'caught'
+      :EndTrap
+    ∇
+
+    ∇ Test_udf_running_raw_sql_is_refused_not_fatal;db;sh
+      ⍝ A user function may run SQL of its own, but only through this
+      ⍝ binding's exec/step/busy_exec. Through the RAW ⎕NA bindings the
+      ⍝ innermost ⎕NA call carries no trampoline of its own, and the stored
+      ⍝ dispatcher would resolve against it — a syserror, not an error.
+      ⍝ udf_dispatch therefore clears the relay for the duration of the APL
+      ⍝ callback, so a nested invocation reached that way is refused
+      ⍝ cleanly and the outer statement still completes.
+      db←Fixture
+      Own←db
+      sqlite3.create_function db 'aplraw' 1 'RawInner'
+      sqlite3.create_function db 'aplrev' 1 'Rev'
+      sh←sqlite3.prepare_v2 db 'SELECT aplraw(1)'
+      T.Eq (1 1⍴⊂'refused') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+      Own←0
+    ∇
+
+    ∇ r←RawInner args;errmsg;rc
+      ⍝ Raw sqlite3_exec, deliberately: no ∇ on the call.
+      (rc errmsg)←sqlite3.sqlite3_exec Own 'SELECT aplrev(''ab'')' 0 0 1
+      r←'reached'
+      :If rc≠sqlite3.SQLITE_OK
+          r←'refused'
+      :EndIf
+      sqlite3.sqlite3_free errmsg
+    ∇
+
+    ∇ Test_udf_relay_survives_a_nested_call;db;sh
+      ⍝ The relay pointer is SAVED and RESTORED, not cleared: an inner
+      ⍝ statement hands the outer one back its own trampoline. What a shim
+      ⍝ that cleared instead would hide is a function that works on its
+      ⍝ first invocation and is refused on every one after.
+      ⍝
+      ⍝ TWO invocations inside ONE shim call is what it takes to see that,
+      ⍝ which is why this is a two-column SELECT and not two rows: table
+      ⍝ calls step once per row, so a per-row test hands each invocation a
+      ⍝ fresh relay and passes against the mutant. Measured — the two-row
+      ⍝ version of this test did exactly that.
+      db←Fixture
+      Own←db
+      sqlite3.create_function db 'aplnested' 1 'CountTwice'
+      sh←sqlite3.prepare_v2 db 'SELECT aplnested(i), aplnested(i) FROM t'
+      T.Eq (1 2⍴1 1) (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+      Own←0
+    ∇
+
+    ∇ r←CountTwice args;sh
+      ⍝ An inner exec, an inner busy_exec AND an inner step: all THREE shim
+      ⍝ entry points set the relay, so all three have to give the outer
+      ⍝ statement its trampoline back. The inner busy_exec is uncontended,
+      ⍝ so no busy handler is clobbered and its count is never consulted.
+      sqlite3.exec Own 'SELECT 1'
+      {}({0}sqlite3.busy_exec)Own'SELECT 1'
+      sh←sqlite3.prepare_v2 Own 'SELECT count(*) FROM t'
+      r←⊃⊃sqlite3.table sh
+      sqlite3.finalize sh
+    ∇
+
+    ∇ Test_udf_may_run_sql_on_another_connection;db;sh
+      ⍝ The relay pointer is saved and restored rather than assigned, so a
+      ⍝ function that runs its own statement leaves the outer one working —
+      ⍝ here with a user function of its own on the inner connection.
+      db←Fixture
+      Inner←Fixture
+      sqlite3.create_function db 'aplnest' 1 'Nested'
+      sqlite3.create_function Inner 'aplrev' 1 'Rev'
+      sh←sqlite3.prepare_v2 db 'SELECT aplnest(''pq'')'
+      T.Eq (1 1⍴⊂'qp-inner') (sqlite3.table sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+      sqlite3.close Inner
+      Inner←0
+    ∇
+
+    Inner←0
+
+    ∇ r←Nested args;sh
+      ⍝ Runs a statement of its own, on another connection, which itself
+      ⍝ calls a user function.
+      sh←sqlite3.prepare_v2 Inner ('SELECT aplrev(''',(⊃args),''')')
+      r←(⊃sqlite3.table sh),'-inner'
+      sqlite3.finalize sh
+    ∇
+
+:EndNamespace

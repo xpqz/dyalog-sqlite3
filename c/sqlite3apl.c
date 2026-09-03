@@ -1,0 +1,309 @@
+/* C shim for the Dyalog sqlite3 bindings.
+ *
+ * ⎕NA's callback type ∇ hands C a trampoline that is live only for the
+ * duration of the ⎕NA call that received it, and that discards the APL
+ * function's result. sqlite3 stores the function pointers it is given and
+ * calls them later, so it can never be handed one directly. This shim owns
+ * the stable pointers sqlite3 stores and relays each invocation to whichever
+ * trampoline is live.
+ *
+ * Two shapes, because callbacks differ in when they can fire. ONE of them —
+ * busy_exec's operand — only ever fires while a statement on its own
+ * connection is running, so sqlite3apl_busy_exec keeps registration, statement
+ * and unregistration inside one ⎕NA call. Everything else here fires during
+ * arbitrarily many later, unrelated statements — a user-defined SQL function,
+ * a registered busy handler, a change or transaction hook — and cannot be
+ * scoped that way: those dispatchers are registered once and read udf_cb,
+ * which every SQL-executing entry point here sets from its own ∇ argument for
+ * the duration of its call.
+ *
+ * Allocates nothing: the busy relay context is a stack local, an update hook's
+ * payload pack is another, and udf_cb is a saved-and-restored static. Every
+ * handler sqlite3 is given here points at a fixed function in this file, never
+ * into a frame — busy_relay's is unregistered before sqlite3apl_busy_exec
+ * returns because its context is a dead stack frame after that, while the
+ * dispatchers the APL side registers (busy_dispatch, update_dispatch,
+ * commit_dispatch, rollback_dispatch) are deliberately LEFT registered, which
+ * is safe precisely because none carries a context of its own: each reads
+ * udf_cb instead, and the one payload that does live in a frame is read by APL
+ * while that frame is still alive.
+ */
+
+#include <sqlite3.h>
+#include <stdint.h>
+
+typedef void (*apl_busy_cb)(uintptr_t, uintptr_t);
+typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+/* Which callback sqlite3 asked for. One relay serves all seven, so the kind
+ * travels with the call. The alternative — seven relay pointers, saved and
+ * restored at every site — is seven chances to update six of them, and the
+ * NULL-relay refusal and the clear-and-restore would then have to be written
+ * seven times over and stay written seven times over. The count has grown
+ * three times now; the shape is what keeps that cheap.
+ *
+ * The relay's four pointer-width arguments are what caps a kind's payload:
+ * the kind takes one, so three are left. Six of the seven fit. An update
+ * hook's five values do not, and travel through memory instead. */
+#define UDF_SCALAR 0
+#define UDF_STEP 1
+#define UDF_FINAL 2
+#define UDF_BUSY 3
+#define UDF_UPDATE 4
+#define UDF_COMMIT 5
+#define UDF_ROLLBACK 6
+
+/* The APL relay for user-defined functions. Non-NULL only while an entry
+ * point below that was given one is on the stack, and NULL whenever APL is
+ * running: the entry points set it around their sqlite3 call, and both
+ * callbacks below clear it around theirs. Each half is saved and restored
+ * rather than assigned, so no half has to know what the other did. Today
+ * that makes the entry points' `saved` always NULL — the callbacks got
+ * there first — but the invariant is what matters, not which assignment
+ * currently establishes it. A stale trampoline is a syserror, so NULL here
+ * has to mean "refuse", not "call anyway". */
+static apl_udf_cb udf_cb;
+/* Plain static, not _Thread_local. The save-and-restore discipline is
+ * per-CALL, so two APL threads each inside an entry point here would clobber
+ * one another's relay. It is safe because Dyalog serialises ⎕NA calls, not
+ * because this file makes it so — the busy relay's context, a stack local,
+ * is thread-safe by construction and this is not. */
+
+static void udf_invoke(sqlite3_context *ctx, int argc, sqlite3_value **argv,
+                       uintptr_t kind) {
+    apl_udf_cb cb = udf_cb;
+
+    if (!cb) {
+        sqlite3_result_error(ctx, "no live APL relay: an APL user function can "
+                                  "only run under this binding's exec, step "
+                                  "or busy_exec",
+                             -1);
+        return;
+    }
+    /* Cleared for the duration of the APL callback, and restored after. The
+     * trampoline resolves against whichever ⎕NA call is INNERMOST, so if the
+     * APL side runs SQL through a ⎕NA function that carries no ∇ of its own —
+     * the raw sqlite3_exec binding, say — invoking this one is a syserror
+     * rather than an error. With the relay cleared, that nested invocation
+     * takes the refusal above instead. An entry point below sets it again,
+     * which is what makes SQL run from inside a user function work. */
+    udf_cb = 0;
+    cb((uintptr_t)(void *)ctx, (uintptr_t)argc, (uintptr_t)(void *)argv, kind);
+    udf_cb = cb;
+}
+
+static void udf_dispatch(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    udf_invoke(ctx, argc, argv, UDF_SCALAR);
+}
+
+static void udf_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    udf_invoke(ctx, argc, argv, UDF_STEP);
+}
+
+/* xFinal takes no arguments: an aggregate's values were all delivered to
+ * xStep. sqlite3 calls it exactly once per aggregate instance, INCLUDING for
+ * an instance whose statement was abandoned before the aggregate produced a
+ * value, which is what makes it the one place an APL-side accumulator can be
+ * released. */
+static void udf_final(sqlite3_context *ctx) {
+    udf_invoke(ctx, 0, 0, UDF_FINAL);
+}
+
+/* Addresses of the three fixed dispatchers sqlite3_create_function stores.
+ * The APL side passes them straight back as that call's xFunc, xStep and
+ * xFinal, which are the arguments ⎕NA cannot construct for itself. */
+uintptr_t sqlite3apl_udf_addr(void) {
+    return (uintptr_t)udf_dispatch;
+}
+
+uintptr_t sqlite3apl_xstep_addr(void) {
+    return (uintptr_t)udf_step;
+}
+
+uintptr_t sqlite3apl_xfinal_addr(void) {
+    return (uintptr_t)udf_final;
+}
+
+/* The one fixed busy handler sqlite3_busy_handler stores. Unlike the busy
+ * relay below it is registered once and left registered, so it cannot carry a
+ * trampoline of its own: it reads whichever relay is live, exactly as the
+ * user-function dispatchers do.
+ *
+ * With no live relay it answers 0 — give up — and sqlite3 reports SQLITE_BUSY
+ * as if no handler were registered. There is no sqlite3_context to report an
+ * error through, so that is the whole of the refusal. */
+static int busy_dispatch(void *p, int retries) {
+    apl_udf_cb cb = udf_cb;
+    /* Same width contract as the busy relay's: the APL side writes this
+     * through its address with a 4-byte memcpy. Initialised to "give up", so
+     * a relay that traps an error and writes nothing gives up. */
+    volatile int decision = 0;
+    _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
+
+    if (!cb) {
+        return 0;
+    }
+    udf_cb = 0;
+    cb((uintptr_t)p, (uintptr_t)retries, (uintptr_t)(void *)&decision, UDF_BUSY);
+    udf_cb = cb;
+    return decision;
+}
+
+uintptr_t sqlite3apl_busy_addr(void) {
+    return (uintptr_t)busy_dispatch;
+}
+
+/* The three change-notification hooks. Registered once and left registered,
+ * like busy_dispatch and for the same reason, so none of them carries a
+ * context: each reads whichever relay is live.
+ *
+ * The relay takes four pointer-width arguments and the kind occupies one of
+ * them, so an update hook's five pieces of data do not fit. The two strings
+ * and the rowid travel through memory instead, in a stack array the APL side
+ * reads while this frame is alive — the same route the busy handler's answer
+ * already takes, and the reason sqlite3_int64 rather than uintptr_t: a rowid
+ * is signed. */
+static void update_dispatch(void *p, int op, char const *zDb, char const *zTbl,
+                            sqlite3_int64 rowid) {
+    apl_udf_cb cb = udf_cb;
+    sqlite3_int64 pack[3];
+
+    if (!cb) {
+        return;
+    }
+    pack[0] = rowid;
+    pack[1] = (sqlite3_int64)(uintptr_t)zDb;
+    pack[2] = (sqlite3_int64)(uintptr_t)zTbl;
+    udf_cb = 0;
+    cb((uintptr_t)p, (uintptr_t)op, (uintptr_t)(void *)pack, UDF_UPDATE);
+    udf_cb = cb;
+}
+
+/* Unlike every other hook here this one's answer steers sqlite3: non-zero
+ * converts the COMMIT into a ROLLBACK. */
+static int commit_dispatch(void *p) {
+    apl_udf_cb cb = udf_cb;
+    /* Initialised to VETO, the opposite of busy_dispatch's "give up", and for
+     * the same underlying rule: the value that stands when the APL relay traps
+     * an error and writes nothing must be the safe one. Here that is refusing
+     * the commit — a transaction that lands while the caller is being told its
+     * hook failed is a silent wrong answer, and the caller can always retry a
+     * commit that did not happen. */
+    volatile int decision = 1;
+    _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
+
+    if (!cb) {
+        /* No live relay: allow. The refusal has to read as "no hook
+         * registered", exactly as busy_dispatch's does; vetoing would turn an
+         * unreachable hook into silent data loss. Returned before decision is
+         * read, so its initialiser governs the APL-error path alone. */
+        return 0;
+    }
+    udf_cb = 0;
+    cb((uintptr_t)p, (uintptr_t)(void *)&decision, 0, UDF_COMMIT);
+    udf_cb = cb;
+    return decision;
+}
+
+static void rollback_dispatch(void *p) {
+    apl_udf_cb cb = udf_cb;
+
+    if (!cb) {
+        return;
+    }
+    udf_cb = 0;
+    cb((uintptr_t)p, 0, 0, UDF_ROLLBACK);
+    udf_cb = cb;
+}
+
+/* Three accessors rather than one taking the kind: the kind-to-dispatcher
+ * choice is then APL, where a wrong pairing is a test away rather than a
+ * rebuild away (coderules 13). */
+uintptr_t sqlite3apl_update_addr(void) {
+    return (uintptr_t)update_dispatch;
+}
+
+uintptr_t sqlite3apl_commit_addr(void) {
+    return (uintptr_t)commit_dispatch;
+}
+
+uintptr_t sqlite3apl_rollback_addr(void) {
+    return (uintptr_t)rollback_dispatch;
+}
+
+struct busy_relay_ctx {
+    apl_busy_cb cb;
+    int calls;
+};
+
+static int busy_relay(void *p, int retries) {
+    struct busy_relay_ctx *ctx = p;
+    apl_udf_cb saved = udf_cb;
+    /* The APL side writes this through its address, with a 4-byte memcpy, so
+     * it must stay an int. Initialised to "give up": if the APL relay traps
+     * an error it deliberately writes nothing, and this value stands. */
+    volatile int decision = 0;
+    _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
+
+    ctx->calls++;
+    /* Cleared across the APL callback for the same reason udf_dispatch does
+     * it: while APL runs, the innermost ⎕NA call is whatever APL calls next,
+     * and a user function reached through one that carries no ∇ resolves its
+     * trampoline against that call. Without this the busy-handler path keeps
+     * the hole udf_invoke closes. */
+    udf_cb = 0;
+    ctx->cb((uintptr_t)retries, (uintptr_t)(void *)&decision);
+    udf_cb = saved;
+    return decision;
+}
+
+/* Address of this library instance's version string. sqlite3_libversion()
+ * returns a pointer into libsqlite3's own static data, so two callers that
+ * get the same address are provably bound to the same instance. The APL side
+ * compares it with what its own binding returns: if the shim and the
+ * bindings were linked against different copies, a sqlite3 object made by
+ * one would be handed to the other, which is a syserror and not diagnosable
+ * after the fact. */
+uintptr_t sqlite3apl_version_addr(void) {
+    return (uintptr_t)sqlite3_libversion();
+}
+
+int sqlite3apl_exec(sqlite3 *db, const char *sql, void *ucb, char **errmsg) {
+    apl_udf_cb saved = udf_cb;
+    int rc;
+
+    udf_cb = (apl_udf_cb)ucb;
+    rc = sqlite3_exec(db, sql, 0, 0, errmsg);
+    udf_cb = saved;
+    return rc;
+}
+
+int sqlite3apl_step(sqlite3_stmt *stmt, void *ucb) {
+    apl_udf_cb saved = udf_cb;
+    int rc;
+
+    udf_cb = (apl_udf_cb)ucb;
+    rc = sqlite3_step(stmt);
+    udf_cb = saved;
+    return rc;
+}
+
+int sqlite3apl_busy_exec(sqlite3 *db, const char *sql, void *bcb, void *ucb,
+                         int *calls) {
+    struct busy_relay_ctx ctx;
+    apl_udf_cb saved = udf_cb;
+    int rc;
+
+    ctx.cb = (apl_busy_cb)bcb;
+    ctx.calls = 0;
+    udf_cb = (apl_udf_cb)ucb;
+    sqlite3_busy_handler(db, busy_relay, &ctx);
+    rc = sqlite3_exec(db, sql, 0, 0, 0);
+    /* Unconditional, and before every return: the context is a dead stack
+     * frame the moment this function exits, and both trampolines are dead
+     * with the ⎕NA call. */
+    sqlite3_busy_handler(db, 0, 0);
+    udf_cb = saved;
+    *calls = ctx.calls;
+    return rc;
+}

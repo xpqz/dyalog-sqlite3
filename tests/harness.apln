@@ -20,6 +20,7 @@
 
     Total←0
     Failures←0
+    Root←''
 
     ∇ r←Lib
       ⍝ Which libsqlite3 to bind. The Homebrew symlink tracks the current
@@ -34,6 +35,29 @@
       :If ~⎕NEXISTS r
           r←'libsqlite3.dylib'
       :EndIf
+    ∇
+
+    ∇ r←Shim
+      ⍝ The C shim, built by Run. ⎕NA cannot express a function pointer that
+      ⍝ outlives the call that received it, which is what sqlite3 stores.
+      r←Root,'/c/libsqlite3apl.dylib'
+    ∇
+
+    ∇ BuildShim
+      ⍝ The suite is the shim's build check too: a stale dylib would be tested
+      ⍝ in place of the source in the tree.
+      ⍝
+      ⍝ Lib is passed through, and Root locates the script, because the
+      ⍝ shim has to link against the SAME libsqlite3 the ⎕NA bindings use.
+      ⍝ Two instances in one process hands a sqlite3 object made by one to
+      ⍝ the other, and that is a syserror, not an error message. ⎕SH
+      ⍝ signals on a non-zero exit; the compiler's own diagnostics go to
+      ⍝ stderr, which scripts/test.sh shows.
+      :Trap 0
+          {}⎕SH'SQLITE3_LIB=''',Lib,''' ''',Root,'/scripts/build-shim.sh'''
+      :Else
+          ('shim build failed, see the compiler output above: ',⎕DMX.EM)⎕SIGNAL 11
+      :EndTrap
     ∇
 
     ∇ Ok(msg cond)
@@ -95,8 +119,10 @@
     En←{0::⎕EN ⋄ 0⊣⍺⍺ ⍵}
 
     ∇ n←Run root;file;files;name;ns
+      Root←root
+      BuildShim
       Sqlite←⎕FIX'file://',root,'/sqlite.apln'
-      Sqlite.init Lib
+      Sqlite.init Lib Shim
       ⍝ The library's variables immediately after init, against which the
       ⍝ sweep below compares. init only declares ⎕NA names, which are
       ⍝ functions, so this is exactly the script's own constants.
@@ -124,6 +150,13 @@
       n←Failures
     ∇
 
+    ⍝ The library's deliberate mutable state, excluded from the sweep. The
+    ⍝ callback registries grow by slot, and a slot is blanked rather than
+    ⍝ removed because sqlite3 holds slot numbers as pApp, so their values
+    ⍝ after a run legitimately differ from their values after init. Every
+    ⍝ other library variable is a constant and must not.
+    Registries←'udf_reg' 'agg_acc' 'busy_reg' 'hook_reg'
+
     ∇ r←Vars ns;names
       ⍝ Name AND value. Comparing names alone cannot see an unlocalised
       ⍝ assignment that lands on a name the library already defines, which is
@@ -138,7 +171,7 @@
       ⍝ Pairs, built with {⍵(ns⍎⍵)} and not names,¨values: catenating a
       ⍝ numeric constant onto its name gives a MIXED vector whose first
       ⍝ element is a character, so the failure message would name 'S'.
-      names←{⍵~' '}¨↓ns.⎕NL 2
+      names←({⍵~' '}¨↓ns.⎕NL 2)~Registries
       r←{⍵(ns⍎⍵)}¨names
     ∇
 
