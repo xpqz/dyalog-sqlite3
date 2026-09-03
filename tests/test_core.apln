@@ -451,6 +451,27 @@
       :EndIf
     ∇
 
+    ∇ Test_harness_pins_the_library_outside_the_refixed_namespace
+      ⍝ Run re-⎕FIXes sqlite.apln on every call, and a re-⎕FIX EMPTIES that
+      ⍝ namespace before the script body re-declares anything: measured,
+      ⍝ sqlite3_exec goes from name class 3.6 to 0 in between. That drops the
+      ⍝ last reference to libsqlite3, the image is unmapped, and a sqlite3
+      ⍝ handle held across the call becomes a pointer into unmapped memory.
+      ⍝ Using it is syserror 999, which takes the interpreter down with no
+      ⍝ diagnostic.
+      ⍝
+      ⍝ T.PinLib holds one ⎕NA name against the same library, here in T rather
+      ⍝ than in the namespace being re-⎕FIXed, which keeps the image mapped.
+      ⍝ Measured: a bare re-⎕FIX kills the handle 3 runs of 3 without it and
+      ⍝ 0 of 3 with it.
+      ⍝
+      ⍝ Structural, because the behaviour it guards cannot be asserted from
+      ⍝ inside the suite: the failure is a process death, not a signal, so a
+      ⍝ regression would kill the run rather than fail this test. The
+      ⍝ behavioural evidence lives in docs/prs/54.md, measured on dyalogscript.
+      T.Ok 'the library is pinned outside the re-⎕FIXed namespace' (3.6=T.⎕NC⊂'pin_libsqlite3')
+    ∇
+
     ∇ Test_dylibext_tracks_the_platform
       ⍝ The Dyalog helper library holding MEMCPY and STRLEN is named
       ⍝ differently on every platform and ⎕NA adds no extension of its own, so

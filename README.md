@@ -563,3 +563,21 @@ would display.
 ## NOTE: THIS IS C!
 
 This tracks the underlying API closely. The values returned by, for example, `prepare_v2` are essentially C pointers. No attempts have been made to protect the APL user from the sharp edges this entails: you need to free up resources you're done with (with `finalize` and `close`). If you free a resource that's already been freed, Bad Things may happen.
+
+One sharp edge is not sqlite3's but Dyalog's. **Do not hold an open
+handle across a `⎕FIX` of `sqlite.apln`.** A `⎕FIX` empties the namespace
+before re-running the script, so every `⎕NA` name is momentarily gone,
+which releases libsqlite3 and unmaps it. Any handle you were holding is
+then a pointer into unmapped memory, and using it is `syserror 999`: no
+error you can trap, and the interpreter is gone. Close your handles first,
+or re-open them afterwards.
+
+Calling `init` again is safe, and so is calling it with a different
+library. It is the `⎕FIX` that does the damage, not the re-declaration.
+If you need a handle to survive one, declare any `⎕NA` name against the
+same library in a namespace you are not `⎕FIX`ing; that keeps the image
+mapped:
+
+```apl
+      'pin'⎕NA'P ',lib,'|sqlite3_libversion'
+```

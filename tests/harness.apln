@@ -62,6 +62,25 @@
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
     ∇
 
+    ∇ PinLib
+      ⍝ Keep the libsqlite3 image mapped for the life of this namespace.
+      ⍝
+      ⍝ Run re-⎕FIXes sqlite.apln on every call, and a re-⎕FIX WIPES that
+      ⍝ namespace: measured, sqlite3_exec goes from name class 3.6 to 0
+      ⍝ before init re-declares it. That drops the last reference to the
+      ⍝ library, dyld unmaps the image, and any sqlite3 handle a caller was
+      ⍝ holding becomes a pointer into unmapped memory. Using it afterwards
+      ⍝ is syserror 999, with no diagnostic and no recovery.
+      ⍝
+      ⍝ One ⎕NA name HERE, outside the namespace being re-⎕FIXed, keeps the
+      ⍝ reference count off zero and the handle valid. Measured both ways.
+      ⍝ It cannot live in sqlite.apln itself, since that is the namespace
+      ⍝ the re-⎕FIX empties. Re-declaring on a later call is harmless.
+      ⍝
+      ⍝ Never called: existing purely to be bound.
+      'pin_libsqlite3'⎕NA'P ',Lib,'|sqlite3_libversion'
+    ∇
+
     ∇ BuildShim
       ⍝ The suite is the shim's build check too: a stale dylib would be tested
       ⍝ in place of the source in the tree.
@@ -139,6 +158,9 @@
 
     ∇ n←Run root;files;isnoshim;noshim;shimfiles
       Root←root
+      ⍝ Before the ⎕FIX below, which is the call that would otherwise unmap
+      ⍝ the library and invalidate any handle held across it.
+      PinLib
       BuildShim
       Sqlite←⎕FIX'file://',root,'/sqlite.apln'
       files←⊃⎕NINFO⍠1⊢root,'/tests/test_*.apln'
