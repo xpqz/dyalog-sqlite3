@@ -32,6 +32,19 @@
     sqlite_rc_syms ← 'SQLITE_OK' 'SQLITE_ERROR' 'SQLITE_INTERNAL' 'SQLITE_PERM' 'SQLITE_ABORT' 'SQLITE_BUSY' 'SQLITE_LOCKED' 'SQLITE_NOMEM' 'SQLITE_READONLY' 'SQLITE_INTERRUPT' 'SQLITE_IOERR' 'SQLITE_CORRUPT' 'SQLITE_NOTFOUND' 'SQLITE_FULL' 'SQLITE_CANTOPEN' 'SQLITE_PROTOCOL' 'SQLITE_EMPTY' 'SQLITE_SCHEMA' 'SQLITE_TOOBIG' 'SQLITE_CONSTRAINT' 'SQLITE_MISMATCH' 'SQLITE_MISUSE' 'SQLITE_NOLFS' 'SQLITE_AUTH' 'SQLITE_FORMAT' 'SQLITE_RANGE' 'SQLITE_NOTADB' 'SQLITE_NOTICE' 'SQLITE_WARNING' 'SQLITE_ROW' 'SQLITE_DONE'
     sqlite_rc ← (SQLITE_OK SQLITE_ERROR SQLITE_INTERNAL SQLITE_PERM SQLITE_ABORT SQLITE_BUSY SQLITE_LOCKED SQLITE_NOMEM SQLITE_READONLY SQLITE_INTERRUPT SQLITE_IOERR SQLITE_CORRUPT SQLITE_NOTFOUND SQLITE_FULL SQLITE_CANTOPEN SQLITE_PROTOCOL SQLITE_EMPTY SQLITE_SCHEMA SQLITE_TOOBIG SQLITE_CONSTRAINT SQLITE_MISMATCH SQLITE_MISUSE SQLITE_NOLFS SQLITE_AUTH SQLITE_FORMAT SQLITE_RANGE SQLITE_NOTADB SQLITE_NOTICE SQLITE_WARNING SQLITE_ROW SQLITE_DONE) ← (⍳29),100,101
 
+    ⍝ Access-mode and option flags for open_v2; see
+    ⍝ https://www.sqlite.org/c3ref/c_open_autoproxy.html
+    ⍝ Exactly the flags sqlite3_open_v2 accepts from an application. The rest
+    ⍝ of the SQLITE_OPEN_* family (DELETEONCLOSE, EXCLUSIVE, MAIN_DB, TEMP_DB,
+    ⍝ TRANSIENT_DB, the journal kinds, WAL, AUTOPROXY) belongs to the VFS
+    ⍝ xOpen interface, and handing one to sqlite3_open_v2 is undefined, so
+    ⍝ none of them is exposed here.
+    (SQLITE_OPEN_READONLY SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE) ← 1 2 4
+    (SQLITE_OPEN_URI SQLITE_OPEN_MEMORY) ← 64 128
+    (SQLITE_OPEN_NOMUTEX SQLITE_OPEN_FULLMUTEX) ← 32768 65536
+    (SQLITE_OPEN_SHAREDCACHE SQLITE_OPEN_PRIVATECACHE) ← 131072 262144
+    (SQLITE_OPEN_NOFOLLOW SQLITE_OPEN_EXRESCODE) ← 16777216 33554432
+
     ⍝ Runtime limit categories; see https://www.sqlite.org/c3ref/c_limit_attached.html
     (SQLITE_LIMIT_LENGTH SQLITE_LIMIT_SQL_LENGTH SQLITE_LIMIT_COLUMN SQLITE_LIMIT_EXPR_DEPTH SQLITE_LIMIT_COMPOUND_SELECT SQLITE_LIMIT_VDBE_OP SQLITE_LIMIT_FUNCTION_ARG SQLITE_LIMIT_ATTACHED SQLITE_LIMIT_LIKE_PATTERN_LENGTH SQLITE_LIMIT_VARIABLE_NUMBER SQLITE_LIMIT_TRIGGER_DEPTH SQLITE_LIMIT_WORKER_THREADS SQLITE_LIMIT_PARSER_DEPTH) ← ⍳13
 
@@ -214,6 +227,19 @@
       ⍝ )
       ⍝ https://www.sqlite.org/c3ref/open.html
       ⎕NA'I4 ',lib,'|sqlite3_open <0UTF8[] >P'
+
+      ⍝ int sqlite3_open_v2(
+      ⍝    const char *filename,   /* Database filename (UTF-8) */
+      ⍝    sqlite3 **ppDb,         /* OUT: SQLite db handle */
+      ⍝    int flags,              /* Flags */
+      ⍝    const char *zVfs        /* Name of VFS module to use */
+      ⍝ )
+      ⍝ https://www.sqlite.org/c3ref/open.html
+      ⍝ Declared TWICE, one C function under two names. The default VFS is a
+      ⍝ NULL zVfs, which <0UTF8[] cannot express, and a VFS NAME cannot go
+      ⍝ through P. Same trick the MEMCPY declarations above use.
+      ⎕NA'I4 ',lib,'|sqlite3_open_v2 <0UTF8[] >P I4 P'
+      'sqlite3_open_v2_vfs'⎕NA'I4 ',lib,'|sqlite3_open_v2 <0UTF8[] >P I4 <0UTF8[]'
 
       ⍝ int sqlite3_close(sqlite3*)
       ⍝ https://www.sqlite.org/c3ref/close.html
@@ -662,6 +688,67 @@
           {}sqlite3_close r
           (sqlmsg err msg)⎕SIGNAL 11
       :endif
+    ∇
+
+    ∇ r←open_v2 arg;err;flags;msg;path;vfs
+      ⍝ Open with explicit access flags, and optionally a named VFS.
+      ⍝
+      ⍝ Added alongside open rather than replacing it: sqlite3 ships both
+      ⍝ sqlite3_open and sqlite3_open_v2, and this binding tracks the C API,
+      ⍝ prepare_v2's retained suffix included.
+      ⍝
+      ⍝ open_v2 (filename flags) uses the default VFS; open_v2 (filename flags
+      ⍝ vfs) names one. What open cannot do is REFUSE to create: it is
+      ⍝ sqlite3_open_v2 with READWRITE|CREATE, so a mistyped filename silently
+      ⍝ yields an empty database. READONLY or READWRITE without CREATE
+      ⍝ answers SQLITE_CANTOPEN instead, measured.
+      ⍝
+      ⍝ istext is tested BEFORE the length: ≢ of a bare filename is its
+      ⍝ character count, so a two-character path would otherwise be
+      ⍝ destructured as (filename flags).
+      :If istext arg
+          'open_v2 takes (filename flags), or (filename flags vfs)'⎕SIGNAL 8
+      :ElseIf 2=≢arg
+          (path flags)←arg
+          vfs←''
+      :ElseIf 3=≢arg
+          (path flags vfs)←arg
+      :Else
+          'open_v2 takes (filename flags), or (filename flags vfs)'⎕SIGNAL 8
+      :EndIf
+      ⍝ Checked before ⎕NA sees any of it, so a caller fault names itself
+      ⍝ rather than arriving as a DOMAIN ERROR out of marshalling.
+      :If ~(istext path)∧0≠≢path
+          'filename must be a non-empty character vector'⎕SIGNAL 8
+      :EndIf
+      :If (0≠≢⍴flags)∨0=10|⎕DR flags
+          'flags must be a single number'⎕SIGNAL 8
+      :EndIf
+      ⍝ One condition, not two. An empty character vector IS text (istext ''
+      ⍝ is 1, measured), which is what the two-element form supplies, so a
+      ⍝ non-empty guard on top of this was redundant for every documented
+      ⍝ call. What it did add was an accident: ⍬ as a VFS name passed the
+      ⍝ guard and silently opened the DEFAULT VFS instead of being refused.
+      :If ~istext vfs
+          'VFS name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      'filename' chknul path
+      :If 0=≢vfs
+          (err r)←sqlite3_open_v2 path 1 flags 0
+      :Else
+          'VFS name' chknul vfs
+          (err r)←sqlite3_open_v2_vfs path 1 flags vfs
+      :EndIf
+      :If err ≠ SQLITE_OK
+          ⍝ Same contract as open: a failed open_v2 still returns a live
+          ⍝ handle whose errmsg explains the failure (measured, including for
+          ⍝ an unknown VFS). Read it, close the handle so it does not leak
+          ⍝ unobservably, then signal. Not errdb: the handle must close
+          ⍝ BEFORE the signal, not after.
+          msg←cstr sqlite3_errmsg r
+          {}sqlite3_close r
+          (sqlmsg err msg)⎕SIGNAL 11
+      :EndIf
     ∇
 
     ∇ close db;err;i

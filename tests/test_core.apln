@@ -603,7 +603,7 @@
       ⍝ Result IS the requested value. Shy-ifying any of these blanks a
       ⍝ README transcript or an assertion, so none of them may become shy.
       r←'compileoption_used' 'compileoption_get'
-      r,←'open' 'prepare_v2' 'step' 'row' 'table'
+      r,←'open' 'open_v2' 'prepare_v2' 'step' 'row' 'table'
       r,←'column_count' 'data_count' 'stmt_readonly' 'column_text' 'column_int' 'column_int64' 'column_bytes' 'column_double' 'column_blob' 'column_name' 'column_decltype' 'column_type'
       r,←'last_insert_rowid' 'changes' 'total_changes' 'limit'
       r,←'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index'

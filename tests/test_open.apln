@@ -1,0 +1,214 @@
+:Namespace test_open
+⍝ open_v2: explicit access flags and VFS selection.
+⍝
+⍝ open_v2 is added ALONGSIDE open rather than replacing it. This binding
+⍝ tracks the C API, sqlite3 ships both sqlite3_open and sqlite3_open_v2, and
+⍝ prepare_v2 already keeps the C version suffix, so binding both is
+⍝ faithfulness rather than a compatibility shim.
+⍝
+⍝ These tests need real files: the access flags are about file creation and
+⍝ writability, which :memory: cannot express. coderules 17 is followed the way
+⍝ test_core's own open-placement pin follows it: under $TMPDIR, pre-deleted so a
+⍝ stale file cannot make an assertion pass or fail spuriously, and removed
+⍝ afterwards.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ∇ r←TmpDir
+      ⍝ $TMPDIR with a guaranteed trailing separator. A hard-coded /tmp is not
+      ⍝ this platform's temporary directory and is not writable everywhere.
+      r←2 ⎕NQ'.' 'GetEnvironment' 'TMPDIR'
+      :If 0=≢r
+          r←'/tmp'
+      :EndIf
+      :If '/'≠⊃⌽r
+          r,←'/'
+      :EndIf
+    ∇
+
+    ∇ r←Fresh name
+      ⍝ A path under $TMPDIR with nothing at it. Asserted absent rather than
+      ⍝ assumed: a leftover file from an interrupted run would otherwise make
+      ⍝ the no-create tests pass for the wrong reason.
+      r←TmpDir,'sqlite3-apl-',name,'.db'
+      {}⎕NDELETE⍠1⊢r
+      T.Ok ('nothing at ',r) (~⎕NEXISTS r)
+    ∇
+
+    ∇ Test_open_flag_constants_match_the_header
+      ⍝ Pinned against sqlite3.h, since a wrong bit would silently change the
+      ⍝ access mode rather than fail. Only the flags sqlite3_open_v2 accepts
+      ⍝ from an application are exposed; the VFS xOpen ones are not.
+      T.Eq 1 sqlite3.SQLITE_OPEN_READONLY
+      T.Eq 2 sqlite3.SQLITE_OPEN_READWRITE
+      T.Eq 4 sqlite3.SQLITE_OPEN_CREATE
+      T.Eq 64 sqlite3.SQLITE_OPEN_URI
+      T.Eq 128 sqlite3.SQLITE_OPEN_MEMORY
+      T.Eq 32768 sqlite3.SQLITE_OPEN_NOMUTEX
+      T.Eq 65536 sqlite3.SQLITE_OPEN_FULLMUTEX
+      T.Eq 131072 sqlite3.SQLITE_OPEN_SHAREDCACHE
+      T.Eq 262144 sqlite3.SQLITE_OPEN_PRIVATECACHE
+      T.Eq 16777216 sqlite3.SQLITE_OPEN_NOFOLLOW
+      T.Eq 33554432 sqlite3.SQLITE_OPEN_EXRESCODE
+    ∇
+
+    ∇ Test_open_v2_readonly_will_not_create;en;msg;path
+      ⍝ The headline capability open lacks: refuse to create. open always
+      ⍝ creates, so a typo in a filename silently gives an empty database.
+      path←Fresh 'ro-nocreate'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.open_v2 path sqlite3.SQLITE_OPEN_READONLY
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'names SQLITE_CANTOPEN' (∨/'SQLITE_CANTOPEN'⍷msg)
+      T.Ok 'carries sqlite3 own reason' (∨/'unable to open'⍷msg)
+      T.Ok 'and created nothing' (~⎕NEXISTS path)
+    ∇
+
+    ∇ Test_open_v2_readwrite_without_create_will_not_create;en;path
+      ⍝ The sibling of the above: READWRITE alone is still no-create. Pinning
+      ⍝ only READONLY would leave the flag combination that a caller wanting
+      ⍝ "open an existing database for writing" actually uses.
+      path←Fresh 'rw-nocreate'
+      en←0
+      :Trap 0
+          {}sqlite3.open_v2 path sqlite3.SQLITE_OPEN_READWRITE
+      :Else
+          en←⎕EN
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'created nothing' (~⎕NEXISTS path)
+    ∇
+
+    ∇ Test_open_v2_readwrite_create_makes_a_usable_database;db;path;sh
+      ⍝ The positive control for both tests above: the same call with CREATE
+      ⍝ added must work, or their refusals prove nothing about the flags.
+      path←Fresh 'rw-create'
+      db←sqlite3.open_v2 path (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE)
+      T.Ok 'handle is non-zero' (db≠0)
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (7)'
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t'
+      T.Eq (1 1⍴7) (sqlite3.table sh)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Ok 'the file exists now' (⎕NEXISTS path)
+      {}⎕NDELETE⍠1⊢path
+    ∇
+
+    ∇ Test_open_v2_readonly_reads_but_refuses_a_write;db;en;msg;path;sh
+      ⍝ READONLY is not merely advisory: reads work and a write is refused by
+      ⍝ sqlite3, which is the whole point of opening this way.
+      path←Fresh 'ro-write'
+      db←sqlite3.open_v2 path (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE)
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (7)'
+      sqlite3.close db
+      db←sqlite3.open_v2 path sqlite3.SQLITE_OPEN_READONLY
+      sh←sqlite3.prepare_v2 db 'SELECT i FROM t'
+      T.Eq (1 1⍴7) (sqlite3.table sh)
+      {}sqlite3.finalize sh
+      en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.exec db 'INSERT INTO t VALUES (8)'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'names the readonly refusal' (∨/'readonly'⍷msg)
+      sqlite3.close db
+      {}⎕NDELETE⍠1⊢path
+    ∇
+
+    ∇ Test_open_v2_accepts_a_named_vfs;db;path
+      ⍝ The three-element form selects a VFS by name. Two ⎕NA declarations of
+      ⍝ one C function stand behind this: the default VFS is a NULL pointer,
+      ⍝ which <0UTF8[] cannot express, so the two-element form passes P 0 and
+      ⍝ this one passes a string.
+      path←Fresh 'vfs'
+      db←sqlite3.open_v2 path (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE) 'unix'
+      T.Ok 'handle is non-zero' (db≠0)
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.close db
+      {}⎕NDELETE⍠1⊢path
+    ∇
+
+    ∇ Test_open_v2_unknown_vfs_signals_and_names_it;en;msg;path
+      ⍝ The discriminator for the named-VFS route: a name sqlite3 does not
+      ⍝ know must fault, or the argument could be being ignored entirely.
+      path←Fresh 'vfs-bad'
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.open_v2 path (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE) 'nosuchvfs'
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'names the result symbol' (∨/'SQLITE_ERROR'⍷msg)
+      T.Ok 'names the missing vfs' (∨/'no such vfs'⍷msg)
+      T.Ok 'created nothing' (~⎕NEXISTS path)
+    ∇
+
+    ∇ Test_open_v2_rejects_embedded_nul_in_either_string;en;path
+      ⍝ Same rule as open: <0UTF8[] marshalling truncates at a NUL, so a
+      ⍝ truncated path would open a healthy handle to the wrong database.
+      ⍝ BOTH strings are checked, since either reaches ⎕NA.
+      path←Fresh 'nul'
+      T.Eq 8 ({sqlite3.open_v2 (path,(⎕UCS 0),'ignored') (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE)} T.En 0)
+      T.Eq 8 ({sqlite3.open_v2 path (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE) ('unix',(⎕UCS 0),'x')} T.En 0)
+      T.Ok 'neither refusal created anything' (~⎕NEXISTS path)
+    ∇
+
+    ∇ Test_open_v2_rejects_bad_argument_shapes;msg;path
+      ⍝ Caller faults, refused before ⎕NA sees them, so the diagnostic names
+      ⍝ the mistake rather than surfacing as a DOMAIN ERROR out of marshalling.
+      path←TmpDir,'sqlite3-apl-shape.db'
+      T.Eq 8 ({sqlite3.open_v2 ⍵} T.En path)
+      ⍝ A TWO-character filename is what pins the istext test coming FIRST:
+      ⍝ ≢ of a bare string is its character count, so without that ordering
+      ⍝ 'ab' destructures into filename 'a' and flags 'b', and the diagnostic
+      ⍝ blames the flags instead. Measured: the ⎕EN is 8 either way, so only
+      ⍝ the message tells the two apart, and a mutant dropping the istext
+      ⍝ test passed the whole suite before this assertion existed.
+      msg←{0::⎕DMX.EM ⋄ ''⊣sqlite3.open_v2 ⍵}'ab'
+      T.Ok 'a two-character filename is a shape fault, not a flags fault' (∨/'open_v2 takes'⍷msg)
+      ⍝ The VFS name's own type check, which nothing reached: dropping it left
+      ⍝ the suite fully green, measured. The message carries the assertion,
+      ⍝ because the flags check above answers 8 as well, so the event number
+      ⍝ alone cannot tell which guard fired.
+      msg←{0::⎕DMX.EM ⋄ ''⊣sqlite3.open_v2 ⍵}(path (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE) 5)
+      T.Ok 'a non-text VFS name is refused as such' (∨/'VFS name'⍷msg)
+      ⍝ The flags guard is two conditions ORed, and only the type half was
+      ⍝ reached: 'notanumber' above is a character value. A VECTOR of flags is
+      ⍝ the other half, and it is not decorative. Measured with the shape half
+      ⍝ deleted: this call returns ⎕EN 5, a raw LENGTH ERROR out of ⎕NA
+      ⍝ marshalling, which is precisely what the guard's own comment promises
+      ⍝ it prevents, and the suite stayed green.
+      T.Eq 8 ({sqlite3.open_v2 (⍵ (2 4))} T.En path)
+      msg←{0::⎕DMX.EM ⋄ ''⊣sqlite3.open_v2 ⍵}(path (2 4))
+      T.Ok 'a vector of flags is refused as a shape fault' (∨/'single number'⍷msg)
+      ⍝ And the type half of the same guard, which the vector case above does
+      ⍝ NOT reach: a character SCALAR passes the shape test and only the type
+      ⍝ test refuses it. Each arm of an ORed guard needs its own input, or
+      ⍝ one arm can be deleted with the suite still green. Both measured.
+      T.Eq 8 ({sqlite3.open_v2 (⍵ 'x')} T.En path)
+      ⍝ The filename guard has two arms too. (2 3) above reaches the not-text
+      ⍝ arm; an empty string is the non-empty arm.
+      msg←{0::⎕DMX.EM ⋄ ''⊣sqlite3.open_v2 ⍵}('' (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE))
+      T.Ok 'an empty filename is refused' (∨/'non-empty'⍷msg)
+      ⍝ A numeric empty as the VFS name. It used to pass the guard and open
+      ⍝ the DEFAULT VFS silently, because the guard carried a redundant
+      ⍝ non-empty arm; the guard is one condition now and this refuses.
+      T.Eq 8 ({sqlite3.open_v2 (⍵ (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE) ⍬)} T.En path)
+      T.Eq 8 ({sqlite3.open_v2 (⍵ 1 'unix' 'extra')} T.En path)
+      T.Eq 8 ({sqlite3.open_v2 (2 3)} T.En 0)
+      T.Eq 8 ({sqlite3.open_v2 (⍵ 'notanumber')} T.En path)
+      T.Ok 'no refusal created anything' (~⎕NEXISTS path)
+    ∇
+
+:EndNamespace

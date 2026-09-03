@@ -99,6 +99,35 @@ back as a byte vector (see Binding parameters below). NULL and an empty
 BLOB are indistinguishable from the value alone, so check the column's
 type if the difference matters.
 
+## Opening with explicit flags
+
+`sqlite3.open` is `sqlite3_open`: it always opens read-write and always
+creates the file when it is missing, so a mistyped filename gives you an
+empty database rather than an error. `sqlite3.open_v2` takes explicit
+flags, and optionally a VFS name:
+
+```apl
+      db ← sqlite3.open_v2 'stocks.db' sqlite3.SQLITE_OPEN_READONLY
+      db ← sqlite3.open_v2 'stocks.db' (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE)
+      db ← sqlite3.open_v2 'stocks.db' sqlite3.SQLITE_OPEN_READONLY 'unix'
+```
+
+Exactly one access mode is required: `SQLITE_OPEN_READONLY`,
+`SQLITE_OPEN_READWRITE`, or `SQLITE_OPEN_READWRITE` combined with
+`SQLITE_OPEN_CREATE`. Without `SQLITE_OPEN_CREATE` a missing file gives
+`SQLITE_CANTOPEN` instead of a new database, and a write through a
+read-only connection gives `SQLITE_READONLY`.
+
+The optional flags are `SQLITE_OPEN_URI`, `SQLITE_OPEN_MEMORY`,
+`SQLITE_OPEN_NOMUTEX`, `SQLITE_OPEN_FULLMUTEX`,
+`SQLITE_OPEN_SHAREDCACHE`, `SQLITE_OPEN_PRIVATECACHE`,
+`SQLITE_OPEN_NOFOLLOW` and `SQLITE_OPEN_EXRESCODE`. The remaining
+`SQLITE_OPEN_*` values belong to the VFS layer, not to an application, and
+are not exposed.
+
+Leaving the VFS name out uses the default one. A name sqlite3 does not
+know is an error that names it.
+
 ## User-defined SQL functions
 
 `create_function` registers an APL function as a SQL function on a
