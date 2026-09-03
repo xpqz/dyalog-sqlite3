@@ -43,6 +43,20 @@
       r←Root,'/c/libsqlite3apl.dylib'
     ∇
 
+    ∇ r←ShimNames
+      ⍝ Every ⎕NA name init declares against the shim, which is also exactly
+      ⍝ what its instance-mismatch path expunges (verified against sqlite.apln:
+      ⍝ the declared set and the ⎕EX list are identical). Held here, not in a
+      ⍝ test file, because three checks in two files share it: present in shim
+      ⍝ mode, absent in no-shim mode, and absent again after a switch back.
+      ⍝ One member of a set pinned and its siblings left out is this project's
+      ⍝ most repeated review finding, so the set lives in one place.
+      r←'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_busy_exec'
+      r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
+      r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
+      r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+    ∇
+
     ∇ BuildShim
       ⍝ The suite is the shim's build check too: a stale dylib would be tested
       ⍝ in place of the source in the tree.
@@ -118,36 +132,55 @@
     ⍝ typo raises VALUE ERROR as when the guard under test raises DOMAIN ERROR.
     En←{0::⎕EN ⋄ 0⊣⍺⍺ ⍵}
 
-    ∇ n←Run root;file;files;name;ns
+    ∇ n←Run root;files;isnoshim;noshim;shimfiles
       Root←root
       BuildShim
       Sqlite←⎕FIX'file://',root,'/sqlite.apln'
-      Sqlite.init Lib Shim
-      ⍝ The library's variables immediately after init, against which the
-      ⍝ sweep below compares. init only declares ⎕NA names, which are
-      ⍝ functions, so this is exactly the script's own constants.
-      Clean←Vars Sqlite
       files←⊃⎕NINFO⍠1⊢root,'/tests/test_*.apln'
       ⍝ An empty test set would otherwise report "0 failed" and read as green.
       'no tests/test_*.apln files found'⎕SIGNAL 11/⍨0=≢files
+      ⍝ The mode is namespace-global, so a single file cannot flip it without
+      ⍝ breaking the files after it (#65). test_noshim.apln holds the assertions
+      ⍝ that are true ONLY without a shim; every other file assumes one.
+      isnoshim←{∨/'test_noshim.apln'⍷⍵}¨files
+      noshim←isnoshim/files
+      shimfiles←(~isnoshim)/files
       Total←0 ⋄ Failures←0
+      ⍝ Pass A, shim mode: every file except the no-shim file. This is the
+      ⍝ whole current suite, and the positive control for pass B.
+      Sqlite.init Lib Shim
+      ⍝ The library's variables immediately after init, against which the sweep
+      ⍝ below compares. init only declares ⎕NA names, which are functions, so
+      ⍝ this is exactly the script's own constants. Re-snapshotted per pass
+      ⍝ because HasShim differs between the modes.
+      Clean←Vars Sqlite
+      RunFiles shimfiles
+      ⍝ Runs last, and from here rather than a test file, because it can only
+      ⍝ see a leak left by tests that have ALREADY run and ⎕NINFO's file order
+      ⍝ is not something a test file should rely on.
+      One ⎕THIS 'Test_no_stray_globals'
+      ⍝ Pass B, no-shim mode: the no-shim file alone. Re-init on the same
+      ⍝ ⎕FIXed library flips the mode; no pass-A handle survives the switch.
+      Sqlite.init Lib
+      Clean←Vars Sqlite
+      RunFiles noshim
+      One ⎕THIS 'Test_no_stray_globals'
+      ⎕←'TESTS-RESULT total=',(⍕Total),' failed=',⍕Failures
+      n←Failures
+    ∇
+
+    ∇ RunFiles files;file;name;ns
+      ⍝ ⎕FIX each test file, inject sqlite3 and T (Dyalog resolves unqualified
+      ⍝ names in the containing namespace only, never up the chain to #, so a
+      ⍝ test would not otherwise see them), and run every niladic Test_*.
       :For file :in files
           ns←⎕FIX'file://',file
-          ⍝ Dyalog resolves unqualified names in the containing namespace only,
-          ⍝ never up the chain to #, so inject what each test file needs instead
-          ⍝ of making every test spell out #.sqlite3 and #.T.
           ns.sqlite3←Sqlite
           ns.T←⎕THIS
           :For name :in {⍵/⍨'Test_'∘≡¨5↑¨⍵}ns.⎕NL ¯3
               One ns name
           :EndFor
       :EndFor
-      ⍝ Runs last, and from here rather than from a test file, because it can
-      ⍝ only see a leak left by tests that have ALREADY run and ⎕NINFO's file
-      ⍝ order is not something a test file should have to rely on.
-      One ⎕THIS 'Test_no_stray_globals'
-      ⎕←'TESTS-RESULT total=',(⍕Total),' failed=',⍕Failures
-      n←Failures
     ∇
 
     ⍝ The library's deliberate mutable state, excluded from the sweep. The

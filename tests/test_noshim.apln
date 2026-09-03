@@ -1,0 +1,271 @@
+:Namespace test_noshim
+⍝ Option C: the shim is optional. This file runs ONLY in the harness's
+⍝ no-shim pass, under init with the library alone. Its assertions are true
+⍝ only when no shim is loaded, so it is excluded from the shim pass.
+⍝
+⍝ Two things are checked: the whole non-callback surface works against raw
+⍝ sqlite3 with no shim, and every callback-registration entry point refuses
+⍝ with a caller fault (⎕EN 8) naming the shim, rather than a VALUE ERROR on
+⍝ an undeclared shim name or a crash.
+⍝
+⍝ The positive controls live in the shim pass: the same surface calls pass
+⍝ there through the existing suite, and the same registration calls succeed
+⍝ there in test_udf, test_agg and test_hooks. sqlite3 and T are injected by
+⍝ T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ∇ db←Fixture
+      ⍝ A small populated table on a fresh in-memory connection.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, s TEXT, r REAL)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1, ''a'', 1.5), (2, ''b'', 2.5), (3, ''c'', 3.5)'
+    ∇
+
+    ∇ Test_noshim_mode_flag_is_zero
+      ⍝ Axis 1: init with the library alone selects no-shim mode.
+      T.Eq 0 sqlite3.HasShim
+    ∇
+
+    ∇ Test_noshim_shim_names_are_absent;nc
+      ⍝ No-shim init must not leave the shim ⎕NA names bound, so no-shim mode
+      ⍝ cannot reach a stale trampoline. ⎕NC 0 is an undefined name; a bound
+      ⍝ ⎕NA function is 3.6, which is what the shim pass shows.
+      nc←sqlite3.⎕NC T.ShimNames
+      T.Ok 'the probe names a real set' (0≠≢nc)
+      T.Ok 'no shim ⎕NA name is bound in no-shim mode' (0=nc)
+    ∇
+
+    ∇ Test_noshim_exec_and_table;db;r;sh
+      ⍝ Axis 2: exec and table over the raw path.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, s, r FROM t ORDER BY i'
+      r←sqlite3.table sh
+      T.Eq (3 3) (⍴r)
+      T.Eq (1 'a' 1.5) (r[0;])
+      T.Eq (3 'c' 3.5) (r[2;])
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_step_and_row;db;sh
+      ⍝ step over the raw path returns ROW then DONE, and row reads a row.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT i, s FROM t WHERE i = 2'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq (2 'b') (sqlite3.row sh)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_exec_signals_on_bad_sql;db;msg
+      ⍝ The no-shim exec branch is new code with its own error handling: it
+      ⍝ reads sqlite3's errmsg with cstr, frees it, and formats through
+      ⍝ sqlmsg. Only the success path is exercised above, and this is the
+      ⍝ half where a wrong ⎕EN, a dropped free or a mangled message would
+      ⍝ hide. Counterpart to test_core's Test_exec_signals_on_bad_sql and
+      ⍝ Test_exec_error_message_names_the_fault, which measure the shim path.
+      db←sqlite3.open ':memory:'
+      T.Eq 11 ({sqlite3.exec ⍵ 'THIS IS NOT SQL'} T.En db)
+      msg←''
+      :Trap 11
+          sqlite3.exec db 'SELECT * FROM no_such_table'
+      :Else
+          msg←⎕DMX.EM
+      :EndTrap
+      T.Ok 'exec signalled something' (0≠≢msg)
+      T.Ok 'message names the missing table' (∨/'no_such_table'⍷msg)
+      T.Ok 'message carries the sqlite3 result symbol' (∨/'SQLITE_ERROR'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_step_signals_on_error;db;en;msg;sh
+      ⍝ The other half of the no-shim branch: step's non-ROW/DONE rc must
+      ⍝ still signal ⎕EN 11 with sqlite3's own explanation, reached through
+      ⍝ sqlite3_db_handle. Counterpart to test_core's
+      ⍝ Test_step_signals_on_error, which measures the shim path.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE nn (i INTEGER NOT NULL)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO nn VALUES (?)'
+      {}sqlite3.bind_null sh 1
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.step sh
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'message names the constraint' (∨/'NOT NULL constraint failed'⍷msg)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_bind_roundtrips;db;sh
+      ⍝ The bind family and the column family, no shim: every type round-trips.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER, s TEXT, r REAL, b BLOB, n)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (?, ?, ?, ?, ?)'
+      sqlite3.bind sh (42 'text' 2.5 (⊂1 2 3) ⎕NULL)
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      sqlite3.finalize sh
+      sh←sqlite3.prepare_v2 db 'SELECT i, s, r, b, n FROM t'
+      T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+      T.Eq 42 (sqlite3.column_int64 sh 0)
+      T.Eq 'text' (sqlite3.column_text sh 1)
+      T.Eq 2.5 (sqlite3.column_double sh 2)
+      T.Eq (1 2 3) (sqlite3.column_blob sh 3)
+      T.Eq sqlite3.SQLITE_NULL (sqlite3.column_type sh 4)
+      sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_changes_and_rowid;db
+      ⍝ The connection-info calls do not touch the shim.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)'
+      sqlite3.exec db 'INSERT INTO t (s) VALUES (''a''), (''b'')'
+      T.Eq 2 (sqlite3.changes db)
+      T.Eq 2 (sqlite3.last_insert_rowid db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_prepare_still_refuses_two_statements;db
+      ⍝ prepare_v2 never used the shim; its single-statement rule is unchanged.
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.prepare_v2 ⍵ 'SELECT 1; SELECT 2'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_create_function_refuses;db
+      ⍝ Axis 3: the eleven registration functions and the busy_exec operator
+      ⍝ each refuse with ⎕EN 8 in no-shim mode.
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.create_function ⍵ 'f' 1 '{⊃⍵}'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_create_aggregate_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.create_aggregate ⍵ 'g' 1 '{⍵}' '{⍵}'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_delete_function_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.delete_function ⍵ 'f' 1} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_busy_handler_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.busy_handler ⍵ '{1}'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_delete_busy_handler_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.delete_busy_handler ⍵} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_busy_exec_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({{1} sqlite3.busy_exec (⍵ 'SELECT 1')} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_update_hook_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.update_hook ⍵ '{⍵}'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_commit_hook_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.commit_hook ⍵ '{0}'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_rollback_hook_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.rollback_hook ⍵ '{⍵}'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_delete_update_hook_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.delete_update_hook ⍵} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_delete_commit_hook_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.delete_commit_hook ⍵} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_delete_rollback_hook_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.delete_rollback_hook ⍵} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_refusal_message_names_the_shim;db;msg
+      ⍝ The refusal is diagnosable: the message says a shim is needed, not a
+      ⍝ bare VALUE ERROR on an undeclared name.
+      db←sqlite3.open ':memory:'
+      msg←{0::⎕DMX.EM ⋄ ''⊣sqlite3.create_function ⍵ 'f' 1 '{⊃⍵}'}db
+      T.Ok 'refusal message is non-empty' (0≠≢msg)
+      T.Ok 'refusal message names the shim' (∨/'shim'⍷msg)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_refusal_registers_nothing;before;db
+      ⍝ A refused registration must not touch the registry at all: the gate
+      ⍝ sits above every write, so a caller who traps the fault sees it
+      ⍝ unchanged. The whole registry is snapshotted and compared with ≡
+      ⍝ rather than counting free slots, because udf_slot APPENDS a blank
+      ⍝ slot when none is free, and a count of blanks cannot tell an
+      ⍝ untouched registry from one that gained a populated entry.
+      db←sqlite3.open ':memory:'
+      before←sqlite3.udf_reg
+      {}{0::0 ⋄ sqlite3.create_function ⍵ 'f' 1 '{⊃⍵}'}db
+      T.Eq before sqlite3.udf_reg
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_switch_to_shim_enables_a_udf;db;r;sh
+      ⍝ Axis 4: re-initialising WITH the shim lifts the refusal, and a UDF
+      ⍝ then works. The mode is namespace-global, so this test flips it and
+      ⍝ restores no-shim in a guard so the rest of the pass is unaffected.
+      ⍝ Measured on dyalogscript: re-init is safe as long as no handle
+      ⍝ survives across it, which is why the connection is opened after the
+      ⍝ switch and closed before the restore.
+      :Trap 0
+          sqlite3.init T.Lib T.Shim
+          T.Eq 1 sqlite3.HasShim
+          db←sqlite3.open ':memory:'
+          sqlite3.exec db 'CREATE TABLE t (s TEXT)'
+          sqlite3.exec db 'INSERT INTO t VALUES (''ab''), (''cd'')'
+          sqlite3.create_function db 'aplrev' 1 '{⌽⊃⍵}'
+          sh←sqlite3.prepare_v2 db 'SELECT aplrev(s) FROM t ORDER BY s'
+          r←sqlite3.table sh
+          sqlite3.finalize sh
+          sqlite3.close db
+          T.Eq (2 1⍴'ba' 'dc') r
+      :Else
+          sqlite3.init T.Lib
+          (⎕DMX.EM)⎕SIGNAL ⎕DMX.EN
+      :EndTrap
+      sqlite3.init T.Lib
+      T.Eq 0 sqlite3.HasShim
+      ⍝ The flag returning to 0 is not sufficient. Test_no_stray_globals walks
+      ⍝ ⎕NL 2 and so never sees a ⎕NA-declared function, and the absence check
+      ⍝ above runs before this test does (⎕NL ¯3 order is alphabetical), so a
+      ⍝ switch back that reset the flag while leaving a shim name bound would
+      ⍝ pass the entire suite unnoticed.
+      T.Ok 'switching back expunges the shim names again' (0=sqlite3.⎕NC T.ShimNames)
+    ∇
+
+:EndNamespace
