@@ -577,10 +577,20 @@
       :endif
     ∇
 
-    ∇ db errdb rc
-      ⍝ errch with the db's own explanation, reached through the live handle.
+    ∇ db errdb rc;msg
+      ⍝ The db's own explanation, reached through the handle.
+      ⍝
+      ⍝ A NULL handle has none to give: sqlite3 hardwires
+      ⍝ sqlite3_errmsg(NULL) to the string 'out of memory' (measured), which
+      ⍝ describes nothing about the fault and contradicts the symbol beside
+      ⍝ it. The symbol therefore stands alone, which is the shape sqlmsg
+      ⍝ already renders for an empty message, so no new message form appears.
       :if rc ≠ SQLITE_OK
-          (sqlmsg rc (cstr sqlite3_errmsg db))⎕SIGNAL 11
+          msg←''
+          :if db ≠ 0
+              msg←cstr sqlite3_errmsg db
+          :endif
+          (sqlmsg rc msg)⎕SIGNAL 11
       :endif
     ∇
 

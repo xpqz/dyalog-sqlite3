@@ -931,6 +931,52 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_errdb_null_handle_drops_the_meaningless_errmsg;call;db;en;live;msg
+      ⍝ sqlite3 hardwires sqlite3_errmsg(NULL) to the string 'out of memory'
+      ⍝ (measured), which describes nothing about the fault, so errdb must not
+      ⍝ append it. The WHOLE message is compared, not just its head: an
+      ⍝ assertion matching the symbol alone passes with the nonsense tail
+      ⍝ still attached, which is exactly how this survived being pinned by
+      ⍝ Test_busy_timeout_and_extended_result_codes_check_their_rc.
+      ⍝
+      ⍝ All three reachable NULL-handle routes, not one: errdb is shared by
+      ⍝ open, close, prepare_v2, step and the whole bind_* family, and pinning
+      ⍝ one caller of a shared guard is how a sibling gets left behind.
+      ⍝
+      ⍝ Rejecting a NULL handle is well defined only where
+      ⍝ SQLITE_ENABLE_API_ARMOR is compiled in; without it NULL is undefined
+      ⍝ behaviour and this probe would take the interpreter down rather than
+      ⍝ fail, so the build is checked BEFORE the probe rather than around it.
+      T.Ok 'this probe needs SQLITE_ENABLE_API_ARMOR' (1=sqlite3.compileoption_used 'ENABLE_API_ARMOR')
+      ⍝ ⍎ against the library namespace carries literals only, since a name
+      ⍝ from this one would not resolve there.
+      :For call :In 'prepare_v2 0 ''SELECT 1''' 'busy_timeout 0 5000' 'extended_result_codes 0 1'
+          en←0 ⋄ msg←''
+          :Trap 0
+              {}sqlite3.⍎call
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq (call 11) (call en)
+          T.Eq (call 'Sqlite3 error: SQLITE_MISUSE') (call msg)
+      :EndFor
+      ⍝ The positive control, and it is load-bearing: deleting the errmsg
+      ⍝ lookup outright satisfies every assertion above. On a LIVE handle
+      ⍝ sqlite3's own text is the entire diagnostic and must survive.
+      ⍝ Substrings, not the whole string, so sqlite3 rewording its message
+      ⍝ does not fail a correct binding.
+      db←sqlite3.open ':memory:'
+      live←''
+      :Trap 11
+          {}sqlite3.prepare_v2 db 'SELECT * FROM no_such_table'
+      :Else
+          live←⎕DMX.EM
+      :EndTrap
+      T.Ok 'live handle keeps the result symbol' (∨/'SQLITE_ERROR'⍷live)
+      T.Ok 'live handle keeps sqlite3 own explanation' (∨/'no_such_table'⍷live)
+      sqlite3.close db
+    ∇
+
     ∇ Test_prepare_error_names_the_fault;db;msg
       ⍝ sqlite3_errmsg knows WHAT went wrong; rcsym only knows the code.
       ⍝ The message carries both: 'Sqlite3 error: SQLITE_ERROR: no such
