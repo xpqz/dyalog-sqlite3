@@ -51,31 +51,57 @@
     ∇
 
     dyalib ← 'dyalog64',dylibext ⊃'.'⎕WG'APLVersion'
-    'get'⎕NA dyalib,'|STRNCPY >U1[] P U4'
-    'memcpy'⎕NA dyalib,'|MEMCPY >U1[] P U4'
+
+    ⍝ char *strncpy(char *dst, const char *src, size_t n)
+    ⍝ Copy a NUL-terminated C string into an APL byte array. No result
+    ⍝ declared: strncpy returns dst, which the caller already has.
+    'get'⎕NA dyalib,'|STRNCPY >U1[] P P'
+
+    ⍝ void *memcpy(void *dst, const void *src, size_t n)
+    ⍝ Copy n bytes out of C memory, for a value that may contain NULs and so
+    ⍝ cannot go through strncpy.
+    'memcpy'⎕NA dyalib,'|MEMCPY >U1[] P P'
+
+    ⍝ size_t strlen(const char *s)
     'len'⎕NA 'P ',dyalib,'|STRLEN P'
+
     ⍝ void *memcpy(void *dst, const void *src, size_t n)
     ⍝ Declared with no result: memcpy returns dst, which the caller already
-    ⍝ has. Writes an int through an address C handed us — the
-    ⍝ ⎕NA callback trampoline discards the APL function's result, so a
-    ⍝ handler's decision can only reach C through memory it addresses.
+    ⍝ has. Writes an int through an address C handed us. The ⎕NA callback
+    ⍝ trampoline discards the APL function's result, so a handler's decision
+    ⍝ can only reach C through memory it addresses.
     'poke_int'⎕NA dyalib,'|MEMCPY P <I4[] P'
-    ⍝ Read an array of pointers out of C memory. sqlite3 hands a user
-    ⍝ function its arguments as a sqlite3_value** — an address APL has to
-    ⍝ dereference to reach the individual values.
-    'peek_ptr'⎕NA dyalib,'|MEMCPY >P[] P U4'
+
     ⍝ void *memcpy(void *dst, const void *src, size_t n)
-    ⍝ Read SIGNED 64-bit words out of C memory. Separate from peek_ptr because
-    ⍝ a rowid is signed and P is not: read as a pointer, a negative rowid comes
-    ⍝ back as a value near 2*64.
-    'peek_i64'⎕NA dyalib,'|MEMCPY >I8[] P U4'
+    ⍝ Read an array of pointers out of C memory. sqlite3 hands a user
+    ⍝ function its arguments as a sqlite3_value**, an address APL has to
+    ⍝ dereference to reach the individual values.
+    'peek_ptr'⎕NA dyalib,'|MEMCPY >P[] P P'
+
+    ⍝ void *memcpy(void *dst, const void *src, size_t n)
+    ⍝ Read SIGNED 64-bit words out of C memory. Separate from peek_ptr
+    ⍝ because a rowid is signed and P is not: read as a pointer, a negative
+    ⍝ rowid comes back as a value near 2*64.
+    'peek_i64'⎕NA dyalib,'|MEMCPY >I8[] P P'
+
     ⍝ void *memcpy(void *dst, const void *src, size_t n)
     ⍝ Write a pointer-width value into C memory. An aggregate's block belongs
     ⍝ to sqlite3, which zeroes it on allocation and frees it when the
-    ⍝ aggregate concludes — the one storage whose lifetime is exactly the
+    ⍝ aggregate concludes: the one storage whose lifetime is exactly the
     ⍝ aggregate instance's, and so the only safe place to record which
     ⍝ APL-side accumulator is that instance's.
     'poke_ptr'⎕NA dyalib,'|MEMCPY P <P[] P'
+
+    ⍝ Every size_t above is declared P, the platform's own width, measured at
+    ⍝ 8 bytes. U4 truncates a size above 2*32 and no call here can reach one:
+    ⍝ the literals are 4, 8 and 16, the argument vector is 8×argc where
+    ⍝ sqlite3 caps arity in the low thousands, and every length comes from
+    ⍝ column_bytes, value_bytes or strlen. A blob or string length is always
+    ⍝ below 2*31, because sqlite3 clamps SQLITE_LIMIT_LENGTH to its
+    ⍝ compile-time maximum: 1000000000 in this build, and 2147483645 at the
+    ⍝ largest sqlite3 permits. The width is declared faithfully regardless,
+    ⍝ since one prototype disagreeing with itself across six declarations is
+    ⍝ how the next one gets it wrong.
 
     ⍝ Registered APL user functions, one item per slot: (db name nargs
     ⍝ space step final), or ⍬ for a free slot. final is '' for a scalar

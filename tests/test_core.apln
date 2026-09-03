@@ -428,6 +428,29 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_helper_size_params_are_all_pointer_width;bad;decls;src;trim
+      ⍝ MEMCPY and STRNCPY both take size_t n, and size_t is 8 bytes on this
+      ⍝ platform (measured in C), so every one of these declarations must
+      ⍝ spell that parameter P. U4 truncates a size above 2*32.
+      ⍝
+      ⍝ Checked against the SOURCE TEXT, not by calling anything, because the
+      ⍝ width has no runtime observable at the sizes this library passes: the
+      ⍝ equivalent mutation runs clean on both routes. That absence of an
+      ⍝ observable is exactly what let six declarations of two prototypes
+      ⍝ disagree with themselves, so the invariant is pinned where it lives.
+      src←⊃⎕NGET (T.Root,'/sqlite.apln') 1
+      decls←(∨/¨{('|MEMCPY '⍷⍵)∨'|STRNCPY '⍷⍵}¨src)/src
+      T.Ok 'the probe found every declaration' (6=≢decls)
+      ⍝ The size parameter is the last type in the declaration string, so the
+      ⍝ line ends with P and the closing quote. Right-trimmed first, since a
+      ⍝ trailing blank would otherwise fail a correct declaration.
+      trim←{⍵↓⍨-+/∧\⌽' '=⍵}
+      bad←((⊂'P''')≢¨¯2↑¨trim¨decls)/decls
+      :If 0≠≢bad
+          ('size_t not declared P: ',⊃{⍺,' / ',⍵}/bad)⎕SIGNAL 8
+      :EndIf
+    ∇
+
     ∇ Test_dylibext_tracks_the_platform
       ⍝ The Dyalog helper library holding MEMCPY and STRLEN is named
       ⍝ differently on every platform and ⎕NA adds no extension of its own, so
