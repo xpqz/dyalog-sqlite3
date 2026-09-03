@@ -115,8 +115,54 @@
     ⍝ removed, for the same reason udf_reg's and busy_reg's are.
     hook_reg←⍬
 
-    ∇ init(lib shim);msg
+    ⍝ Whether init was given a shim. Defined at script level so a namespace
+    ⍝ whose first init was REFUSED still answers, rather than reporting an
+    ⍝ undefined name where it should name a missing init. A refused init
+    ⍝ deliberately leaves the previous value: it changed no declaration, so
+    ⍝ the previous mode still describes the namespace.
+    has_shim←0
+
+    ∇ r←shimnames
+      ⍝ Every ⎕NA name init declares against the shim. One list, because init
+      ⍝ expunges it in two places: when no shim was given, and when the shim
+      ⍝ turns out to be bound to a different libsqlite3 instance.
+      r←'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_busy_exec'
+      r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
+      r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
+      r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+    ∇
+
+    ∇ init arg;lib;msg;shim
       ⍝ Map a subset of the sqlite3 C-API to Dyalog APL.
+      ⍝
+      ⍝ Two forms. A bare library path selects NO-SHIM mode: the whole
+      ⍝ non-callback surface works against raw sqlite3, and every callback
+      ⍝ registration refuses, because ⎕NA cannot hold a function pointer
+      ⍝ sqlite3 stores and calls later. A (library shim) pair selects shim
+      ⍝ mode, where registration works. The library must be the one the shim
+      ⍝ was built against; the check at the end of this function refuses a
+      ⍝ mismatch rather than letting it become a syserror.
+      :If istext arg
+          lib←arg
+          shim←''
+      :ElseIf 2=≢arg
+          (lib shim)←arg
+      :Else
+          'init takes a library path, or a (library shim) pair'⎕SIGNAL 8
+      :EndIf
+      ⍝ Both paths are checked before any ⎕NA sees them. Measured: a numeric
+      ⍝ element arrives as a DOMAIN ERROR out of ⎕NA and an empty one as a
+      ⍝ FILE ERROR, and neither names what the caller got wrong.
+      :If ~(istext lib)∧0≠≢lib
+          'library path must be a non-empty character vector'⎕SIGNAL 8
+      :EndIf
+      :If (0≠≢shim)∧~istext shim
+          'shim path must be a character vector'⎕SIGNAL 8
+      :EndIf
+      ⍝ Cleared before anything is declared, so a signal out of the shim
+      ⍝ checks below cannot leave the flag claiming a mode this namespace is
+      ⍝ not in. Set to 1 only once the shim is bound AND verified.
+      has_shim←0
 
       ⍝ const char *sqlite3_libversion(void);
       ⎕NA'P ',lib,'|sqlite3_libversion'
@@ -419,6 +465,16 @@
       ⍝ https://www.sqlite.org/c3ref/result_blob.html
       ⎕NA lib,'|sqlite3_result_error P <0UTF8[] I4'
 
+      :If 0=≢shim
+          ⍝ No-shim mode ends here, with every sqlite3_* name declared and no
+          ⍝ shim name bound. The ⎕EX matters when this namespace was inited
+          ⍝ WITH a shim earlier: the names would otherwise stay bound, and a
+          ⍝ gate that regressed could then reach a trampoline that belongs to
+          ⍝ no live ⎕NA call.
+          {}⎕EX shimnames
+          :Return
+      :EndIf
+
       ⍝ int sqlite3apl_busy_exec(sqlite3 *db, const char *sql,
       ⍝                          void *bcb, void *ucb, int *calls)
       ⍝ c/sqlite3apl.c — see busy_exec. cb is Dyalog's ∇ trampoline, which
@@ -426,10 +482,9 @@
       ⍝ int. The trampoline reads all 64 bits of its first argument, so a
       ⍝ narrower typedef leaves the retry count carrying dirty high bits.
       ⍝ This and the shim declarations below come after every sqlite3
-      ⍝ binding, so a missing or unbuildable shim still leaves every
-      ⍝ sqlite3_* name declared. That is now the limit of what survives:
-      ⍝ exec and step route through the shim, so SQL execution itself is
-      ⍝ not available without it.
+      ⍝ binding, and after the no-shim return above, so no-shim mode leaves
+      ⍝ the whole base API declared. exec and step branch on has_shim; only
+      ⍝ the callback registrations need what follows.
       ⎕NA'I4 ',shim,'|sqlite3apl_busy_exec P <0UTF8[] ∇(P P) ∇(P P P P) >I4'
 
       ⍝ int sqlite3apl_exec(sqlite3 *db, const char *sql, void *ucb,
@@ -486,9 +541,10 @@
           ⍝ busy_exec anyway would otherwise get the syserror this check
           ⍝ exists to prevent — same rule bind follows for a mid-vector
           ⍝ refusal.
-          {}⎕EX'sqlite3apl_busy_exec' 'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr' 'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr' 'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+          {}⎕EX shimnames
           msg ⎕SIGNAL 11
       :EndIf
+      has_shim←1
     ∇
 
     ∇ r ← rcsym rc;idx;prim
@@ -653,12 +709,18 @@
       ⍝ sqlite3_step never actually returns SQLITE_OK (only ROW, DONE, or an
       ⍝ error code), so the allowlist names only what is real and table's
       ⍝ residual check has exactly one live case to guard.
-      ⍝ Through the shim, for the same reason exec is: a user function must
-      ⍝ have a live trampoline while the statement runs.
-      cb_err←⍬ ⋄ cb_kind←¯1
-      r ← sqlite3apl_step sqlite3_stmt(⎕OR'udf_relay')
-      :If 0≠≢cb_err
-          ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+      ⍝ Through the shim when there is one, for the same reason exec is: a
+      ⍝ user function must have a live trampoline while the statement runs.
+      ⍝ Without a shim nothing can have been registered, so the raw call is
+      ⍝ equivalent.
+      :If has_shim
+          cb_err←⍬ ⋄ cb_kind←¯1
+          r ← sqlite3apl_step sqlite3_stmt(⎕OR'udf_relay')
+          :If 0≠≢cb_err
+              ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+          :EndIf
+      :Else
+          r ← sqlite3_step sqlite3_stmt
       :EndIf
       :if ~r∊SQLITE_ROW SQLITE_DONE
           (sqlite3_db_handle sqlite3_stmt) errdb r
@@ -790,20 +852,26 @@
 
     ∇ exec(db sql);cb_err;cb_kind;errmsg;msg;rc
       ⍝ The last argument (the returned error message string) must be freed.
-      ⍝ Note: we can't use the callback feature without writing C.
       ⍝
-      ⍝ Runs through the shim so that a user function registered by
-      ⍝ create_function has a live trampoline for the duration: ⎕NA's ∇ dies
-      ⍝ with the call that received it, so every entry point that can
-      ⍝ execute SQL has to supply its own.
+      ⍝ Two paths. With a shim the call goes through it, so that a function
+      ⍝ registered by create_function has a live trampoline for the duration:
+      ⍝ ⎕NA's ∇ dies with the call that received it, so every entry point
+      ⍝ that can execute SQL must supply its own. Without a shim nothing can
+      ⍝ have been registered, so there is no callback to relay and the raw
+      ⍝ call is equivalent as well as cheaper. The error tail is shared:
+      ⍝ both paths yield an rc and an errmsg sqlite3 allocated.
       'SQL' chknul sql
-      cb_err←⍬ ⋄ cb_kind←¯1
-      (rc errmsg) ← sqlite3apl_exec db sql(⎕OR'udf_relay')1
-      :If 0≠≢cb_err
-          ⍝ sqlite3 allocated errmsg when it aborted the statement; free on
-          ⍝ this path too. The APL fault outranks sqlite3's report of it.
-          sqlite3_free errmsg
-          ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+      :If has_shim
+          cb_err←⍬ ⋄ cb_kind←¯1
+          (rc errmsg) ← sqlite3apl_exec db sql(⎕OR'udf_relay')1
+          :If 0≠≢cb_err
+              ⍝ sqlite3 allocated errmsg when it aborted the statement; free
+              ⍝ on this path too. The APL fault outranks sqlite3's report.
+              sqlite3_free errmsg
+              ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+          :EndIf
+      :Else
+          (rc errmsg) ← sqlite3_exec db sql 0 0 1
       :EndIf
       :if rc ≠ 0
           ⍝ errmsg is NULL when sqlite3 bails before writing it (e.g. MISUSE
@@ -858,6 +926,7 @@
     ∇
 
     ∇ r←(handler busy_exec)(db sql);brc;calls;cb_err;cb_kind;rc;slot
+      chkshim 'busy_exec'
       ⍝ Run sql with handler installed as this connection's busy handler for
       ⍝ the duration of the call. handler is called with sqlite3's retry
       ⍝ count and returns nonzero to retry, 0 to give up. Result is
@@ -973,6 +1042,7 @@
     ∇
 
     ∇ {r}←busy_handler(db fn);slot;space
+      chkshim 'busy_handler'
       ⍝ Register an APL busy handler on this connection. Unlike busy_exec's
       ⍝ operand it stays registered — until delete_busy_handler, busy_timeout,
       ⍝ or close — and fires on any later contended statement run through
@@ -1005,6 +1075,7 @@
     ∇
 
     ∇ {r}←delete_busy_handler db;slot
+      chkshim 'delete_busy_handler'
       ⍝ Unregister. sqlite3's own idiom is busy_handler with a NULL callback,
       ⍝ so this is the same C call — which also clears any busy_timeout, that
       ⍝ being a busy handler too.
@@ -1050,6 +1121,7 @@
     ∇
 
     ∇ update_hook(db fn)
+      chkshim 'update_hook'
       ⍝ Register an APL function to be told about every row-level INSERT,
       ⍝ UPDATE and DELETE on this connection. Fire-and-forget: the C callback
       ⍝ returns void, so nothing the hook answers can veto or alter the change.
@@ -1061,6 +1133,7 @@
     ∇
 
     ∇ commit_hook(db fn)
+      chkshim 'commit_hook'
       ⍝ Register an APL function to be asked, immediately before each commit
       ⍝ on this connection, whether to allow it. Called MONADICALLY with the
       ⍝ connection handle; a NONZERO answer converts the COMMIT into a
@@ -1074,6 +1147,7 @@
     ∇
 
     ∇ rollback_hook(db fn)
+      chkshim 'rollback_hook'
       ⍝ Register an APL function to be told about every rollback on this
       ⍝ connection, including one a commit hook caused by vetoing. Called
       ⍝ MONADICALLY with the connection handle; fire-and-forget.
@@ -1081,15 +1155,18 @@
     ∇
 
     ∇ delete_update_hook db
+      chkshim 'delete_update_hook'
       ⍝ Unregister. sqlite3's own idiom is the same call with a NULL callback.
       hook_unregister db UDF_UPDATE
     ∇
 
     ∇ delete_commit_hook db
+      chkshim 'delete_commit_hook'
       hook_unregister db UDF_COMMIT
     ∇
 
     ∇ delete_rollback_hook db
+      chkshim 'delete_rollback_hook'
       hook_unregister db UDF_ROLLBACK
     ∇
 
@@ -1246,6 +1323,7 @@
     ∇
 
     ∇ {r}←create_function(db name nargs fn);slot;space
+      chkshim 'create_function'
       ⍝ Register an APL function as a SQL function on this connection. It
       ⍝ stays registered until delete_function or close, and is callable
       ⍝ from any later exec or prepare_v2/step on that connection.
@@ -1283,6 +1361,7 @@
     ∇
 
     ∇ {r}←create_aggregate(db name nargs step final);slot;space
+      chkshim 'create_aggregate'
       ⍝ Register an APL aggregate — a SUM-shaped SQL function — on this
       ⍝ connection. step and final are APL expressions, resolved in the
       ⍝ CALLER's namespace on every invocation, exactly as create_function's
@@ -1314,6 +1393,7 @@
     ∇
 
     ∇ {r}←delete_function(db name nargs);slot
+      chkshim 'delete_function'
       ⍝ Unregister. sqlite3's own idiom is create_function with a NULL
       ⍝ xFunc, so this is the same C call, not a second entry point — and
       ⍝ it does not distinguish an APL function from one of sqlite3's own,
@@ -1789,6 +1869,17 @@
       :else
           r←¯4
       :endif
+    ∇
+
+    ∇ chkshim noun
+      ⍝ Refuse a callback registration when init was given no shim. A caller
+      ⍝ fault, not a library fault: nothing is wrong with sqlite3, this
+      ⍝ binding simply has no stable function pointer to hand it. Signalled
+      ⍝ before any sqlite3 call and before any registry write, so a refusal
+      ⍝ leaves the connection and the registries exactly as they were.
+      :If ~has_shim
+          (noun,' requires the shim: init the library with (lib shim)')⎕SIGNAL 8
+      :EndIf
     ∇
 
     ∇ noun chknul val

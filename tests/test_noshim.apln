@@ -19,21 +19,30 @@
       ⍝ A small populated table on a fresh in-memory connection.
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (i INTEGER, s TEXT, r REAL)'
-      sqlite3.exec db 'INSERT INTO t VALUES (1, ''a'', 1.5), (2, ''b'', 2.5), (3, ''c'', 3.5)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1, ''one'', 1.5), (2, ''two'', 2.5), (3, ''three'', 3.5)'
     ∇
 
     ∇ Test_noshim_mode_flag_is_zero
       ⍝ Axis 1: init with the library alone selects no-shim mode.
-      T.Eq 0 sqlite3.HasShim
+      T.Eq 0 sqlite3.has_shim
     ∇
 
-    ∇ Test_noshim_shim_names_are_absent;nc
-      ⍝ No-shim init must not leave the shim ⎕NA names bound, so no-shim mode
-      ⍝ cannot reach a stale trampoline. ⎕NC 0 is an undefined name; a bound
-      ⍝ ⎕NA function is 3.6, which is what the shim pass shows.
+    ∇ Test_noshim_shim_names_are_absent;bound;nc
+      ⍝ No-shim init must not leave any shim ⎕NA name bound, so no-shim mode
+      ⍝ cannot reach a trampoline belonging to no live ⎕NA call. ⎕NC 0 is an
+      ⍝ undefined name; a bound ⎕NA function is 3.6, as the shim pass shows.
       nc←sqlite3.⎕NC T.ShimNames
       T.Ok 'the probe names a real set' (0≠≢nc)
-      T.Ok 'no shim ⎕NA name is bound in no-shim mode' (0=nc)
+      T.Ok 'no listed shim name is bound in no-shim mode' (0=nc)
+      ⍝ By PREFIX as well as by list, because the list can only pin names
+      ⍝ somebody wrote down. Measured: a twelfth shim declaration added to
+      ⍝ init and left out of shimnames survives the entire suite, and stays
+      ⍝ bound after a no-shim init with has_shim at 0. Message built under
+      ⍝ :If, per coderules 6, and it names the offenders.
+      bound←{⍵/⍨'sqlite3apl_'∘≡¨11↑¨⍵}{⍵~' '}¨↓sqlite3.⎕NL 3
+      :If 0≠≢bound
+          ('shim names still bound in no-shim mode: ',⊃{⍺,', ',⍵}/bound)⎕SIGNAL 8
+      :EndIf
     ∇
 
     ∇ Test_noshim_exec_and_table;db;r;sh
@@ -42,8 +51,8 @@
       sh←sqlite3.prepare_v2 db 'SELECT i, s, r FROM t ORDER BY i'
       r←sqlite3.table sh
       T.Eq (3 3) (⍴r)
-      T.Eq (1 'a' 1.5) (r[0;])
-      T.Eq (3 'c' 3.5) (r[2;])
+      T.Eq (1 'one' 1.5) (r[0;])
+      T.Eq (3 'three' 3.5) (r[2;])
       sqlite3.finalize sh
       sqlite3.close db
     ∇
@@ -53,7 +62,7 @@
       db←Fixture
       sh←sqlite3.prepare_v2 db 'SELECT i, s FROM t WHERE i = 2'
       T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
-      T.Eq (2 'b') (sqlite3.row sh)
+      T.Eq (2 'two') (sqlite3.row sh)
       T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
       sqlite3.finalize sh
       sqlite3.close db
@@ -106,7 +115,7 @@
       db←sqlite3.open ':memory:'
       sqlite3.exec db 'CREATE TABLE t (i INTEGER, s TEXT, r REAL, b BLOB, n)'
       sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (?, ?, ?, ?, ?)'
-      sqlite3.bind sh (42 'text' 2.5 (⊂1 2 3) ⎕NULL)
+      sqlite3.bind sh (42 'text' 2.5 (1 2 3) ⎕NULL)
       T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
       sqlite3.finalize sh
       sh←sqlite3.prepare_v2 db 'SELECT i, s, r, b, n FROM t'
@@ -224,11 +233,18 @@
     ∇ Test_noshim_refusal_registers_nothing;before;db
       ⍝ A refused registration must not touch the registry at all: the gate
       ⍝ sits above every write, so a caller who traps the fault sees it
-      ⍝ unchanged. The whole registry is snapshotted and compared with ≡
-      ⍝ rather than counting free slots, because udf_slot APPENDS a blank
-      ⍝ slot when none is free, and a count of blanks cannot tell an
-      ⍝ untouched registry from one that gained a populated entry.
+      ⍝ unchanged.
+      ⍝
+      ⍝ The empty registry is FORCED, and that is the whole test. udf_slot
+      ⍝ appends only when no free slot exists, and the refusal tests that sort
+      ⍝ before this one leave one behind, so without the reset a gate-less
+      ⍝ library reuses that slot, the registry never changes, and this test
+      ⍝ passes: measured, it was the one test of fourteen that a mutant
+      ⍝ deleting all twelve gates did NOT kill. Safe to clear because nothing
+      ⍝ is registered in no-shim mode, so no connection holds a slot as pApp.
       db←sqlite3.open ':memory:'
+      sqlite3.udf_reg←⍬
+      T.Ok 'no free slot, so a touched registry must grow' (0=≢sqlite3.udf_reg)
       before←sqlite3.udf_reg
       {}{0::0 ⋄ sqlite3.create_function ⍵ 'f' 1 '{⊃⍵}'}db
       T.Eq before sqlite3.udf_reg
@@ -244,7 +260,7 @@
       ⍝ switch and closed before the restore.
       :Trap 0
           sqlite3.init T.Lib T.Shim
-          T.Eq 1 sqlite3.HasShim
+          T.Eq 1 sqlite3.has_shim
           db←sqlite3.open ':memory:'
           sqlite3.exec db 'CREATE TABLE t (s TEXT)'
           sqlite3.exec db 'INSERT INTO t VALUES (''ab''), (''cd'')'
@@ -259,7 +275,7 @@
           (⎕DMX.EM)⎕SIGNAL ⎕DMX.EN
       :EndTrap
       sqlite3.init T.Lib
-      T.Eq 0 sqlite3.HasShim
+      T.Eq 0 sqlite3.has_shim
       ⍝ The flag returning to 0 is not sufficient. Test_no_stray_globals walks
       ⍝ ⎕NL 2 and so never sees a ⎕NA-declared function, and the absence check
       ⍝ above runs before this test does (⎕NL ¯3 order is alphabetical), so a

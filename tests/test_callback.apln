@@ -891,7 +891,7 @@
       :EndIf
     ∇
 
-    ∇ Test_init_disarms_a_mismatched_shim;db;en;execen;msg;nc;rerr
+    ∇ Test_init_disarms_a_mismatched_shim;db;en;execen;hs;msg;nc;read;regen;rerr;sh
       ⍝ init refuses when the shim and the bindings are bound to different
       ⍝ libsqlite3 instances, and EXPUNGES the shim bindings before it
       ⍝ signals: a caller who traps the refusal and calls busy_exec anyway
@@ -906,12 +906,13 @@
       :Else
           en←⎕EN ⋄ msg←⎕DMX.EM
       :EndTrap
-      nc←sqlite3.⎕NC'sqlite3apl_busy_exec' 'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr' 'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr' 'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
-      ⍝ exec and step route through the shim so a registered user function
-      ⍝ has a live trampoline, which makes SQL EXECUTION part of what a
-      ⍝ disarmed shim takes away. That is a wider blast radius than
-      ⍝ busy_exec alone, and it is why the expunge has to be complete: the
-      ⍝ caller gets a VALUE ERROR naming the missing name, not a syserror.
+      nc←sqlite3.⎕NC T.ShimNames
+      ⍝ A mismatched shim does not take SQL execution with it. init leaves
+      ⍝ the namespace in no-shim mode, where the base bindings still work
+      ⍝ (they are self-consistent against the library init was GIVEN) and
+      ⍝ only the callback registrations refuse. Nothing can cross the two
+      ⍝ libsqlite3 instances, because every shim name is expunged, which is
+      ⍝ what the nc assertion below pins.
       ⍝
       ⍝ The handle is opened AFTER the refusal and closed BEFORE the
       ⍝ restore, so that it never spans an init to a different library: a
@@ -922,13 +923,24 @@
       ⍝ expunged, so a signal escaping here would leave it that way for
       ⍝ every test in every file that follows. A swallowed failure shows up
       ⍝ as execen 0 and fails this test's own assertion instead.
+      read←⍬ ⋄ regen←¯1 ⋄ hs←¯1
       :Trap 0
           db←sqlite3.open ':memory:'
           :Trap 0
-              sqlite3.exec db 'SELECT 1'
+              ⍝ A round trip, not a bare SELECT: execen 0 is now the PASSING
+              ⍝ value, so it can no longer double as the detector. Only a
+              ⍝ working exec, prepare and step can produce the value read
+              ⍝ back below.
+              sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+              sqlite3.exec db 'INSERT INTO t VALUES (7)'
+              sh←sqlite3.prepare_v2 db 'SELECT i FROM t'
+              read←sqlite3.table sh
+              {}sqlite3.finalize sh
           :Else
               execen←⎕EN
           :EndTrap
+          hs←sqlite3.has_shim
+          regen←{0::⎕EN ⋄ 0⊣sqlite3.create_function ⍵ 'f' 1 '{⊃⍵}'}db
           sqlite3.close db
       :EndTrap
       rerr←''
@@ -941,8 +953,11 @@
           ('restoring init after the mismatch probe failed: ',rerr)⎕SIGNAL 11
       :EndIf
       T.Eq 11 en
-      T.Eq(11⍴0)nc
-      T.Eq 6 execen
+      T.Eq((≢T.ShimNames)⍴0)nc
+      T.Eq 0 execen
+      T.Eq(1 1⍴7)read
+      T.Eq 0 hs
+      T.Eq 8 regen
       ⍝ The readable message is the detector's whole deliverable — coderules
       ⍝ 5 — and it lands in EM, not Message, unlike the missing-shim refusal.
       T.Ok'message says what is wrong'(∨/'different libsqlite3'⍷msg)

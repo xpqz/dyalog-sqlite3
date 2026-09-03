@@ -499,18 +499,29 @@
     ∇
 
     ∇ Test_shim_mode_flag_is_one
-      ⍝ Axis 1 (#65), shim side: init with (lib shim) selects shim mode.
+      ⍝ Shim side of the mode flag: init with (lib shim) selects shim mode.
       ⍝ test_noshim asserts the 0 counterpart under init with the library alone.
-      T.Eq 1 sqlite3.HasShim
+      T.Eq 1 sqlite3.has_shim
     ∇
 
-    ∇ Test_shim_names_are_present;nc
+    ∇ Test_shim_names_are_present;bound;nc
       ⍝ Every shim ⎕NA name is bound in shim mode (3.6). The positive control
       ⍝ for test_noshim's absence check, over the SAME set (T.ShimNames), so
       ⍝ neither side can pin a name the other does not.
       nc←sqlite3.⎕NC T.ShimNames
       T.Ok 'the probe names a real set' (0≠≢nc)
       T.Ok 'every shim ⎕NA name is bound in shim mode' (∧/3.6=nc)
+      ⍝ And the set is EXACTLY the listed one, both directions. This is where
+      ⍝ a shim declaration added to init without being added to the list gets
+      ⍝ caught, at its source: the no-shim absence check catches it too, but
+      ⍝ only once it has already leaked into the wrong mode.
+      bound←{⍵/⍨'sqlite3apl_'∘≡¨11↑¨⍵}{⍵~' '}¨↓sqlite3.⎕NL 3
+      :If 0≠≢bound~T.ShimNames
+          ('bound but unlisted: ',⊃{⍺,', ',⍵}/bound~T.ShimNames)⎕SIGNAL 8
+      :EndIf
+      :If 0≠≢T.ShimNames~bound
+          ('listed but unbound: ',⊃{⍺,', ',⍵}/T.ShimNames~bound)⎕SIGNAL 8
+      :EndIf
     ∇
 
     ∇ Test_finalize_returns_ok_in_value_context;db;rc;sh
@@ -541,7 +552,7 @@
 
     ∇ r←NiladicValue
       ⍝ Result IS the requested value, no argument.
-      r←'libversion' 'libversion_number' 'sourceid' 'threadsafe' 'agg_slot'
+      r←'libversion' 'libversion_number' 'sourceid' 'threadsafe' 'agg_slot' 'shimnames'
     ∇
 
     ∇ r←MonadicValue
@@ -573,7 +584,7 @@
 
     ∇ r←NoResult
       ⍝ Nothing to return: these check and discard, or signal, or declare.
-      r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx' 'chkdb' 'chkfn'
+      r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx' 'chkdb' 'chkfn' 'chkshim'
       r,←'update_hook' 'commit_hook' 'rollback_hook' 'delete_update_hook' 'delete_commit_hook' 'delete_rollback_hook'
       r,←'hook_register' 'hook_unregister' 'hook_call' 'busy_relay' 'busy_call' 'udf_relay' 'udf_call' 'udf_result'
     ∇

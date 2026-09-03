@@ -25,32 +25,40 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
     ```
     ]create # work/dyalog-sqlite3 ⍝ Modify to match your path
     ```
-1. Build the C shim. `⎕NA` cannot express a function pointer that
-   outlives the call that received it, which is what sqlite3 stores for
-   a callback, so a small shim under `c/` holds it. It is **required**,
-   not optional: `exec` and `step` route through it so that a
-   user-defined function has a live trampoline while a statement runs,
-   so without the shim there is no SQL execution at all. It links against the
-   libsqlite3 named in `SQLITE3_LIB`, defaulting to the Homebrew copy —
-   this must be the **same** library you pass to `init` below, because
-   two instances of libsqlite3 in one process would hand a database
-   object made by one to the other:
+1. Optionally build the C shim. `⎕NA` cannot express a function pointer
+   that outlives the call that received it, which is what sqlite3 stores
+   for a callback, so a small shim under `c/` holds it. It is needed only
+   for the callback features: user-defined and aggregate SQL functions,
+   registered busy handlers, and the change hooks. Every other part of
+   the binding works without it. The shim links against the libsqlite3
+   named in `SQLITE3_LIB`, defaulting to the Homebrew copy, and that must
+   be the same library you pass to `init`, because two instances of
+   libsqlite3 in one process would hand a database object made by one to
+   the other:
     ```
     scripts/build-shim.sh                       # Homebrew libsqlite3
     SQLITE3_LIB=libsqlite3.dylib scripts/build-shim.sh   # the system copy
     ```
 1. Initialise the sqlite3 bindings. `init` maps the C API with `⎕NA`;
    call it before any of the wrappers, since using one first gives a bare
-   `VALUE ERROR` on the unmapped C name. It takes the sqlite3 library
-   and the shim, and signals if either is missing:
+   `VALUE ERROR` on the unmapped C name. It takes either the library
+   alone, or the library and the shim:
     ```
     lib  ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
     shim ← '/path/to/dyalog-sqlite3/c/libsqlite3apl.dylib'
-    sqlite3.init lib shim
+
+    sqlite3.init lib          ⍝ no shim: callback registration refuses
+    sqlite3.init lib shim     ⍝ with the shim: callbacks available
     ```
+   Given the library alone, `create_function`, `create_aggregate`,
+   `delete_function`, `busy_handler`, `delete_busy_handler`, the three
+   `*_hook` calls, their three `delete_*_hook` counterparts and
+   `busy_exec` each signal a caller fault naming the shim.
+   `sqlite3.has_shim` is 1 when a shim is loaded.
+
    `lib` must be the library the shim was built against. `init` checks
-   this and refuses with a message naming both versions, so a mismatch
-   is an error you can read rather than a crash you cannot.
+   this and refuses with a message naming both versions, leaving the
+   bindings usable without the shim.
 
 You should now be able to use it, for example
 
