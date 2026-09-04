@@ -1810,6 +1810,42 @@
       Rethrow err
     ∇
 
+    ∇ Test_stale_busy_handler_gives_up;db;err;fix;g;rc
+      ⍝ A busy handler's slot arrives as sqlite3's pArg, directly rather than
+      ⍝ through sqlite3_user_data, so it needs its own generation check. Stale,
+      ⍝ the safe answer is to GIVE UP: the shim initialises its decision slot
+      ⍝ to 0 and the relay returns without writing it, which is the same
+      ⍝ answer busy_dispatch gives when no relay is live.
+      ⍝
+      ⍝ Retrying instead would be the dangerous direction: a handler that can
+      ⍝ no longer be reached cannot decide when to stop, so a stale slot that
+      ⍝ retried would spin against the lock forever.
+      ⍝
+      ⍝ The handler registered here RETRIES unconditionally, so giving up is
+      ⍝ the opposite of what a live registration would do.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ g←sqlite3.generation ⋄ err←⍬
+      :Trap 0
+          ⍝ Bounded: an unconditional retry against a held lock never ends,
+          ⍝ which hung the suite the first time this was written.
+          sqlite3.busy_handler db'{Seen,←⍵ ⋄ 3>≢Seen}'
+          ⍝ Control: live, it is asked and it retries until the guard stops it.
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          T.Ok'control: the live handler was asked'(0≠≢Seen)
+          Seen←⍬
+          sqlite3.generation←g+1
+          rc←0
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :Else ⋄ rc←11 ⋄ :EndTrap
+          T.Eq 11 rc
+          T.Ok'the stale handler was never asked'(0=≢Seen)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.generation←g
+      Release fix
+      Rethrow err
+    ∇
+
     ∇ Test_close_forgets_a_recorded_timeout;db
       ⍝ The timeout record is keyed on the connection ADDRESS, and malloc
       ⍝ reuses addresses, so a record outliving its connection would hand the

@@ -1,0 +1,218 @@
+:Namespace test_generation
+⍝ Stale callback registrations, refused by generation.
+⍝
+⍝ A ⎕FIX of sqlite.apln empties the namespace, resetting every registry, while
+⍝ sqlite3 goes on holding the slot indices it was given as pArg. An empty
+⍝ registry is safe by accident (slot⊃⍬ is an INDEX ERROR the relay's trap
+⍝ reports), but a REFILLED one is not: the index succeeds and dispatches an old
+⍝ connection's callback to whatever now occupies that slot. Silently the wrong
+⍝ answer, which is why this is enforced rather than documented.
+⍝
+⍝ Every pArg therefore carries the init's generation in its high half, counted
+⍝ in the C shim because a C static survives a ⎕FIX and an APL variable is
+⍝ exactly what the ⎕FIX destroys.
+⍝
+⍝ These tests simulate a dead generation by BUMPING sqlite3.generation rather
+⍝ than by re-⎕FIXing. A re-⎕FIX mid-suite would reset the library under every
+⍝ test that follows, and the harness owns that ⎕FIX. Bumping reaches the same
+⍝ validation with none of the blast radius, and every test restores it.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Upd←⍬
+    Rol←⍬
+    Asked←⍬
+
+    ∇ r←Record args
+      ⍝ Returns a value because the relay ASSIGNS from it (res←fn args), even
+      ⍝ for the notification kinds whose answer it then discards. A
+      ⍝ result-less function here is a VALUE ERROR raised inside the relay,
+      ⍝ which is how this file first failed. test_hooks' own Record does the
+      ⍝ same for the same reason.
+      r←0
+      Upd,←⊂args
+    ∇
+
+    ∇ r←Rolled args
+      r←0
+      Rol,←⊂args
+    ∇
+
+    ∇ r←Veto args
+      ⍝ Records that it was asked, and vetoes. A stale registration must mean
+      ⍝ this is never called AND the commit is allowed anyway.
+      Asked,←⊂args
+      r←1
+    ∇
+
+    ∇ r←Rev args
+      Asked,←⊂args
+      r←⌽⊃args
+    ∇
+
+    ∇ Rethrow err
+      ⍝ Re-signal a failure captured inside the guarded block. Every test here
+      ⍝ must restore sqlite3.generation and close its connection whatever
+      ⍝ happens, so assertions run INSIDE the trap and the fault is carried
+      ⍝ out rather than escaping past the cleanup. Written the first time
+      ⍝ without this: a reshape bug failed an assertion placed after the trap,
+      ⍝ close never ran, the leaked hook slots pushed the next registration to
+      ⍝ slot 2, and a test in test_hooks failed instead.
+      :If 0≠≢err
+          ((⊃err).EM)⎕SIGNAL(⊃err).EN
+      :EndIf
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db'CREATE TABLE t (a TEXT)'
+    ∇
+
+    ∇ Reset dummy
+      Upd←⍬ ⋄ Rol←⍬ ⋄ Asked←⍬
+    ∇
+
+    ∇ r←Vals db;sh
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t ORDER BY a'
+      r←sqlite3.table sh
+      {}sqlite3.finalize sh
+    ∇
+
+    ∇ Test_tag_round_trips_within_a_generation;g;slot
+      ⍝ The identity the whole scheme rests on, and the boundary either side.
+      ⍝ Slot 0 matters most: it is the slot a refilled registry hands out
+      ⍝ first, so it is the one a stale pArg is likeliest to collide with.
+      T.Ok 'a generation is in force' (0<sqlite3.generation)
+      :For slot :In 0 1 7 4095
+          T.Eq slot (sqlite3.untag sqlite3.tag slot)
+      :EndFor
+      ⍝ A pArg minted under a different generation is refused, whichever way
+      ⍝ the generation moved: a ⎕FIX only ever counts up, but untag must not
+      ⍝ depend on that.
+      g←sqlite3.generation
+      :Trap 0
+          sqlite3.generation←g+1
+          T.Eq ¯1 (sqlite3.untag(g×4294967296)+3)
+          sqlite3.generation←g-1
+          T.Eq ¯1 (sqlite3.untag(g×4294967296)+3)
+      :EndTrap
+      sqlite3.generation←g
+      T.Eq 3 (sqlite3.untag(g×4294967296)+3)
+    ∇
+
+    ∇ Test_stale_sql_function_aborts_the_statement;db;en;err;g;msg;sh
+      ⍝ A scalar function's slot arrives through sqlite3_user_data. Stale, the
+      ⍝ statement must abort rather than call whatever holds that slot now.
+      Reset ⍬
+      db←Fixture ⋄ g←sqlite3.generation ⋄ en←0 ⋄ msg←'' ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'INSERT INTO t VALUES (''ab'')'
+          sqlite3.create_function db'aplrev'1'Rev'
+          ⍝ Control first: it really does work in this generation. ⊂ on the
+          ⍝ expected cell, because a table cell holds a STRING and 1 1⍴'ba'
+          ⍝ would hold the character 'b'.
+          sh←sqlite3.prepare_v2 db'SELECT aplrev(a) FROM t'
+          T.Eq(1 1⍴⊂'ba')(sqlite3.table sh)
+          {}sqlite3.finalize sh
+          T.Eq 1(≢Asked)
+          sqlite3.generation←g+1
+          :Trap 0
+              sh←sqlite3.prepare_v2 db'SELECT aplrev(a) FROM t'
+              {}sqlite3.table sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          ⍝ Finalized exactly ONCE, here and not inside the trap above. The
+          ⍝ abort leaves the statement live, so close would answer
+          ⍝ SQLITE_BUSY without this; but finalizing inside the trap as well
+          ⍝ would double-finalize on any path where the block SUCCEEDS, which
+          ⍝ is a syserror. That path is unreachable while this test passes and
+          ⍝ reachable the moment the guard under test regresses, so the first
+          ⍝ version of this test took the whole suite down under its own
+          ⍝ mutant instead of failing.
+          {}sqlite3.finalize sh
+          T.Eq 11 en
+          T.Ok 'the message says the registration is stale' (∨/'stale'⍷msg)
+          T.Ok 'and the APL function was never called again' (1=≢Asked)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.generation←g
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_stale_commit_hook_allows_the_commit;db;err;g
+      ⍝ THE load-bearing default. A commit hook that can no longer be reached
+      ⍝ must not veto: refusing on behalf of an unreachable hook would turn a
+      ⍝ dead registration into silent data loss, which is the reasoning the
+      ⍝ shim's own no-relay branch already carries.
+      ⍝
+      ⍝ The hook registered here VETOES, so allowing the commit is the
+      ⍝ opposite of what a live registration would do. That is what makes the
+      ⍝ assertion discriminate rather than merely observe a successful insert.
+      Reset ⍬
+      db←Fixture ⋄ g←sqlite3.generation ⋄ err←⍬
+      :Trap 0
+          sqlite3.commit_hook db'Veto'
+          sqlite3.generation←g+1
+          sqlite3.exec db'INSERT INTO t VALUES (''pp'')'
+          T.Eq(1 1⍴⊂'pp')(Vals db)
+          T.Ok 'the veto function was never asked' (0=≢Asked)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.generation←g
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_stale_update_hook_is_skipped;db;err;g
+      ⍝ A notification, so the safe answer is to drop it: nothing to tell and
+      ⍝ no decision to get wrong. The row must still land, which separates
+      ⍝ "the hook was skipped" from "the statement was blocked".
+      Reset ⍬
+      db←Fixture ⋄ g←sqlite3.generation ⋄ err←⍬
+      :Trap 0
+          sqlite3.update_hook db'Record'
+          ⍝ Control: live, it fires.
+          sqlite3.exec db'INSERT INTO t VALUES (''one'')'
+          T.Eq 1(≢Upd)
+          sqlite3.generation←g+1
+          sqlite3.exec db'INSERT INTO t VALUES (''two'')'
+          T.Eq 1(≢Upd)
+          T.Eq(2 1⍴'one' 'two')(Vals db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.generation←g
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_stale_rollback_hook_is_skipped;db;err;g
+      Reset ⍬
+      db←Fixture ⋄ g←sqlite3.generation ⋄ err←⍬
+      :Trap 0
+          sqlite3.rollback_hook db'Rolled'
+          ⍝ Control: live, it fires.
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES (''x'')'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq 1(≢Rol)
+          sqlite3.generation←g+1
+          sqlite3.exec db'BEGIN'
+          sqlite3.exec db'INSERT INTO t VALUES (''y'')'
+          sqlite3.exec db'ROLLBACK'
+          T.Eq 1(≢Rol)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.generation←g
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+:EndNamespace

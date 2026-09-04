@@ -174,6 +174,36 @@
     ⍝ the previous mode still describes the namespace.
     has_shim←0
 
+    ⍝ This init's generation; see tag. Script level for the same reason.
+    generation←0
+
+    ∇ r←tag slot
+      ⍝ What sqlite3 is given as a callback's pArg, and hands back unchanged:
+      ⍝ the registry slot with this init's generation in the high half.
+      ⍝
+      ⍝ A ⎕FIX of this namespace resets every registry while sqlite3 keeps the
+      ⍝ pArg it was given, so a slot index alone cannot say whether it was
+      ⍝ issued before or after. With the generation attached it can, and a
+      ⍝ refilled slot from a dead generation is refused instead of dispatching
+      ⍝ an old connection's callback to a new APL function.
+      ⍝
+      ⍝ No ⎕FR localisation: generation is a per-init counter and slot a
+      ⍝ registry index, so the packed value stays far inside F8's
+      ⍝ exact-integer range. Stated rather than left to be re-derived.
+      r←slot+generation×4294967296
+    ∇
+
+    ∇ r←untag pack
+      ⍝ The slot this pArg names, or ¯1 if its generation is not the current
+      ⍝ one. ¯1 rather than a signal: every caller runs inside a C callback
+      ⍝ and has its own safe answer to give sqlite3, and a signal raised here
+      ⍝ would land in the caller's environment rather than the relay's trap.
+      r←¯1
+      :if generation=⌊pack÷4294967296
+          r←4294967296|pack
+      :endif
+    ∇
+
     ∇ r←shimnames
       ⍝ Every ⎕NA name init declares against the shim. One list, because init
       ⍝ expunges it in two places: when no shim was given, and when the shim
@@ -182,6 +212,7 @@
       r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
       r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+      r,←⊂'sqlite3apl_generation'
     ∇
 
     ∇ init arg;lib;msg;shim
@@ -537,6 +568,11 @@
           ⍝ gate that regressed could then reach a trampoline that belongs to
           ⍝ no live ⎕NA call.
           {}⎕EX shimnames
+          ⍝ Nothing can be registered without a shim, so no pArg is ever
+          ⍝ issued and no generation is needed. Set rather than left over
+          ⍝ from an earlier shim-mode init, so it never describes a mode this
+          ⍝ namespace is not in.
+          generation←0
           :Return
       :EndIf
 
@@ -593,6 +629,12 @@
       ⍝ uintptr_t sqlite3apl_version_addr(void)
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
 
+      ⍝ uintptr_t sqlite3apl_generation(void)
+      ⍝ A fresh number per init, counted in the shim because a C static
+      ⍝ survives the ⎕FIX that empties this namespace and an APL variable
+      ⍝ does not. See tag.
+      ⎕NA'P ',shim,'|sqlite3apl_generation'
+
       ⍝ The shim links libsqlite3 by path; these bindings bind it by name.
       ⍝ Nothing makes them agree, and disagreeing is not an error anyone can
       ⍝ read afterwards — a sqlite3 object made by one instance handed to the
@@ -609,6 +651,9 @@
           {}⎕EX shimnames
           msg ⎕SIGNAL 11
       :EndIf
+      ⍝ Claimed only once the shim is verified, and AFTER the identity check
+      ⍝ signals, so a refused init does not burn a generation.
+      generation←sqlite3apl_generation
       has_shim←1
     ∇
 
@@ -1114,7 +1159,7 @@
       brc←SQLITE_OK
       slot←busy_find db
       :If slot≥0
-          brc←sqlite3_busy_handler db(sqlite3apl_busy_addr)slot
+          brc←sqlite3_busy_handler db(sqlite3apl_busy_addr)(tag slot)
       :Else
           ⍝ No registered handler, but possibly a timeout, which the shim's
           ⍝ unconditional unregister has just cleared as well. sqlite3 offers
@@ -1222,7 +1267,7 @@
       space←⊃⎕RSI
       'handler' chkfn space fn
       slot←busy_slot db
-      r←sqlite3_busy_handler db(sqlite3apl_busy_addr)slot
+      r←sqlite3_busy_handler db(sqlite3apl_busy_addr)(tag slot)
       ⍝ Past the signal, as create_function's entry is: busy_slot returns the
       ⍝ EXISTING slot for a connection that already has a handler, so writing
       ⍝ first and undoing on failure would destroy a live registration.
@@ -1375,7 +1420,7 @@
       (hook_noun kind)chkfn space fn
       chkdb db
       slot←hook_slot db kind
-      {}kind hook_api db(hook_addr kind)slot
+      {}kind hook_api db(hook_addr kind)(tag slot)
       hook_reg[slot]←⊂db kind space fn
     ∇
 
@@ -1479,7 +1524,19 @@
       ⍝ The relayed change hooks. sqlite3 hands each the pArg it was registered
       ⍝ with, so the slot arrives directly rather than through
       ⍝ sqlite3_user_data.
-      (slot kind)←(0⊃v)(3⊃v)
+      (slot kind)←(untag 0⊃v)(3⊃v)
+      :If slot<0
+          ⍝ Dead generation, as udf_call describes. Each kind takes the answer
+          ⍝ its own no-relay branch in the shim takes: update and rollback are
+          ⍝ notifications and are skipped, and a commit is ALLOWED. Vetoing on
+          ⍝ behalf of a hook that can no longer be reached would turn an
+          ⍝ unreachable hook into silent data loss, which is the reasoning
+          ⍝ commit_dispatch already carries.
+          :If UDF_COMMIT=kind
+              {}poke_int(1⊃v)(,0)4
+          :EndIf
+          :Return
+      :EndIf
       e←slot⊃hook_reg
       fn←(2⊃e)⍎3⊃e
       :Select kind
@@ -1532,7 +1589,7 @@
       space←⊃⎕RSI
       'function' chkfn space fn
       slot←udf_slot db name nargs
-      r←sqlite3_create_function db name nargs SQLITE_UTF8 slot(sqlite3apl_udf_addr)0 0
+      r←sqlite3_create_function db name nargs SQLITE_UTF8(tag slot)(sqlite3apl_udf_addr)0 0
       ⍝ The entry goes in only past the signal, as delete_function's does.
       ⍝ udf_slot returns the EXISTING slot when this name is already
       ⍝ registered, and sqlite3 refuses with SQLITE_BUSY when it would
@@ -1571,7 +1628,7 @@
       'step function' chkfn space step
       'final function' chkfn space final
       slot←udf_slot db name nargs
-      r←sqlite3_create_function db name nargs SQLITE_UTF8 slot 0(sqlite3apl_xstep_addr)(sqlite3apl_xfinal_addr)
+      r←sqlite3_create_function db name nargs SQLITE_UTF8(tag slot)0(sqlite3apl_xstep_addr)(sqlite3apl_xfinal_addr)
       db errdb r
       udf_reg[slot]←⊂db name nargs space step final
     ∇
@@ -1735,7 +1792,15 @@
           :Return
       :EndIf
       (ctx argc argv kind)←v
-      slot←sqlite3_user_data ctx
+      slot←untag sqlite3_user_data ctx
+      :If slot<0
+          ⍝ A pArg from a dead generation: this namespace was ⎕FIXed since the
+          ⍝ function was registered, so udf_reg no longer describes it and the
+          ⍝ slot may now hold somebody else's registration. Abort the
+          ⍝ statement rather than call whatever is there.
+          sqlite3_result_error ctx'stale SQL function registration: the library was re-⎕FIXed after this function was registered'¯1
+          :Return
+      :EndIf
       e←slot⊃udf_reg
       :Select kind
       :Case UDF_SCALAR
@@ -1807,6 +1872,13 @@
       ⍝ handler the pArg it was registered with, so the slot arrives directly
       ⍝ rather than through sqlite3_user_data, and the decision goes back
       ⍝ through memory because ⎕NA's trampoline discards the APL result.
+      slot←untag slot
+      :If slot<0
+          ⍝ Dead generation, as udf_call describes. Returning without poking
+          ⍝ leaves the shim's initialiser standing, which is "give up", the
+          ⍝ same answer busy_dispatch gives when no relay is live.
+          :Return
+      :EndIf
       e←slot⊃busy_reg
       fn←(1⊃e)⍎2⊃e
       ⍝ Applied on its own line, not as chkdecision fn retries: written that

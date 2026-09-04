@@ -272,6 +272,24 @@ static int busy_relay(void *p, int retries) {
     return decision;
 }
 
+/* A generation number for the APL-side callback registries.
+ *
+ * A ⎕FIX of sqlite.apln empties that namespace, resetting every registry to
+ * empty, while sqlite3 goes on holding the slot indices it was given as pArg.
+ * A refilled slot would then dispatch an OLD connection's callback to a NEW
+ * APL function: silently the wrong answer, not a crash. The APL side rides
+ * this number in the high half of every pArg and refuses a slot whose
+ * generation is not the current one.
+ *
+ * It has to live HERE rather than in APL, and that is the whole reason this
+ * function exists: a C static survives a ⎕FIX because the dylib stays loaded,
+ * whereas an APL variable is precisely what the ⎕FIX destroys. Monotonic, so
+ * a generation is never reused within a process. */
+uintptr_t sqlite3apl_generation(void) {
+    static uintptr_t n = 0;
+    return ++n;
+}
+
 /* Address of this library instance's version string. sqlite3_libversion()
  * returns a pointer into libsqlite3's own static data, so two callers that
  * get the same address are provably bound to the same instance. The APL side
