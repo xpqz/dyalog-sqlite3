@@ -160,20 +160,26 @@ uintptr_t sqlite3apl_busy_addr(void) {
  * The relay takes four pointer-width arguments and the kind occupies one of
  * them, so an update hook's five pieces of data do not fit. The two strings
  * and the rowid travel through memory instead, in a stack array the APL side
- * reads while this frame is alive — the same route the busy handler's answer
- * already takes, and the reason sqlite3_int64 rather than uintptr_t: a rowid
- * is signed. */
+ * reads while this frame is alive, the same route the busy handler's answer
+ * already takes.
+ *
+ * uintptr_t, not sqlite3_int64: converting a pointer to a SIGNED integer is
+ * implementation-defined (C11 6.3.2.3p6) while conversion to uintptr_t is
+ * defined, and two of the three slots are pointers. The rowid, which really
+ * is signed, stores as a well-defined modular conversion and gets its sign
+ * back on the APL side, where peek_i64 reads slot 0 as I8 rather than as a
+ * pointer. The C type carries no sign here; that is peek_i64's job. */
 static void update_dispatch(void *p, int op, char const *zDb, char const *zTbl,
                             sqlite3_int64 rowid) {
     apl_udf_cb cb = udf_cb;
-    sqlite3_int64 pack[3];
+    uintptr_t pack[3];
 
     if (!cb) {
         return;
     }
-    pack[0] = rowid;
-    pack[1] = (sqlite3_int64)(uintptr_t)zDb;
-    pack[2] = (sqlite3_int64)(uintptr_t)zTbl;
+    pack[0] = (uintptr_t)rowid;
+    pack[1] = (uintptr_t)zDb;
+    pack[2] = (uintptr_t)zTbl;
     udf_cb = 0;
     cb((uintptr_t)p, (uintptr_t)op, (uintptr_t)(void *)pack, UDF_UPDATE);
     udf_cb = cb;
@@ -245,6 +251,15 @@ static int busy_relay(void *p, int retries) {
     volatile int decision = 0;
     _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
 
+    /* Guarded like the other five dispatchers. Unreachable through the
+     * current APL callers, since sqlite3apl_busy_exec always sets ctx.cb from
+     * its own argument, but this was the one dispatcher of six without the
+     * check and an unguarded call through a null pointer is not a fault worth
+     * leaving to reachability arguments. "Give up" is busy_dispatch's answer
+     * for the same case. */
+    if (!ctx->cb) {
+        return 0;
+    }
     ctx->calls++;
     /* Cleared across the APL callback for the same reason udf_dispatch does
      * it: while APL runs, the innermost ⎕NA call is whatever APL calls next,
@@ -272,6 +287,24 @@ int sqlite3apl_exec(sqlite3 *db, const char *sql, void *ucb, char **errmsg) {
     apl_udf_cb saved = udf_cb;
     int rc;
 
+    /* THE RULE FOR EVERY OUT-PARAMETER HERE: write it before anything can
+     * fail, including before the handle check below. sqlite3 leaves *errmsg
+     * untouched on paths that bail early, so without this the APL side reads
+     * whatever the slot held and frees it. That the slot happens to arrive
+     * zeroed is a property of ⎕NA's >P marshalling, not a guarantee this file
+     * should rest on, and the branch is already on record as residual risk:
+     * the tests that would have covered it crashed two live interpreters
+     * (docs/prs/19.md). sqlite3apl_busy_exec's *calls follows the same rule. */
+    if (errmsg) {
+        *errmsg = 0;
+    }
+    /* The entry points refuse a null handle themselves rather than relying on
+     * the linked libsqlite3 being built with SQLITE_ENABLE_API_ARMOR. init's
+     * version-identity check proves the shim and the bindings share one
+     * instance; it says nothing about how that instance was compiled. */
+    if (!db) {
+        return SQLITE_MISUSE;
+    }
     udf_cb = (apl_udf_cb)ucb;
     rc = sqlite3_exec(db, sql, 0, 0, errmsg);
     udf_cb = saved;
@@ -282,6 +315,9 @@ int sqlite3apl_step(sqlite3_stmt *stmt, void *ucb) {
     apl_udf_cb saved = udf_cb;
     int rc;
 
+    if (!stmt) {
+        return SQLITE_MISUSE;
+    }
     udf_cb = (apl_udf_cb)ucb;
     rc = sqlite3_step(stmt);
     udf_cb = saved;
@@ -294,6 +330,18 @@ int sqlite3apl_busy_exec(sqlite3 *db, const char *sql, void *bcb, void *ucb,
     apl_udf_cb saved = udf_cb;
     int rc;
 
+    /* Before the handle check, per the rule in sqlite3apl_exec. The check
+     * added an early return where this function previously had none, which
+     * would otherwise have left *calls unwritten on exactly the path that
+     * rule exists for. Unobservable through busy_exec today, since errdb
+     * signals on the result code before the wrapper reads calls, but the
+     * point of the rule is not to depend on that. */
+    if (calls) {
+        *calls = 0;
+    }
+    if (!db) {
+        return SQLITE_MISUSE;
+    }
     ctx.cb = (apl_busy_cb)bcb;
     ctx.calls = 0;
     udf_cb = (apl_udf_cb)ucb;
