@@ -472,6 +472,45 @@
       T.Ok 'the library is pinned outside the re-⎕FIXed namespace' (3.6=T.⎕NC⊂'pin_libsqlite3')
     ∇
 
+    ∇ Test_every_relay_trap_covers_interrupts;bad;found;inrelay;line;src;w
+      ⍝ The relays are the functions C calls INTO. An error escaping one has no
+      ⍝ APL frame to unwind to through sqlite3's own frames, and the process
+      ⍝ dies. Their traps must name BOTH wildcards: per the Dyalog
+      ⍝ documentation on the trap statement, 0 and 1000 are wildcards over
+      ⍝ DIFFERENT ranges, 0 the error codes and 1000 the interrupts, so a bare
+      ⍝ trap on 0 alone lets a Ctrl+C unwind straight into C.
+      ⍝
+      ⍝ Structural, and it has to be. An interrupt cannot be raised to order:
+      ⍝ ⎕SIGNAL refuses the interrupt codes and answers DOMAIN ERROR instead,
+      ⍝ measured, so a probe built on ⎕SIGNAL proves nothing here. And the
+      ⍝ failure mode is a dead process rather than a signal, so a behavioural
+      ⍝ test would kill the run instead of failing it.
+      ⍝
+      ⍝ Keyed on the _relay naming, not on a fixed pair of names, so a relay
+      ⍝ added later is covered without anyone remembering this test. Comment
+      ⍝ lines are skipped: the relays' own comments discuss trap codes in
+      ⍝ prose, and matching those reported four false positives.
+      src←⊃⎕NGET (T.Root,'/sqlite.apln') 1
+      inrelay←0 ⋄ found←0 ⋄ bad←⍬
+      :For line :In src
+          w←line~' '
+          :If w≡'∇'
+              inrelay←0
+          :ElseIf (1<≢w)∧'∇'≡⊃w,' '
+              inrelay←∨/'_relay'⍷w
+              found+←inrelay
+          :ElseIf inrelay∧('⍝'≠⊃w,' ')∧∨/':Trap'⍷w
+              :If ~∨/'1000'⍷w
+                  bad,←⊂line
+              :EndIf
+          :EndIf
+      :EndFor
+      T.Ok 'the probe found the relays' (2≤found)
+      :If 0≠≢bad
+          ('relay trap without the interrupt wildcard: ',⊃{⍺,' / ',⍵}/bad)⎕SIGNAL 8
+      :EndIf
+    ∇
+
     ∇ Test_dylibext_tracks_the_platform
       ⍝ The Dyalog helper library holding MEMCPY and STRLEN is named
       ⍝ differently on every platform and ⎕NA adds no extension of its own, so

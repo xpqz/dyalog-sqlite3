@@ -1114,7 +1114,10 @@
       ⍝ frames.
       ⍝
       ⍝ An error must not escape into C: there is no APL unwind through those
-      ⍝ frames and the process dies. Caught here, answered as "give up", and
+      ⍝ frames and the process dies. 0 AND 1000, because they are wildcards
+      ⍝ over two different ranges: 0 covers the error codes and 1000 covers
+      ⍝ the interrupts, so a bare :Trap 0 lets a Ctrl+C unwind into sqlite3's
+      ⍝ frames. Not provable by ⎕SIGNAL, which refuses an interrupt code. Caught here, answered as "give up", and
       ⍝ re-signalled by busy_exec once control is back in APL.
       ⍝ Everything that can raise is inside the trap, the poke included: an
       ⍝ error escaping from here has no APL frame to unwind to and takes the
@@ -1122,7 +1125,7 @@
       ⍝ shim initialises its decision slot to 0, which is the "give up" this
       ⍝ branch wants, so writing it again would only add a statement outside
       ⍝ the trap that is meant to protect it.
-      :Trap 0
+      :Trap 0 1000
           dec←BUSY_DECISION chkdecision handler 0⊃v
           ⍝ 4 is sizeof(int): the shim's decision slot is an int, and this
           ⍝ write must match its width exactly.
@@ -1615,7 +1618,9 @@
       ⍝ slot index writes through it.
       ⍝
       ⍝ Nothing may escape into C. There is no APL frame to unwind to
-      ⍝ through sqlite3's own frames and the process dies. Hence two traps:
+      ⍝ through sqlite3's own frames and the process dies. 0 AND 1000: they
+      ⍝ are wildcards over separate ranges, errors and interrupts, so a bare
+      ⍝ :Trap 0 lets a Ctrl+C through. Hence two traps:
       ⍝ the :Else branch of a :Trap is not itself covered by that :Trap.
       ⍝ A failure is reported BOTH to sqlite3, which aborts the statement,
       ⍝ and into cb_err — the entry point's local, reached by dynamic
@@ -1625,7 +1630,7 @@
       ⍝ nothing is written to it and reads that as NULL, so "no message"
       ⍝ must still report an error rather than a value.
       failed←0
-      :Trap 0
+      :Trap 0 1000
           udf_call v
       :Else
           failed←1
@@ -1645,7 +1650,7 @@
               cb_kind←3⊃v
           :EndIf
       :EndTrap
-      :Trap 0
+      :Trap 0 1000
           ⍝ None of these four kinds has a sqlite3_context: 0⊃v is the
           ⍝ registry slot, and handing that to sqlite3_result_error is a
           ⍝ write through a small integer. Nothing is reported to sqlite3
