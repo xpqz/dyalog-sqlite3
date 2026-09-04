@@ -222,7 +222,7 @@
     ⍝ removed because sqlite3 holds slot numbers as pApp, so their values
     ⍝ after a run legitimately differ from their values after init. Every
     ⍝ other library variable is a constant and must not.
-    Registries←'udf_reg' 'agg_acc' 'busy_reg' 'hook_reg'
+    Registries←'udf_reg' 'agg_acc' 'busy_reg' 'hook_reg' 'busy_timeouts'
 
     ∇ r←Vars ns;names
       ⍝ Name AND value. Comparing names alone cannot see an unlocalised

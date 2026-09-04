@@ -144,6 +144,19 @@
     ⍝ reason udf_reg's are.
     busy_reg←⍬
 
+    ⍝ Timeouts set through busy_timeout, one item per connection: (db ms).
+    ⍝ Kept so busy_exec can put back what the caller chose. It already puts
+    ⍝ back a REGISTERED handler from busy_reg, and it knows the ms just as
+    ⍝ well, so restoring one and not the other was an asymmetry in this
+    ⍝ binding rather than a limit of the C API.
+    ⍝
+    ⍝ Entries are REMOVED, not blanked, unlike every other registry here.
+    ⍝ Those hold a slot INDEX as sqlite3's pArg, so a slot must keep its
+    ⍝ position for as long as sqlite3 might quote it back. Nothing outside APL
+    ⍝ holds an index into this one: sqlite3 is told a millisecond count, not a
+    ⍝ slot, so the list can close up.
+    busy_timeouts←⍬
+
     ⍝ Registered APL change hooks, one item per slot: (db kind space expr), or
     ⍝ ⍬ for a free slot. One registry for all three hooks rather than three,
     ⍝ keyed on (db kind): sqlite3 holds three independent hooks per connection,
@@ -767,6 +780,7 @@
               :endif
           :endif
       :endfor
+      timeout_forget db
       :for i :in ⍳≢busy_reg
           :if 3=≢i⊃busy_reg
               :if db≡0⊃i⊃busy_reg
@@ -1035,6 +1049,11 @@
       :If slot≥0
           busy_reg[slot]←⊂⍬
       :EndIf
+      ⍝ Recorded so busy_exec can put it back. ms≤0 is recorded too: it means
+      ⍝ the caller chose to have neither timeout nor handler, and putting THAT
+      ⍝ back is as much their choice as any other value.
+      timeout_forget db
+      busy_timeouts,←⊂db ms
     ∇
 
     ∇ {r}←extended_result_codes(db onoff)
@@ -1063,8 +1082,10 @@
       ⍝ keep its own scope — a ⎕OR'd function would run in THIS namespace.
       ⍝
       ⍝ NB: sqlite3_busy_timeout is itself a busy handler, so this replaces
-      ⍝ one and then clears it. A caller who had set a timeout must set it
-      ⍝ again; there is no sqlite3_get_busy_handler to restore from.
+      ⍝ one and then clears it. Both are put back on the way out: there is no
+      ⍝ sqlite3_get_busy_handler to read either from, so a registered handler
+      ⍝ comes from busy_reg and a timeout's ms from busy_timeouts, both
+      ⍝ recorded when the caller set them.
       ⍝
       ⍝ The handler must not touch THIS connection. sqlite3 states that a
       ⍝ busy handler is not re-entrant and that using its own connection is
@@ -1079,11 +1100,11 @@
       cb_err←⍬ ⋄ cb_kind←¯1
       (rc calls)←sqlite3apl_busy_exec db sql(⎕OR'busy_relay')(⎕OR'udf_relay')1
       ⍝ The shim unregisters its own handler unconditionally, which would
-      ⍝ otherwise leave a handler registered through busy_handler silently
-      ⍝ gone. Restored here rather than lost, because this binding OWNS that
-      ⍝ registration — the reason a busy_timeout cannot be put back is that
-      ⍝ sqlite3 offers no way to read one, and that argument does not reach a
-      ⍝ registration held in busy_reg.
+      ⍝ otherwise leave whatever the caller had chosen silently gone.
+      ⍝ Restored here rather than lost, because this binding records both
+      ⍝ kinds when they are set: a busy_handler registration in busy_reg, a
+      ⍝ busy_timeout's ms in busy_timeouts. sqlite3 offers no getter for
+      ⍝ either, which is why they are recorded rather than read back.
       ⍝
       ⍝ Restored BEFORE every signal below so no failure path skips it, and
       ⍝ its rc reported AFTER them so it cannot displace the statement's own
@@ -1094,6 +1115,15 @@
       slot←busy_find db
       :If slot≥0
           brc←sqlite3_busy_handler db(sqlite3apl_busy_addr)slot
+      :Else
+          ⍝ No registered handler, but possibly a timeout, which the shim's
+          ⍝ unconditional unregister has just cleared as well. sqlite3 offers
+          ⍝ no getter for either, which is why both are recorded on the way
+          ⍝ in; restoring only the handler was the asymmetry.
+          slot←timeout_find db
+          :If slot≥0
+              brc←sqlite3_busy_timeout db(1⊃slot⊃busy_timeouts)
+          :EndIf
       :EndIf
       :If 0≠≢cb_err
           ⍝ EM alone loses ⎕DMX.Message, which for an interpreter error (a
@@ -1197,6 +1227,9 @@
       ⍝ EXISTING slot for a connection that already has a handler, so writing
       ⍝ first and undoing on failure would destroy a live registration.
       db errdb r
+      ⍝ A handler REPLACES any timeout on this connection, so the recorded
+      ⍝ timeout stops describing what sqlite3 holds and must go.
+      timeout_forget db
       busy_reg[slot]←⊂db space fn
     ∇
 
@@ -1211,6 +1244,9 @@
       :If slot≥0
           busy_reg[slot]←⊂⍬
       :EndIf
+      ⍝ The same C call clears a timeout, as the comment above says, so the
+      ⍝ record of one must go with it.
+      timeout_forget db
     ∇
 
     ∇ r←busy_find db;e;i
@@ -1227,6 +1263,28 @@
               :endif
           :endif
       :endfor
+    ∇
+
+    ∇ r←timeout_find db;e;i
+      ⍝ Where this connection's recorded timeout sits, or ¯1.
+      r←¯1
+      :for i :in ⍳≢busy_timeouts
+          e←i⊃busy_timeouts
+          :if db≡0⊃e
+              r←i
+              :leave
+          :endif
+      :endfor
+    ∇
+
+    ∇ timeout_forget db;i
+      ⍝ Drop this connection's recorded timeout, if it has one. Called
+      ⍝ wherever sqlite3 stops holding one: a handler registered over it, a
+      ⍝ handler deleted (a NULL callback clears both), and close.
+      i←timeout_find db
+      :if i≥0
+          busy_timeouts←busy_timeouts[(⍳≢busy_timeouts)~i]
+      :endif
     ∇
 
     ∇ r←busy_slot db;i

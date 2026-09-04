@@ -795,13 +795,17 @@
       Rethrow err
     ∇
 
-    ∇ Test_busy_exec_clears_a_previous_busy_timeout;calls;db;err;fast;fix;rc;reset;slow;t
-      ⍝ sqlite3_busy_timeout IS a busy handler, so registering one replaces
-      ⍝ it, and busy_exec's unregister leaves the connection with no handler
-      ⍝ at all — whatever it had before. That is the C API's own behaviour,
-      ⍝ not something the shim adds: there is no sqlite3_get_busy_handler to
-      ⍝ save and restore from. busy_timeout and busy_exec therefore do not
-      ⍝ compose, and a caller who wants the timeout back must set it again.
+    ∇ Test_busy_exec_restores_a_previous_busy_timeout;calls;db;err;fast;fix;rc;reset;slow;t
+      ⍝ sqlite3_busy_timeout IS a busy handler, so the shim's unconditional
+      ⍝ unregister clears it along with everything else. There is no
+      ⍝ sqlite3_get_busy_handler to read it back from, which is why this
+      ⍝ binding records the ms on the way in and puts it back here.
+      ⍝
+      ⍝ This test previously asserted the opposite, that the timeout was lost
+      ⍝ and the caller had to set it again, on the grounds that the loss was
+      ⍝ the C API's own behaviour. It is not: busy_exec ALREADY restored a
+      ⍝ registered handler out of busy_reg, so restoring one and not the
+      ⍝ other was this binding's asymmetry.
       ⍝
       ⍝ Timed, both sides asserted. The control cannot be fast: sqlite3
       ⍝ genuinely sleeps out the 300 ms before reporting BUSY. Measured gap
@@ -823,9 +827,9 @@
           t←⎕AI[2]
           :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
           fast←(⎕AI[2])-t
-          T.Ok'the timeout did not survive busy_exec'(150>fast)
-          ⍝ And setting it again brings it back — the caller's remedy, which
-          ⍝ the design and the README line both promise.
+          T.Ok'the timeout survived busy_exec'(150<fast)
+          ⍝ And setting it again is still idempotent, which also proves the
+          ⍝ restore did not leave a duplicate record behind.
           sqlite3.busy_timeout db 300
           t←⎕AI[2]
           :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
@@ -1771,6 +1775,55 @@
       Rethrow err
     ∇
 
+    ∇ Test_delete_busy_handler_forgets_a_recorded_timeout;calls;db;err;fast;fix;rc;slow;t
+      ⍝ delete_busy_handler is sqlite3_busy_handler with a NULL callback,
+      ⍝ which clears a TIMEOUT as well, since a timeout is a busy handler.
+      ⍝ So the recorded ms stops describing what sqlite3 holds and must go
+      ⍝ with it, or the next busy_exec restores a timeout the caller had
+      ⍝ already deleted.
+      ⍝
+      ⍝ Timed both ways round the delete, so the control is not assumed:
+      ⍝ 300 ms of real sleeping against 0 ms, with the 150 ms threshold more
+      ⍝ than doubly clear of either.
+      Seen←⍬ ⋄ Limit←3
+      fix←Contend ⍬ ⋄ db←2⊃fix ⋄ err←⍬
+      :Trap 0
+          sqlite3.busy_timeout db 300
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          slow←(⎕AI[2])-t
+          T.Ok'control: the timeout really is in force'(150<slow)
+          {}sqlite3.delete_busy_handler db
+          ⍝ busy_exec would restore a stale record here if delete had left
+          ⍝ one. Its own operand answers 0, so it contributes no delay.
+          (rc calls)←({0}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
+          T.Eq sqlite3.SQLITE_BUSY rc
+          t←⎕AI[2]
+          :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
+          fast←(⎕AI[2])-t
+          T.Ok'the deleted timeout did not come back'(150>fast)
+          T.Eq ⍬ Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Release fix
+      Rethrow err
+    ∇
+
+    ∇ Test_close_forgets_a_recorded_timeout;db
+      ⍝ The timeout record is keyed on the connection ADDRESS, and malloc
+      ⍝ reuses addresses, so a record outliving its connection would hand the
+      ⍝ next connection at that address a timeout its caller never set. The
+      ⍝ other registries are swept on close for exactly this reason; this one
+      ⍝ is removed rather than blanked, since nothing outside APL holds an
+      ⍝ index into it.
+      db←sqlite3.open ':memory:'
+      sqlite3.busy_timeout db 300
+      T.Ok'the timeout was recorded' (0≤sqlite3.timeout_find db)
+      sqlite3.close db
+      T.Ok'and close forgot it' (¯1=sqlite3.timeout_find db)
+    ∇
+
     ∇ Test_busy_timeout_overrides_a_registered_handler;b;calls;db;err;fast;fix;fixB;rc;slow;t
       ⍝ The third way, meeting the other two. sqlite3_busy_timeout IS a busy
       ⍝ handler, so setting one replaces a registered handler — and busy_reg
@@ -1811,14 +1864,21 @@
           T.Eq 1(BusySlotsOn b)
           :Trap 11 ⋄ sqlite3.exec b'BEGIN IMMEDIATE' ⋄ :EndTrap
           T.Eq(,0)Kept
-          ⍝ busy_exec now has nothing of ours to put back, so it leaves the
-          ⍝ connection bare — the composition busy_timeout has always had.
+          ⍝ busy_exec has no registered handler to put back, since the
+          ⍝ timeout replaced it and blanked busy_reg. It does have the
+          ⍝ recorded timeout. So the TIMEOUT must come back and the
+          ⍝ overridden handler must not, which is what the pair of
+          ⍝ assertions below separates.
           (rc calls)←({Other,←⍵ ⋄ _←Unblock ≢Other ⋄ 3>≢Other}sqlite3.busy_exec)db'BEGIN IMMEDIATE'
           T.Eq 3 calls
           t←⎕AI[2]
           :Trap 11 ⋄ sqlite3.exec db'BEGIN IMMEDIATE' ⋄ :EndTrap
           fast←(⎕AI[2])-t
-          T.Ok'nothing was restored'(150>fast)
+          T.Ok'the timeout came back'(150<fast)
+          ⍝ The other half, and the reason this pair is worth more than
+          ⍝ either alone: the handler the timeout overrode must NOT return.
+          ⍝ Restoring busy_reg's blanked entry would satisfy the timing
+          ⍝ assertion above just as well.
           T.Eq ⍬ Seen
       :Else
           err←,⊂⎕DMX

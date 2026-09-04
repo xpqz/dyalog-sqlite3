@@ -302,12 +302,11 @@ that stays registered, see the next section — it takes an APL
 
 Three consequences worth knowing:
 
-- `busy_exec` restores what it displaced, as far as it can. A handler
-  registered through `busy_handler` is put back afterwards, because this
-  binding holds that registration and can. A `busy_timeout` is **not**:
-  sqlite3 implements a timeout as a busy handler and offers no way to
-  read one back, so `busy_exec` leaves the connection with no timeout —
-  set it again if you still want it.
+- `busy_exec` restores what it displaced. A handler registered through
+  `busy_handler` is put back afterwards, and so is a `busy_timeout`.
+  sqlite3 implements a timeout as a busy handler and offers no way to read
+  one back, so this binding records the millisecond count when you set it
+  and re-applies that.
 - An error signalled inside the handler is caught, answered as "give
   up", and re-signalled to the caller of `busy_exec` once control is
   back in APL.
@@ -372,7 +371,7 @@ What to know:
   | You do | What happens |
   |---|---|
   | `busy_handler`, then `busy_exec` on the same connection | the operand handles that call, the registered handler does not fire, and it is restored afterwards |
-  | `busy_handler`, then `busy_timeout` | the timeout wins and the registration is dropped — a later `busy_exec` restores nothing |
+  | `busy_handler`, then `busy_timeout` | the timeout wins and the registration is dropped; a later `busy_exec` restores the timeout, not the handler |
   | `busy_timeout`, then `busy_handler` | the handler wins; the timeout is gone |
   | `busy_timeout db 0` (or negative) | neither a timeout nor a handler is left |
   | `delete_busy_handler` | neither, and it clears a timeout too — it is the same C call sqlite3 offers for both |
