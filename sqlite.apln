@@ -11,7 +11,7 @@
 
     ⍝ Which callback the shim is relaying; see c/sqlite3apl.c. One relay
     ⍝ pointer serves all seven, so the kind travels with the call.
-    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK) ← ⍳7
+    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS) ← ⍳8
 
     ⍝ The contract message chkdecision reports when a callback's answer is not
     ⍝ a decision. Named because two callers share the function and each states
@@ -212,6 +212,7 @@
       r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
       r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+      r,←⊂'sqlite3apl_progress_addr'
       r,←⊂'sqlite3apl_generation'
     ∇
 
@@ -380,6 +381,12 @@
       ⍝ int sqlite3_busy_timeout(sqlite3*, int ms)
       ⍝ https://www.sqlite.org/c3ref/busy_timeout.html
       ⎕NA'I4 ',lib,'|sqlite3_busy_timeout P I4'
+
+      ⍝ void sqlite3_progress_handler(sqlite3*, int, int(*)(void*), void*)
+      ⍝ https://www.sqlite.org/c3ref/progress_handler.html
+      ⍝ The instruction count comes BEFORE the callback, which is why this one
+      ⍝ cannot share hook_api's (db cb parg) shape with the change hooks.
+      ⎕NA lib,'|sqlite3_progress_handler P I4 P P'
 
       ⍝ int sqlite3_busy_handler(sqlite3*, int(*)(void*,int), void*)
       ⍝ https://www.sqlite.org/c3ref/busy_handler.html
@@ -625,6 +632,10 @@
       ⎕NA'P ',shim,'|sqlite3apl_update_addr'
       ⎕NA'P ',shim,'|sqlite3apl_commit_addr'
       ⎕NA'P ',shim,'|sqlite3apl_rollback_addr'
+
+      ⍝ uintptr_t sqlite3apl_progress_addr(void)
+      ⍝ The shim's progress dispatcher, handed to sqlite3_progress_handler.
+      ⎕NA'P ',shim,'|sqlite3apl_progress_addr'
 
       ⍝ uintptr_t sqlite3apl_version_addr(void)
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
@@ -1358,7 +1369,7 @@
       ⍝ Called MONADICALLY with (op schema table rowid) — sqlite3's own
       ⍝ callback arguments, less the pArg this binding uses for its own
       ⍝ bookkeeping. op is SQLITE_INSERT, SQLITE_UPDATE or SQLITE_DELETE.
-      hook_register db UDF_UPDATE(⊃⎕RSI)fn
+      hook_register db UDF_UPDATE(⊃⎕RSI)fn 0
     ∇
 
     ∇ commit_hook(db fn)
@@ -1372,7 +1383,7 @@
       ⍝ it would otherwise have completed, which is why the shim's decision slot
       ⍝ starts at "veto" here and at "give up" for a busy handler: see
       ⍝ commit_dispatch.
-      hook_register db UDF_COMMIT(⊃⎕RSI)fn
+      hook_register db UDF_COMMIT(⊃⎕RSI)fn 0
     ∇
 
     ∇ rollback_hook(db fn)
@@ -1380,7 +1391,33 @@
       ⍝ Register an APL function to be told about every rollback on this
       ⍝ connection, including one a commit hook caused by vetoing. Called
       ⍝ MONADICALLY with the connection handle; fire-and-forget.
-      hook_register db UDF_ROLLBACK(⊃⎕RSI)fn
+      hook_register db UDF_ROLLBACK(⊃⎕RSI)fn 0
+    ∇
+
+    ∇ progress_handler(db n fn)
+      chkshim 'progress_handler'
+      ⍝ Register an APL function to be called every n virtual-machine
+      ⍝ instructions while a statement runs on this connection, and to be
+      ⍝ ASKED whether to carry on: nonzero interrupts the operation, which
+      ⍝ reaches the caller as SQLITE_INTERRUPT, and 0 continues.
+      ⍝
+      ⍝ Called MONADICALLY with the connection handle. sqlite3 gives a progress
+      ⍝ callback nothing else, not even a count, so there is nothing further to
+      ⍝ pass; a handler that wants to know how far along it is must count its
+      ⍝ own invocations.
+      ⍝
+      ⍝ n≤0 removes the handler, which is sqlite3's own rule for this call, so
+      ⍝ it is not refused here.
+      :If (0≠≢⍴n)∨0=10|⎕DR n
+          'instruction count must be a single number'⎕SIGNAL 8
+      :EndIf
+      hook_register db UDF_PROGRESS(⊃⎕RSI)fn n
+    ∇
+
+    ∇ delete_progress_handler db
+      chkshim 'delete_progress_handler'
+      ⍝ sqlite3's own idiom is the same call with a NULL callback.
+      hook_unregister db UDF_PROGRESS
     ∇
 
     ∇ delete_update_hook db
@@ -1399,7 +1436,7 @@
       hook_unregister db UDF_ROLLBACK
     ∇
 
-    ∇ hook_register(db kind space fn);slot
+    ∇ hook_register(db kind space fn n);slot
       ⍝ The one registration path for all three hooks. fn is an APL EXPRESSION
       ⍝ resolved in the CALLER's namespace on every invocation, for the reason
       ⍝ create_function's and busy_handler's are: ⎕NA's trampoline dies with the
@@ -1420,13 +1457,15 @@
       (hook_noun kind)chkfn space fn
       chkdb db
       slot←hook_slot db kind
-      {}kind hook_api db(hook_addr kind)(tag slot)
+      {}kind hook_api db(hook_addr kind)(tag slot)n
       hook_reg[slot]←⊂db kind space fn
     ∇
 
     ∇ hook_unregister(db kind);slot
       chkdb db
-      {}kind hook_api db 0 0
+      ⍝ n is irrelevant when the callback is NULL: sqlite3 stops calling
+      ⍝ either way.
+      {}kind hook_api db 0 0 0
       slot←hook_find db kind
       :If slot≥0
           hook_reg[slot]←⊂⍬
@@ -1443,6 +1482,8 @@
           r←'commit hook'
       :Case UDF_ROLLBACK
           r←'rollback hook'
+      :Case UDF_PROGRESS
+          r←'progress handler'
       :EndSelect
     ∇
 
@@ -1457,13 +1498,21 @@
           r←sqlite3apl_commit_addr
       :Case UDF_ROLLBACK
           r←sqlite3apl_rollback_addr
+      :Case UDF_PROGRESS
+          r←sqlite3apl_progress_addr
       :EndSelect
     ∇
 
-    ∇ r←kind hook_api(db cb parg)
+    ∇ r←kind hook_api(db cb parg n)
       ⍝ The C call for this kind. Its result is the PREVIOUS pArg — this
       ⍝ binding's own slot index, meaningless to a caller — and every call site
-      ⍝ discards it.
+      ⍝ discards it. sqlite3_progress_handler returns void, so that case
+      ⍝ answers 0 to keep one result shape across the kinds.
+      ⍝
+      ⍝ n is the progress handler's instruction count and is ignored by the
+      ⍝ three change hooks, which have no such parameter. Carried here rather
+      ⍝ than given its own registration path so that finding, replacing,
+      ⍝ deleting and purging stay one code path for all four kinds.
       :Select kind
       :Case UDF_UPDATE
           r←sqlite3_update_hook db cb parg
@@ -1471,6 +1520,9 @@
           r←sqlite3_commit_hook db cb parg
       :Case UDF_ROLLBACK
           r←sqlite3_rollback_hook db cb parg
+      :Case UDF_PROGRESS
+          sqlite3_progress_handler db n cb parg
+          r←0
       :EndSelect
     ∇
 
@@ -1532,7 +1584,11 @@
           ⍝ behalf of a hook that can no longer be reached would turn an
           ⍝ unreachable hook into silent data loss, which is the reasoning
           ⍝ commit_dispatch already carries.
-          :If UDF_COMMIT=kind
+          ⍝ Both decision-returning kinds get their "do not act" answer: a
+          ⍝ commit is allowed and a progress handler continues. Cancelling a
+          ⍝ query on behalf of a handler that can no longer be reached is the
+          ⍝ same class of harm as vetoing a commit for one.
+          :If kind∊UDF_COMMIT UDF_PROGRESS
               {}poke_int(1⊃v)(,0)4
           :EndIf
           :Return
@@ -1560,6 +1616,10 @@
           {}poke_int(1⊃v)(,'commit hook must return one number: nonzero to roll back the transaction, 0 to allow the commit'chkdecision res)4
       :Case UDF_ROLLBACK
           res←fn 0⊃e
+      :Case UDF_PROGRESS
+          res←fn 0⊃e
+          ⍝ 4 is sizeof(int), as the commit case above.
+          {}poke_int(1⊃v)(,'progress handler must return one number: nonzero to interrupt the operation, 0 to continue'chkdecision res)4
       :EndSelect
     ∇
 
@@ -1766,14 +1826,19 @@
           :EndIf
       :EndTrap
       :Trap 0 1000
-          ⍝ None of these four kinds has a sqlite3_context: 0⊃v is the
+          ⍝ Every kind listed here must be listed in udf_call's routing test
+          ⍝ too. Missing it there sends the kind down the scalar path, which
+          ⍝ hands this same slot integer to sqlite3_user_data: measured, that
+          ⍝ is syserror 999, and it is how UDF_PROGRESS first behaved.
+          ⍝
+          ⍝ None of these five kinds has a sqlite3_context: 0⊃v is the
           ⍝ registry slot, and handing that to sqlite3_result_error is a
           ⍝ write through a small integer. Nothing is reported to sqlite3
           ⍝ on any of these four paths; cb_err carries the real fault out
           ⍝ instead, and each kind's own dispatcher decides what sqlite3
           ⍝ sees: the busy kind's decision slot keeps its "give up", the
           ⍝ commit kind's keeps its "veto", the other two are void.
-          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK
+          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS
               sqlite3_result_error(0⊃v)msg ¯1
           :EndIf
       :EndTrap
@@ -1787,7 +1852,7 @@
           busy_call 3↑v
           :Return
       :EndIf
-      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK
+      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS
           hook_call v
           :Return
       :EndIf
@@ -1854,7 +1919,10 @@
           ⍝ the statement itself SQLITE_CONSTRAINT, and sqlite3_exec
           ⍝ stops there. No later aggregate in the same call can reach
           ⍝ this branch after a commit hook has failed, so excluding
-          ⍝ UDF_COMMIT here would be untestable and unneeded. UDF_UPDATE
+          ⍝ UDF_COMMIT here would be untestable and unneeded. UDF_PROGRESS
+          ⍝ is excluded for the same reason: a failing progress handler
+          ⍝ leaves its decision at the initialised "interrupt", so the
+          ⍝ statement stops there too. UDF_UPDATE
           ⍝ and UDF_ROLLBACK are the only two kinds whose failure both
           ⍝ parks cb_err and lets sqlite3_exec carry on to a later
           ⍝ statement.

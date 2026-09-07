@@ -1,0 +1,226 @@
+:Namespace test_progress
+⍝ sqlite3_progress_handler: an APL function asked, every n virtual-machine
+⍝ instructions, whether to carry on.
+⍝
+⍝ It joins the change hooks in hook_reg rather than getting a registry of its
+⍝ own. sqlite3 holds one per connection, and registering, replacing, finding,
+⍝ deleting and purging are the same operations the three hooks already need, so
+⍝ a fourth kind reuses that code path instead of copying it. The one thing it
+⍝ does not share is the C registration call, since the instruction count comes
+⍝ before the callback, which is why hook_api carries an n the hooks ignore.
+⍝
+⍝ Its answer STEERS sqlite3, like a commit hook's and unlike an update hook's:
+⍝ nonzero interrupts. So its no-relay and stale-generation defaults are
+⍝ "continue", for the reason commit's are "allow" — cancelling a query for a
+⍝ handler that cannot be reached is the same harm as vetoing a commit for one.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Seen←0
+    Limit←0
+
+    ∇ r←Tick db
+      ⍝ Counts and continues.
+      Seen+←1
+      r←0
+    ∇
+
+    ∇ r←Stop db
+      ⍝ Counts and interrupts at once.
+      Seen+←1
+      r←1
+    ∇
+
+    ∇ r←Junk db
+      Seen+←1
+      r←'not a number'
+    ∇
+
+    ∇ Rethrow err
+      :If 0≠≢err
+          ((⊃err).EM)⎕SIGNAL(⊃err).EN
+      :EndIf
+    ∇
+
+    ⍝ A recursive CTE is the cheapest way to burn a predictable number of
+    ⍝ virtual-machine instructions without touching disk.
+    Work←'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<20000) SELECT count(*) FROM c'
+
+    ∇ Test_progress_handler_fires_and_lets_the_statement_finish;db;err;sh
+      ⍝ The live control for every refusal below: it really is called, and a
+      ⍝ handler answering 0 does not disturb the result.
+      Seen←0
+      db←sqlite3.open ':memory:' ⋄ err←⍬
+      :Trap 0
+          sqlite3.progress_handler db 1000'Tick'
+          sh←sqlite3.prepare_v2 db Work
+          T.Eq(1 1⍴20000)(sqlite3.table sh)
+          {}sqlite3.finalize sh
+          T.Ok'the handler was called'(0<Seen)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_progress_handler_nonzero_interrupts;db;en;err;msg;sh
+      ⍝ The capability this issue is about. A handler answering nonzero stops
+      ⍝ the statement, and sqlite3 reports it as SQLITE_INTERRUPT.
+      Seen←0
+      db←sqlite3.open ':memory:' ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.progress_handler db 1000'Stop'
+          sh←sqlite3.prepare_v2 db Work
+          :Trap 0
+              {}sqlite3.table sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          ⍝ Finalized exactly once, outside the inner trap, which the signal
+          ⍝ skips: finalizing in both places double-frees whenever the block
+          ⍝ succeeds.
+          {}sqlite3.finalize sh
+          T.Eq 11 en
+          T.Ok'reported as an interrupt'(∨/'SQLITE_INTERRUPT'⍷msg)
+          T.Eq 1 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_progress_handler_answer_must_be_a_number;db;en;err;sh
+      Seen←0
+      db←sqlite3.open ':memory:' ⋄ err←⍬ ⋄ en←0
+      :Trap 0
+          sqlite3.progress_handler db 1000'Junk'
+          sh←sqlite3.prepare_v2 db Work
+          :Trap 0
+              {}sqlite3.table sh
+          :Else
+              en←⎕EN
+          :EndTrap
+          {}sqlite3.finalize sh
+          T.Eq 8 en
+          ⍝ EXACTLY once, not merely more than none. The shim initialises the
+          ⍝ decision to "interrupt" so a handler that faults stops the
+          ⍝ statement on its first answer. Initialised to "continue" instead,
+          ⍝ the fault would still be reported (cb_err carries it) but sqlite3
+          ⍝ would run the query to completion, calling the broken handler a
+          ⍝ few hundred more times. Only the count separates those.
+          T.Eq 1 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_delete_progress_handler_stops_it;db;err;sh
+      Seen←0
+      db←sqlite3.open ':memory:' ⋄ err←⍬
+      :Trap 0
+          sqlite3.progress_handler db 1000'Tick'
+          sh←sqlite3.prepare_v2 db Work
+          {}sqlite3.table sh
+          {}sqlite3.finalize sh
+          T.Ok'control: it fired first'(0<Seen)
+          Seen←0
+          sqlite3.delete_progress_handler db
+          sh←sqlite3.prepare_v2 db Work
+          {}sqlite3.table sh
+          {}sqlite3.finalize sh
+          T.Eq 0 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_progress_handler_zero_count_removes_it;db;err;sh
+      ⍝ sqlite3's own rule for this call, so it is not refused as a caller
+      ⍝ fault. Registered with a live count first, so this measures the count
+      ⍝ and not merely an absent registration.
+      Seen←0
+      db←sqlite3.open ':memory:' ⋄ err←⍬
+      :Trap 0
+          sqlite3.progress_handler db 1000'Tick'
+          sh←sqlite3.prepare_v2 db Work
+          {}sqlite3.table sh
+          {}sqlite3.finalize sh
+          T.Ok'control: it fired first'(0<Seen)
+          Seen←0
+          sqlite3.progress_handler db 0'Tick'
+          sh←sqlite3.prepare_v2 db Work
+          {}sqlite3.table sh
+          {}sqlite3.finalize sh
+          T.Eq 0 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_progress_handler_rejects_a_bad_instruction_count;db;err
+      db←sqlite3.open ':memory:' ⋄ err←⍬
+      :Trap 0
+          T.Eq 8({sqlite3.progress_handler ⍵ 'x' 'Tick'} T.En db)
+          T.Eq 8({sqlite3.progress_handler ⍵(1 2)'Tick'} T.En db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_progress_handler_no_relay_continues;db;err;rc
+      ⍝ Reached through the RAW binding, where no relay is live, the shim's
+      ⍝ dispatcher must answer CONTINUE. Interrupting there would cancel a
+      ⍝ statement on behalf of a handler it could not call, which is the same
+      ⍝ harm as a stale registration cancelling one.
+      ⍝
+      ⍝ The handler registered here INTERRUPTS, so the statement completing is
+      ⍝ the opposite of what a reachable handler would produce. Without that,
+      ⍝ this would pass just as well if nothing fired for any reason.
+      Seen←0
+      db←sqlite3.open ':memory:' ⋄ err←⍬
+      :Trap 0
+          sqlite3.progress_handler db 1000'Stop'
+          rc←⊃sqlite3.sqlite3_exec db Work 0 0 1
+          T.Eq sqlite3.SQLITE_OK rc
+          T.Eq 0 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_stale_progress_handler_continues;db;err;g;sh
+      ⍝ A dead generation must not cancel the query. The handler registered
+      ⍝ here INTERRUPTS, so continuing is the opposite of what a live
+      ⍝ registration would do, which is what makes this discriminate.
+      Seen←0
+      db←sqlite3.open ':memory:' ⋄ err←⍬ ⋄ g←sqlite3.generation
+      :Trap 0
+          sqlite3.progress_handler db 1000'Stop'
+          sqlite3.generation←g+1
+          sh←sqlite3.prepare_v2 db Work
+          T.Eq(1 1⍴20000)(sqlite3.table sh)
+          {}sqlite3.finalize sh
+          T.Eq 0 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.generation←g
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+:EndNamespace

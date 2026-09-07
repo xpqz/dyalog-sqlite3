@@ -474,6 +474,37 @@ What to know:
   already happened and is not undone by the failure.
 - `close` drops all three hooks.
 
+## Progress handlers
+
+`progress_handler` asks an APL function, every n virtual-machine
+instructions, whether to carry on. Nonzero interrupts the statement, which
+reaches the caller as `SQLITE_INTERRUPT`; 0 continues.
+
+```apl
+      db ← sqlite3.open ':memory:'
+      Ticks ← 0
+      Watch ← {Ticks +← 1 ⋄ Ticks > 50}      ⍝ give up after 50 checks
+      sqlite3.progress_handler db 1000 'Watch'
+```
+
+The arguments are `(db n fn)`. `fn` is an APL expression on the same terms
+as every other callback here, and it is called **monadically with the
+connection handle**. sqlite3 gives a progress callback nothing else, not
+even a count of its own invocations, so a handler that wants to know how
+far along it is must count for itself.
+
+`n` is the instruction interval. `n≤0` removes the handler, which is
+sqlite3's own rule for this call. `delete_progress_handler db` also removes
+it.
+
+The same conditions apply as to the change hooks: it fires only for
+statements run through this binding's `exec`, `step` or `busy_exec`, an
+error inside it aborts the statement and reaches the caller with its own
+`⎕EN`, and a handler answering something that is not a number is a caller
+fault. Reached any other way it finds no live relay and answers "continue",
+so a statement is never cancelled on behalf of a handler that could not be
+called.
+
 ## Binding parameters
 
 `sqlite3.bind` binds one value per statement parameter, where the parameter

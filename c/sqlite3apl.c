@@ -52,6 +52,7 @@ typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 #define UDF_UPDATE 4
 #define UDF_COMMIT 5
 #define UDF_ROLLBACK 6
+#define UDF_PROGRESS 7
 
 /* The APL relay for user-defined functions. Non-NULL only while an entry
  * point below that was given one is on the stack, and NULL whenever APL is
@@ -225,6 +226,38 @@ static void rollback_dispatch(void *p) {
 /* Three accessors rather than one taking the kind: the kind-to-dispatcher
  * choice is then APL, where a wrong pairing is a test away rather than a
  * rebuild away (coderules 13). */
+/* sqlite3_progress_handler's callback. Its answer STEERS sqlite3: non-zero
+ * interrupts the operation, which surfaces to the caller as SQLITE_INTERRUPT.
+ * So it is shaped like commit_dispatch rather than the fire-and-forget hooks,
+ * and for the same reasons. */
+static int progress_dispatch(void *p) {
+    apl_udf_cb cb = udf_cb;
+    /* Initialised to INTERRUPT, the stop-safe value for the APL-error path,
+     * exactly as commit_dispatch initialises to veto. If the APL handler
+     * faults, the statement is going to fail anyway once cb_err reaches the
+     * entry point, so stopping promptly beats running the query to completion
+     * and only then reporting the fault. */
+    volatile int decision = 1;
+    _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
+
+    if (!cb) {
+        /* No live relay: CONTINUE. The refusal must read as "no handler
+         * registered", the way commit_dispatch's allows; interrupting here
+         * would turn an unreachable handler into a spuriously cancelled
+         * query. Returned before decision is read, so its initialiser governs
+         * the APL-error path alone. */
+        return 0;
+    }
+    udf_cb = 0;
+    cb((uintptr_t)p, (uintptr_t)(void *)&decision, 0, UDF_PROGRESS);
+    udf_cb = cb;
+    return decision;
+}
+
+uintptr_t sqlite3apl_progress_addr(void) {
+    return (uintptr_t)progress_dispatch;
+}
+
 uintptr_t sqlite3apl_update_addr(void) {
     return (uintptr_t)update_dispatch;
 }

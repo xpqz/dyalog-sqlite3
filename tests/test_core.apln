@@ -672,6 +672,7 @@
       r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx' 'chkdb' 'chkfn' 'chkshim'
       r,←'update_hook' 'commit_hook' 'rollback_hook' 'delete_update_hook' 'delete_commit_hook' 'delete_rollback_hook'
       r,←'hook_register' 'hook_unregister' 'hook_call' 'busy_relay' 'busy_call' 'udf_relay' 'udf_call' 'udf_result'
+      r,←'progress_handler' 'delete_progress_handler'
       r,←⊂'timeout_forget'
     ∇
 
