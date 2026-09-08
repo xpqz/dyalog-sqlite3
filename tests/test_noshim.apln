@@ -147,7 +147,7 @@
     ∇
 
     ∇ Test_noshim_create_function_refuses;db
-      ⍝ Axis 3: the thirteen registration functions and the busy_exec
+      ⍝ Axis 3: the fifteen registration functions and the busy_exec
       ⍝ operator each refuse with ⎕EN 8 in no-shim mode.
       db←sqlite3.open ':memory:'
       T.Eq 8 ({sqlite3.create_function ⍵ 'f' 1 '{⊃⍵}'} T.En db)
@@ -181,6 +181,18 @@
     ∇ Test_noshim_busy_exec_refuses;db
       db←sqlite3.open ':memory:'
       T.Eq 8 ({{1} sqlite3.busy_exec (⍵ 'SELECT 1')} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_trace_v2_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.trace_v2 ⍵ 1 '{0}'} T.En db)
+      sqlite3.close db
+    ∇
+
+    ∇ Test_noshim_delete_trace_v2_refuses;db
+      db←sqlite3.open ':memory:'
+      T.Eq 8 ({sqlite3.delete_trace_v2 ⍵} T.En db)
       sqlite3.close db
     ∇
 

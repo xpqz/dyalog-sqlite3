@@ -505,6 +505,44 @@ fault. Reached any other way it finds no live relay and answers "continue",
 so a statement is never cancelled on behalf of a handler that could not be
 called.
 
+## Trace callbacks
+
+`trace_v2` registers an APL function to be told about statement, profile and
+row events on a connection. The mask is an OR of the `SQLITE_TRACE_*`
+constants:
+
+```apl
+      db ← sqlite3.open ':memory:'
+      Log ← ⍬
+      Note ← {Log ,← ⊂⍵ ⋄ 0}
+      sqlite3.trace_v2 db (sqlite3.SQLITE_TRACE_STMT+sqlite3.SQLITE_TRACE_PROFILE) 'Note'
+```
+
+The arguments are `(db mask fn)`, and `fn` is called **monadically with
+`(event sql nanoseconds)`**:
+
+| Event | `sql` | `nanoseconds` |
+|---|---|---|
+| `SQLITE_TRACE_STMT` | the unexpanded SQL, or an SQL comment beginning `--` for a trigger subprogram | 0 |
+| `SQLITE_TRACE_PROFILE` | the statement's SQL | how long it took |
+| `SQLITE_TRACE_ROW` | the statement's SQL | 0 |
+
+A trigger therefore reports more than one statement event: one for the
+outer statement, and one comment event per subprogram.
+
+The profile time is sqlite3's own approximation. A very fast statement can
+report 0, so do not treat a zero as an error.
+
+Fire-and-forget: sqlite3 ignores what the callback returns, so nothing it
+answers can steer anything. It must still return a value, as every callback
+here must.
+
+`mask 0` removes the callback, and so does `delete_trace_v2 db`.
+
+`SQLITE_TRACE_CLOSE` is accepted in the mask but never arrives. It fires
+inside `sqlite3_close`, which is a raw binding with no relay live, so the
+event is dropped rather than delivered.
+
 ## Binding parameters
 
 `sqlite3.bind` binds one value per statement parameter, where the parameter

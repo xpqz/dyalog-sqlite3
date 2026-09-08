@@ -61,7 +61,7 @@
       r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
       r,←⊂'sqlite3apl_generation'
-      r,←⊂'sqlite3apl_progress_addr'
+      r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
     ∇
 
     ∇ PinLib

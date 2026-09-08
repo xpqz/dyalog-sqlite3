@@ -35,16 +35,17 @@
 typedef void (*apl_busy_cb)(uintptr_t, uintptr_t);
 typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 
-/* Which callback sqlite3 asked for. One relay serves all seven, so the kind
- * travels with the call. The alternative — seven relay pointers, saved and
- * restored at every site — is seven chances to update six of them, and the
+/* Which callback sqlite3 asked for. One relay serves all nine, so the kind
+ * travels with the call. The alternative, nine relay pointers saved and
+ * restored at every site, is nine chances to update eight of them, and the
  * NULL-relay refusal and the clear-and-restore would then have to be written
- * seven times over and stay written seven times over. The count has grown
- * three times now; the shape is what keeps that cheap.
+ * nine times over and stay written nine times over. The count has grown
+ * repeatedly; the shape is what keeps that cheap.
  *
  * The relay's four pointer-width arguments are what caps a kind's payload:
- * the kind takes one, so three are left. Six of the seven fit. An update
- * hook's five values do not, and travel through memory instead. */
+ * the kind takes one, so three are left. Seven of the nine fit. An update
+ * hook's five values do not, and neither do a trace callback's P and X, so
+ * both travel through memory instead. */
 #define UDF_SCALAR 0
 #define UDF_STEP 1
 #define UDF_FINAL 2
@@ -53,6 +54,7 @@ typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 #define UDF_COMMIT 5
 #define UDF_ROLLBACK 6
 #define UDF_PROGRESS 7
+#define UDF_TRACE 8
 
 /* The APL relay for user-defined functions. Non-NULL only while an entry
  * point below that was given one is on the stack, and NULL whenever APL is
@@ -252,6 +254,34 @@ static int progress_dispatch(void *p) {
     cb((uintptr_t)p, (uintptr_t)(void *)&decision, 0, UDF_PROGRESS);
     udf_cb = cb;
     return decision;
+}
+
+/* sqlite3_trace_v2's callback. Fire-and-forget: sqlite3 documents the return
+ * value as currently ignored and asks for zero, so this always answers zero
+ * and there is no decision slot to relay.
+ *
+ * Its P and X travel through memory, as an update hook's strings do. The relay
+ * has four pointer slots, one carrying the kind and one the pArg, so the two
+ * remaining values cannot both ride in registers. What P and X MEAN depends on
+ * the event, and the APL side decodes that; this function only forwards them.
+ */
+static int trace_dispatch(unsigned t, void *c, void *p, void *x) {
+    apl_udf_cb cb = udf_cb;
+    uintptr_t pack[2];
+
+    if (!cb) {
+        return 0;
+    }
+    pack[0] = (uintptr_t)p;
+    pack[1] = (uintptr_t)x;
+    udf_cb = 0;
+    cb((uintptr_t)c, (uintptr_t)t, (uintptr_t)(void *)pack, UDF_TRACE);
+    udf_cb = cb;
+    return 0;
+}
+
+uintptr_t sqlite3apl_trace_addr(void) {
+    return (uintptr_t)trace_dispatch;
 }
 
 uintptr_t sqlite3apl_progress_addr(void) {

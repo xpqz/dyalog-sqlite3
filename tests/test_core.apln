@@ -651,6 +651,7 @@
       r,←⊂'timeout_find'
       r,←'tag' 'untag'
       r,←'udf_find' 'udf_slot' 'udf_args' 'udf_value' 'agg_ctx' 'agg_find'
+      r,←⊂'trace_args'
     ∇
 
     ∇ r←DyadicValue
@@ -673,6 +674,7 @@
       r,←'update_hook' 'commit_hook' 'rollback_hook' 'delete_update_hook' 'delete_commit_hook' 'delete_rollback_hook'
       r,←'hook_register' 'hook_unregister' 'hook_call' 'busy_relay' 'busy_call' 'udf_relay' 'udf_call' 'udf_result'
       r,←'progress_handler' 'delete_progress_handler'
+      r,←'trace_v2' 'delete_trace_v2'
       r,←⊂'timeout_forget'
     ∇
 

@@ -1,0 +1,293 @@
+:Namespace test_trace
+⍝ sqlite3_trace_v2: statement, profile, row and close events.
+⍝
+⍝ A fourth-kind registration in hook_reg, like the progress handler, because
+⍝ sqlite3 holds one trace callback per connection. Its event mask rides in the
+⍝ same hook_api slot the progress handler's instruction count uses, both being
+⍝ a registration-time scalar the C call takes before the callback.
+⍝
+⍝ Fire-and-forget, unlike the progress handler: sqlite3 documents the
+⍝ callback's return as ignored. So there is no decision slot, nothing to poke
+⍝ on a stale generation, and a failing callback stops nothing, which is why
+⍝ UDF_TRACE sits with update and rollback in the aggregate cb_err exclusion
+⍝ rather than with commit and progress.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Log←⍬
+
+    ∇ r←Watch args
+      ⍝ Returns a value because the relay assigns from it, as every callback
+      ⍝ here must.
+      Log,←⊂args
+      r←0
+    ∇
+
+    ∇ r←Boom args
+      Log,←⊂args
+      r←÷0
+    ∇
+
+    ∇ Rethrow err
+      :If 0≠≢err
+          ((⊃err).EM)⎕SIGNAL(⊃err).EN
+      :EndIf
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db'CREATE TABLE t (a INTEGER)'
+      sqlite3.exec db'INSERT INTO t VALUES (1),(2),(3)'
+    ∇
+
+    ∇ r←Events kind
+      ⍝ The logged entries for one event kind.
+      r←(kind=⊃¨Log)/Log
+    ∇
+
+    ∇ Run2 db;sh
+      ⍝ A two-row query, so a ROW event count is distinguishable from a
+      ⍝ statement count.
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t WHERE a>1'
+      {}sqlite3.table sh
+      {}sqlite3.finalize sh
+    ∇
+
+    ∇ RunSlow db;sh
+      ⍝ Real work, ONE row. The profile time is documented as APPROXIMATELY
+      ⍝ nanoseconds, and a two-row in-memory select rounds to 0 often enough
+      ⍝ to fail an assertion: measured, the pristine library reported 0 on two
+      ⍝ consecutive runs and a nonzero time on others. So the timing assertion
+      ⍝ needs a query that genuinely takes time. Counting over a recursive CTE
+      ⍝ does the work without firing 20000 row events to do it.
+      sh←sqlite3.prepare_v2 db'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<20000) SELECT count(*) FROM c'
+      {}sqlite3.table sh
+      {}sqlite3.finalize sh
+    ∇
+
+    ∇ Test_trace_delivers_each_event_with_its_own_payload;db;err;prof;stmt
+      ⍝ The three reachable events in one run, because what P and X MEAN
+      ⍝ differs per event and a test that only exercised one would not catch
+      ⍝ the decoding being wired to the wrong slot.
+      Log←⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.trace_v2 db(sqlite3.SQLITE_TRACE_STMT+sqlite3.SQLITE_TRACE_PROFILE+sqlite3.SQLITE_TRACE_ROW)'Watch'
+          RunSlow db
+          ⍝ One statement, one row, one profile. The row COUNT is pinned by
+          ⍝ Test_trace_row_fires_once_per_row instead, on a query whose row
+          ⍝ count is the point.
+          T.Eq 1(≢Events sqlite3.SQLITE_TRACE_STMT)
+          T.Eq 1(≢Events sqlite3.SQLITE_TRACE_ROW)
+          T.Eq 1(≢Events sqlite3.SQLITE_TRACE_PROFILE)
+          stmt←⊃Events sqlite3.SQLITE_TRACE_STMT
+          prof←⊃Events sqlite3.SQLITE_TRACE_PROFILE
+          ⍝ STMT takes its text from X; PROFILE has no text in X at all and
+          ⍝ takes it from the statement. Both must arrive, or one of the two
+          ⍝ readings is wrong.
+          T.Ok'the statement event carries the SQL'(∨/'RECURSIVE'⍷1⊃stmt)
+          T.Ok'the profile event carries the SQL'(∨/'RECURSIVE'⍷1⊃prof)
+          ⍝ The profile time is the one number in the payload, and it is read
+          ⍝ through a DOUBLE indirection: X points at the int64. A wrong
+          ⍝ reading shows up as 0, so a positive value is the assertion.
+          T.Ok'the profile event carries a nonzero time'(0<2⊃prof)
+          T.Eq 0(2⊃stmt)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_trace_row_fires_once_per_row;db;err
+      ⍝ Separated from the payload test because that one needs a query that
+      ⍝ takes measurable time, and this one needs a query whose row count is
+      ⍝ known and small.
+      Log←⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_ROW'Watch'
+          Run2 db
+          T.Eq 2(≢Events sqlite3.SQLITE_TRACE_ROW)
+          ⍝ A ROW event has no X, so its text comes from the statement. Pinned
+          ⍝ here because nothing else reads it: a mutant that reported no SQL
+          ⍝ for this event passed the whole suite.
+          T.Ok'each row event carries the SQL'(∧/{∨/'WHERE a>1'⍷1⊃⍵}¨Events sqlite3.SQLITE_TRACE_ROW)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_trace_statement_text_comes_from_X_not_the_statement;db;err;sh;texts
+      ⍝ Why the STMT event reads X rather than asking the statement for its
+      ⍝ SQL. For an ordinary statement the two agree, which is why a mutant
+      ⍝ swapping them passed every other test here. They diverge on a TRIGGER:
+      ⍝ sqlite3 delivers a STMT event per trigger subprogram whose X is an SQL
+      ⍝ COMMENT beginning --, and sqlite3_sql would answer the outer
+      ⍝ statement's text for all of them, losing the detail entirely.
+      ⍝
+      ⍝ Measured on this build: one INSERT firing one trigger yields three
+      ⍝ events, "INSERT INTO t VALUES (7)", "-- TRIGGER tr" and
+      ⍝ "-- INSERT INTO audit VALUES (new.a)".
+      Log←⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db'CREATE TABLE audit (a INTEGER)'
+          sqlite3.exec db'CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (new.a); END'
+          Log←⍬
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_STMT'Watch'
+          sh←sqlite3.prepare_v2 db'INSERT INTO t VALUES (7)'
+          {}sqlite3.step sh
+          {}sqlite3.finalize sh
+          texts←{1⊃⍵}¨Events sqlite3.SQLITE_TRACE_STMT
+          T.Eq 3(≢texts)
+          ⍝ At least one event is a COMMENT, which only the X reading can
+          ⍝ produce. This is the assertion the swap mutant fails.
+          T.Ok'a trigger subprogram arrives as an SQL comment'(∨/{'--'≡2↑⍵}¨texts)
+          T.Ok'and the outer statement arrives as itself'(∨/{∨/'INSERT INTO t'⍷⍵}¨texts)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_trace_mask_selects_the_events;db;err
+      ⍝ The mask is not decoration: asking for STMT alone must not deliver
+      ⍝ rows or profiles, which the previous test shows do otherwise arrive.
+      Log←⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_STMT'Watch'
+          Run2 db
+          T.Eq 1(≢Events sqlite3.SQLITE_TRACE_STMT)
+          T.Eq 0(≢Events sqlite3.SQLITE_TRACE_ROW)
+          T.Eq 0(≢Events sqlite3.SQLITE_TRACE_PROFILE)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_trace_close_event_cannot_arrive;db;err
+      ⍝ Recorded because it is a real limitation, not an oversight.
+      ⍝ SQLITE_TRACE_CLOSE fires inside sqlite3_close, which is a raw binding
+      ⍝ with no relay live, so the shim finds none and skips it. Asking for
+      ⍝ the event is accepted; it simply never reaches APL.
+      Log←⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_CLOSE'Watch'
+          ⍝ Control: the registration itself took, which a later empty log
+          ⍝ alone would not show.
+          T.Ok'the registration was accepted'(0≤sqlite3.hook_find db sqlite3.UDF_TRACE)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      T.Eq 0(≢Log)
+      Rethrow err
+    ∇
+
+    ∇ Test_delete_trace_v2_stops_it;db;err
+      Log←⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_STMT'Watch'
+          Run2 db
+          T.Ok'control: it fired first'(0<≢Log)
+          Log←⍬
+          sqlite3.delete_trace_v2 db
+          Run2 db
+          T.Eq 0(≢Log)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_trace_zero_mask_removes_it;db;err
+      ⍝ sqlite3's own rule for this call, so it is not a caller fault.
+      Log←⍬
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_STMT'Watch'
+          Run2 db
+          T.Ok'control: it fired first'(0<≢Log)
+          Log←⍬
+          sqlite3.trace_v2 db 0'Watch'
+          Run2 db
+          T.Eq 0(≢Log)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_trace_rejects_a_bad_mask;db;err
+      db←sqlite3.open ':memory:' ⋄ err←⍬
+      :Trap 0
+          T.Eq 8({sqlite3.trace_v2 ⍵ 'x' 'Watch'} T.En db)
+          T.Eq 8({sqlite3.trace_v2 ⍵(1 2)'Watch'} T.En db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_trace_callback_error_reaches_the_caller;db;en;err;sh
+      ⍝ A failing trace callback reports its fault but stops nothing: the
+      ⍝ statement still runs to completion, because sqlite3 ignores the
+      ⍝ callback's return and there is no decision slot to leave unwritten.
+      Log←⍬
+      db←Fixture ⋄ err←⍬ ⋄ en←0
+      :Trap 0
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_STMT'Boom'
+          sh←sqlite3.prepare_v2 db'SELECT a FROM t WHERE a>1'
+          :Trap 0
+              {}sqlite3.table sh
+          :Else
+              en←⎕EN
+          :EndTrap
+          {}sqlite3.finalize sh
+          T.Eq 11 en
+          T.Ok'the callback was reached'(0<≢Log)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_stale_trace_callback_is_skipped;db;err;g
+      ⍝ Fire-and-forget, so a dead generation simply drops the event. Nothing
+      ⍝ is poked: for this kind the relay's second slot is the EVENT CODE, an
+      ⍝ integer, and writing through it would be a wild store.
+      Log←⍬
+      db←Fixture ⋄ err←⍬ ⋄ g←sqlite3.generation
+      :Trap 0
+          sqlite3.trace_v2 db sqlite3.SQLITE_TRACE_STMT'Watch'
+          ⍝ Control: live, it fires.
+          Run2 db
+          T.Ok'control: it fired first'(0<≢Log)
+          Log←⍬
+          sqlite3.generation←g+1
+          Run2 db
+          T.Eq 0(≢Log)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.generation←g
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+:EndNamespace

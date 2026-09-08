@@ -10,8 +10,8 @@
     SQLITE_UTF8 ← 1
 
     ⍝ Which callback the shim is relaying; see c/sqlite3apl.c. One relay
-    ⍝ pointer serves all seven, so the kind travels with the call.
-    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS) ← ⍳8
+    ⍝ pointer serves all nine, so the kind travels with the call.
+    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE) ← ⍳9
 
     ⍝ The contract message chkdecision reports when a callback's answer is not
     ⍝ a decision. Named because two callers share the function and each states
@@ -44,6 +44,13 @@
     (SQLITE_OPEN_NOMUTEX SQLITE_OPEN_FULLMUTEX) ← 32768 65536
     (SQLITE_OPEN_SHAREDCACHE SQLITE_OPEN_PRIVATECACHE) ← 131072 262144
     (SQLITE_OPEN_NOFOLLOW SQLITE_OPEN_EXRESCODE) ← 16777216 33554432
+
+    ⍝ Trace event codes; see https://www.sqlite.org/c3ref/c_trace.html
+    ⍝ OR them together for trace_v2's mask. SQLITE_TRACE_CLOSE is exposed for
+    ⍝ completeness but cannot reach an APL callback through this binding: it
+    ⍝ fires inside sqlite3_close, which is a raw binding with no relay live,
+    ⍝ so the shim finds no relay and skips it. Measured.
+    (SQLITE_TRACE_STMT SQLITE_TRACE_PROFILE SQLITE_TRACE_ROW SQLITE_TRACE_CLOSE) ← 1 2 4 8
 
     ⍝ Runtime limit categories; see https://www.sqlite.org/c3ref/c_limit_attached.html
     (SQLITE_LIMIT_LENGTH SQLITE_LIMIT_SQL_LENGTH SQLITE_LIMIT_COLUMN SQLITE_LIMIT_EXPR_DEPTH SQLITE_LIMIT_COMPOUND_SELECT SQLITE_LIMIT_VDBE_OP SQLITE_LIMIT_FUNCTION_ARG SQLITE_LIMIT_ATTACHED SQLITE_LIMIT_LIKE_PATTERN_LENGTH SQLITE_LIMIT_VARIABLE_NUMBER SQLITE_LIMIT_TRIGGER_DEPTH SQLITE_LIMIT_WORKER_THREADS SQLITE_LIMIT_PARSER_DEPTH) ← ⍳13
@@ -212,7 +219,7 @@
       r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
       r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
-      r,←⊂'sqlite3apl_progress_addr'
+      r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
       r,←⊂'sqlite3apl_generation'
     ∇
 
@@ -381,6 +388,17 @@
       ⍝ int sqlite3_busy_timeout(sqlite3*, int ms)
       ⍝ https://www.sqlite.org/c3ref/busy_timeout.html
       ⎕NA'I4 ',lib,'|sqlite3_busy_timeout P I4'
+
+      ⍝ int sqlite3_trace_v2(
+      ⍝   sqlite3*,
+      ⍝   unsigned uMask,
+      ⍝   int(*xCallback)(unsigned,void*,void*,void*),
+      ⍝   void *pCtx
+      ⍝ )
+      ⍝ https://www.sqlite.org/c3ref/trace_v2.html
+      ⍝ The mask precedes the callback, as the progress handler's interval
+      ⍝ does, which is why both share hook_api's fourth element.
+      ⎕NA'I4 ',lib,'|sqlite3_trace_v2 P U4 P P'
 
       ⍝ void sqlite3_progress_handler(sqlite3*, int, int(*)(void*), void*)
       ⍝ https://www.sqlite.org/c3ref/progress_handler.html
@@ -603,7 +621,8 @@
       ⍝ trampoline reads all 64 bits of every argument. The fourth argument
       ⍝ is which callback the shim is relaying — 0 scalar, 1 aggregate step,
       ⍝ 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
-      ⍝ 6 rollback hook — and one relay pointer serves all seven. The first
+      ⍝ 6 rollback hook, 7 progress handler, 8 trace callback — and one
+      ⍝ relay pointer serves all nine. The first
       ⍝ three arguments are per-kind; udf_relay says how.
       ⎕NA'I4 ',shim,'|sqlite3apl_exec P <0UTF8[] ∇(P P P P) >P'
 
@@ -636,6 +655,10 @@
       ⍝ uintptr_t sqlite3apl_progress_addr(void)
       ⍝ The shim's progress dispatcher, handed to sqlite3_progress_handler.
       ⎕NA'P ',shim,'|sqlite3apl_progress_addr'
+
+      ⍝ uintptr_t sqlite3apl_trace_addr(void)
+      ⍝ The shim's trace dispatcher, handed to sqlite3_trace_v2.
+      ⎕NA'P ',shim,'|sqlite3apl_trace_addr'
 
       ⍝ uintptr_t sqlite3apl_version_addr(void)
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
@@ -1414,6 +1437,36 @@
       hook_register db UDF_PROGRESS(⊃⎕RSI)fn n
     ∇
 
+    ∇ trace_v2(db mask fn)
+      chkshim 'trace_v2'
+      ⍝ Register an APL function to be told about statement, profile, row and
+      ⍝ close events on this connection, selected by OR-ing the SQLITE_TRACE_*
+      ⍝ constants into mask.
+      ⍝
+      ⍝ Called MONADICALLY with (event, sql, nanoseconds). sql is the
+      ⍝ unexpanded SQL for a STMT event and the statement's SQL for PROFILE and
+      ⍝ ROW; nanoseconds is the run time for PROFILE and 0 otherwise. See
+      ⍝ trace_args for why each event's payload is read differently.
+      ⍝
+      ⍝ Fire-and-forget: sqlite3 documents the callback's return value as
+      ⍝ ignored, so nothing the function answers can steer anything.
+      ⍝
+      ⍝ mask 0 removes the callback, which is sqlite3's own rule.
+      ⍝
+      ⍝ SQLITE_TRACE_CLOSE cannot arrive: it fires inside sqlite3_close, which
+      ⍝ is a raw binding with no relay live.
+      :If (0≠≢⍴mask)∨0=10|⎕DR mask
+          'trace mask must be a single number'⎕SIGNAL 8
+      :EndIf
+      hook_register db UDF_TRACE(⊃⎕RSI)fn mask
+    ∇
+
+    ∇ delete_trace_v2 db
+      chkshim 'delete_trace_v2'
+      ⍝ sqlite3's own idiom is the same call with a NULL callback.
+      hook_unregister db UDF_TRACE
+    ∇
+
     ∇ delete_progress_handler db
       chkshim 'delete_progress_handler'
       ⍝ sqlite3's own idiom is the same call with a NULL callback.
@@ -1484,6 +1537,8 @@
           r←'rollback hook'
       :Case UDF_PROGRESS
           r←'progress handler'
+      :Case UDF_TRACE
+          r←'trace callback'
       :EndSelect
     ∇
 
@@ -1500,6 +1555,8 @@
           r←sqlite3apl_rollback_addr
       :Case UDF_PROGRESS
           r←sqlite3apl_progress_addr
+      :Case UDF_TRACE
+          r←sqlite3apl_trace_addr
       :EndSelect
     ∇
 
@@ -1509,10 +1566,12 @@
       ⍝ discards it. sqlite3_progress_handler returns void, so that case
       ⍝ answers 0 to keep one result shape across the kinds.
       ⍝
-      ⍝ n is the progress handler's instruction count and is ignored by the
-      ⍝ three change hooks, which have no such parameter. Carried here rather
-      ⍝ than given its own registration path so that finding, replacing,
-      ⍝ deleting and purging stay one code path for all four kinds.
+      ⍝ n is the registration-time scalar this kind's C call takes BEFORE the
+      ⍝ callback: the progress handler's instruction count, the trace
+      ⍝ callback's event mask. The three change hooks have no such parameter
+      ⍝ and ignore it. Carried here rather than given its own registration
+      ⍝ path so that finding, replacing, deleting and purging stay one code
+      ⍝ path for every kind.
       :Select kind
       :Case UDF_UPDATE
           r←sqlite3_update_hook db cb parg
@@ -1523,6 +1582,8 @@
       :Case UDF_PROGRESS
           sqlite3_progress_handler db n cb parg
           r←0
+      :Case UDF_TRACE
+          r←sqlite3_trace_v2 db n cb parg
       :EndSelect
     ∇
 
@@ -1572,6 +1633,33 @@
       r←¯1+≢hook_reg
     ∇
 
+    ∇ r←trace_args(t p x)
+      ⍝ What an APL trace callback is given: (event, sql, nanoseconds).
+      ⍝ sqlite3's own P and X mean something different for each event, so the
+      ⍝ decoding lives here rather than being left to the caller, the way
+      ⍝ update_hook decodes its strings and rowid.
+      ⍝
+      ⍝ STMT takes its text from X, which sqlite3 documents as the UNEXPANDED
+      ⍝ SQL, or an SQL comment beginning -- when a trigger subprogram starts.
+      ⍝ PROFILE's X is not text at all but a pointer to a 64-bit nanosecond
+      ⍝ count, so its text comes from the statement instead. ROW has no X.
+      ⍝ CLOSE's P is a CONNECTION and not a statement, so there is no SQL to
+      ⍝ report and asking sqlite3_sql for one would be a wild read.
+      ⍝
+      ⍝ An event this binding does not know reaches the :Else and reports no
+      ⍝ SQL rather than guessing at a payload shape.
+      :Select t
+      :Case SQLITE_TRACE_STMT
+          r←t(cstr x)0
+      :Case SQLITE_TRACE_PROFILE
+          r←t(cstr sqlite3_sql p)(⊃peek_i64 1 x 8)
+      :Case SQLITE_TRACE_ROW
+          r←t(cstr sqlite3_sql p)0
+      :Else
+          r←t''0
+      :EndSelect
+    ∇
+
     ∇ hook_call v;args;e;fn;kind;ptrs;res;rowid;slot
       ⍝ The relayed change hooks. sqlite3 hands each the pArg it was registered
       ⍝ with, so the slot arrives directly rather than through
@@ -1588,6 +1676,10 @@
           ⍝ commit is allowed and a progress handler continues. Cancelling a
           ⍝ query on behalf of a handler that can no longer be reached is the
           ⍝ same class of harm as vetoing a commit for one.
+          ⍝ Only the two decision-returning kinds are poked. UDF_TRACE must
+          ⍝ NOT be: its second slot is the event code, an integer, and writing
+          ⍝ through it would be a wild store. update and rollback have nothing
+          ⍝ there either.
           :If kind∊UDF_COMMIT UDF_PROGRESS
               {}poke_int(1⊃v)(,0)4
           :EndIf
@@ -1616,6 +1708,11 @@
           {}poke_int(1⊃v)(,'commit hook must return one number: nonzero to roll back the transaction, 0 to allow the commit'chkdecision res)4
       :Case UDF_ROLLBACK
           res←fn 0⊃e
+      :Case UDF_TRACE
+          ⍝ P and X share the third relay slot, through memory: 16 bytes is
+          ⍝ two pointers, P first, as the shim packs them.
+          ptrs←peek_ptr 2(2⊃v)16
+          res←fn trace_args(1⊃v)(0⊃ptrs)(1⊃ptrs)
       :Case UDF_PROGRESS
           res←fn 0⊃e
           ⍝ 4 is sizeof(int), as the commit case above.
@@ -1838,7 +1935,7 @@
           ⍝ instead, and each kind's own dispatcher decides what sqlite3
           ⍝ sees: the busy kind's decision slot keeps its "give up", the
           ⍝ commit kind's keeps its "veto", the other two are void.
-          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS
+          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE
               sqlite3_result_error(0⊃v)msg ¯1
           :EndIf
       :EndTrap
@@ -1852,7 +1949,7 @@
           busy_call 3↑v
           :Return
       :EndIf
-      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS
+      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE
           hook_call v
           :Return
       :EndIf
@@ -1922,11 +2019,14 @@
           ⍝ UDF_COMMIT here would be untestable and unneeded. UDF_PROGRESS
           ⍝ is excluded for the same reason: a failing progress handler
           ⍝ leaves its decision at the initialised "interrupt", so the
-          ⍝ statement stops there too. UDF_UPDATE
+          ⍝ statement stops there too. UDF_TRACE is in the exclusion
+          ⍝ WITH update and rollback, not with commit and progress: its
+          ⍝ return value is ignored by sqlite3 and it has no decision slot,
+          ⍝ so a failing trace callback stops nothing. UDF_UPDATE
           ⍝ and UDF_ROLLBACK are the only two kinds whose failure both
           ⍝ parks cb_err and lets sqlite3_exec carry on to a later
           ⍝ statement.
-          :If (0≠≢cb_err)∧~cb_kind∊UDF_UPDATE UDF_ROLLBACK
+          :If (0≠≢cb_err)∧~cb_kind∊UDF_UPDATE UDF_ROLLBACK UDF_TRACE
               :Return
           :EndIf
           fn←(3⊃e)⍎5⊃e
