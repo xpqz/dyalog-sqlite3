@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
 # Run the sqlite3 binding test suite under dyalogscript.
 #
-# This is the SECONDARY route, for hooks and CI where no session is running.
-# Day-to-day work uses the live VS Code session instead, which keeps the ⎕NA
-# bindings and open handles alive between calls where this route cannot.
-#
 # dyalogscript always exits 0, even on an uncaught APL error, so the verdict
 # is read off stdout. A missing sentinel is treated as a failure, which is what
 # catches a run that died halfway through.

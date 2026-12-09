@@ -1,5 +1,4 @@
-⍝ Shell-route driver, used by scripts/test.sh. The primary route is a live
-⍝ session; see tests/harness.apln.
+⍝ Suite driver, run under dyalogscript by scripts/test.sh.
 root←2 ⎕NQ'.' 'GetEnvironment' 'SQLITE_APL_ROOT'
 ⎕FIX'file://',root,'/tests/harness.apln'
 T.Run root

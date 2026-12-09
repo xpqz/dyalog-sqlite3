@@ -1,18 +1,10 @@
 :Namespace T
 ⍝ Test harness for the sqlite3 bindings.
 ⍝
-⍝ Primary route is a live Dyalog session, which keeps the ⎕NA bindings and any
-⍝ open handles alive between calls:
+⍝ scripts/test.sh runs T.Run under dyalogscript, through tests/run.apls. Run
+⍝ fixes the namespace under test and leaves the reference in T.Sqlite.
 ⍝
-⍝     ⎕FIX'file:///Users/stefan/work/dyalog-sqlite3/tests/harness.apln'
-⍝     T.Run '/Users/stefan/work/dyalog-sqlite3'
-⍝
-⍝ Run re-⎕FIXes the namespace under test on every call, so an edit on disk is
-⍝ picked up without restarting the session. The reference is left in T.Sqlite
-⍝ for poking at afterwards.
-⍝
-⍝ scripts/test.sh drives the same entry point under dyalogscript for the
-⍝ pre-commit hook. dyalogscript always exits 0, even on an uncaught APL error,
+⍝ dyalogscript always exits 0, even on an uncaught APL error,
 ⍝ so the verdict goes to stdout as a TESTS-RESULT sentinel and the shell turns
 ⍝ that into an exit code.
 
