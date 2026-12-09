@@ -625,7 +625,7 @@
     ⍝ ─── the result contract ─────────────────────────────────────────────────
     ⍝
     ⍝ Every APL-defined function in the library belongs to exactly one of the
-    ⍝ five sets below, and Test_wrapper_result_contract_is_complete checks
+    ⍝ six sets below, and Test_wrapper_result_contract_is_complete checks
     ⍝ that the partition still covers the library. The sets are functions
     ⍝ rather than literals inside one test so that the completeness check and
     ⍝ the two ⎕AT checks cannot disagree about what the library contains.
@@ -668,6 +668,13 @@
       r,←'busy_handler' 'delete_busy_handler' 'create_function' 'create_aggregate' 'delete_function'
     ∇
 
+    ∇ r←ShyEmpty
+      ⍝ Nothing to report, and shy all the same: a function whose natural
+      ⍝ caller is a callback has to be callable from a dfn, and a result-less
+      ⍝ one is not, in any form. The result is ⍬.
+      r←,⊂'interrupt'
+    ∇
+
     ∇ r←NoResult
       ⍝ Nothing to return: these check and discard, or signal, or declare.
       r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx' 'chkdb' 'chkfn' 'chkshim'
@@ -694,7 +701,7 @@
       ⍝ and a train 3.3, and either would otherwise slip past undeclared.
       defined←{⍵/⍨3.6≠sqlite3.⎕NC ⍵}{⍵~' '}¨↓sqlite3.⎕NL 3
       T.Ok 'the library defines APL functions at all' (0≠≢defined)
-      covered←NiladicValue,MonadicValue,DyadicValue,ShyStatus,NoResult
+      covered←NiladicValue,MonadicValue,DyadicValue,ShyStatus,ShyEmpty,NoResult
       missing←defined~covered
       extra←covered~defined
       :If 0≠≢missing
@@ -706,7 +713,7 @@
     ∇
 
     ∇ Test_rc_wrappers_are_shy;fn
-      :for fn :in ShyStatus
+      :for fn :in ShyStatus,ShyEmpty
           T.Eq (fn (¯1 1 0)) (fn (⊃sqlite3.⎕AT fn))
       :endfor
     ∇

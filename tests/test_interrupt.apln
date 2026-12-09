@@ -1,0 +1,417 @@
+:Namespace test_interrupt
+⍝ sqlite3_interrupt: cancel what a connection is running.
+⍝
+⍝ APL runs one thing at a time, so there are two places a caller can stand
+⍝ to interrupt a statement: between two steps of one that is partway through
+⍝ its rows, and inside a callback sqlite3 makes while it runs. Both are
+⍝ covered, the second through each shim entry point that can execute SQL.
+⍝
+⍝ An interrupt on a connection with nothing running cancels nothing. One
+⍝ made while a statement is partway through stays in force until that
+⍝ statement is stepped, reset or finalized, and until then it refuses every
+⍝ new statement on the connection as well. Both are sqlite3's rules and
+⍝ both are pinned here, because neither is what a reader expects.
+⍝
+⍝ The no-shim half lives in test_noshim.apln. sqlite3 and T are injected by
+⍝ T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Db←0
+    Seen←0
+    At←¯1
+    Live←⍬
+
+    ∇ sh←Prep(db sql)
+      sh←sqlite3.prepare_v2 db sql
+      Live,←sh
+    ∇
+
+    ∇ Fin sh
+      {}sqlite3.finalize sh
+      Live~←sh
+    ∇
+
+    ∇ Sweep;sh
+      ⍝ A test that fails partway leaves statements open, and close then
+      ⍝ answers SQLITE_BUSY, which would replace the real failure in the
+      ⍝ report. :For, not ¨, because Live is usually empty.
+      :For sh :In Live
+          {}sqlite3.finalize sh
+      :EndFor
+      Live←⍬
+    ∇
+
+    ∇ r←Pass args
+      ⍝ A user function that returns its argument, and interrupts its own
+      ⍝ connection when that argument is At. At←¯1 never matches, which is
+      ⍝ the uninterrupted control.
+      Seen+←1
+      :If At=⊃args
+          {}sqlite3.interrupt Db
+      :EndIf
+      r←⊃args
+    ∇
+
+    ⍝ The same function as a dfn, which is why interrupt has a shy result:
+    ⍝ a result-less function cannot be called from here at all.
+    PassD←{Seen+←1 ⋄ _←{At=⍵:sqlite3.interrupt Db ⋄ 0}⊃⍵ ⋄ ⊃⍵}
+
+    ∇ r←GiveUp retries
+      r←0
+    ∇
+
+    ∇ r←Count db;sh
+      sh←Prep db 'SELECT count(*) FROM t'
+      r←⊃sqlite3.table sh
+      Fin sh
+    ∇
+
+    ∇ Rethrow err
+      :If 0≠≢err
+          ((⊃err).EM)⎕SIGNAL(⊃err).EN
+      :EndIf
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (i INTEGER)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1), (2), (3), (4)'
+    ∇
+
+    ∇ Test_interrupt_stops_a_statement_between_steps;db;en;err;msg;sh
+      db←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          ⍝ The control: left alone, the second step is the second row.
+          sh←Prep db 'SELECT i FROM t'
+          T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+          T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+          Fin sh
+          sh←Prep db 'SELECT i FROM t'
+          T.Eq sqlite3.SQLITE_ROW (sqlite3.step sh)
+          {}sqlite3.interrupt db
+          :Trap 0
+              {}sqlite3.step sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          Fin sh
+          T.Eq 11 en
+          T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_is_callable_from_a_dfn;db;err
+      ⍝ Its natural caller is a callback, and callbacks are often dfns. A
+      ⍝ result-less function cannot be called from a dfn in any form, so the
+      ⍝ shy result is part of the contract and its value is pinned.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq 1 ({_←sqlite3.interrupt ⍵ ⋄ 1}db)
+          T.Eq ⍬ ({sqlite3.interrupt ⍵}db)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_null_handle_is_refused;en;msg
+      ⍝ sqlite3 itself returns silently here, and only because this build has
+      ⍝ API armor. The rest of the surface answers a NULL handle with
+      ⍝ SQLITE_MISUSE, so this does too.
+      en←0 ⋄ msg←''
+      :Trap 0
+          {}sqlite3.interrupt 0
+      :Else
+          en←⎕EN ⋄ msg←⎕DMX.EM
+      :EndTrap
+      T.Eq 11 en
+      T.Ok 'message names the sqlite3 fault' (∨/'SQLITE_MISUSE'⍷msg)
+    ∇
+
+    ∇ Test_interrupt_spares_another_connection;db;en;err;msg;other;sh;sho
+      db←Fixture ⋄ other←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          sh←Prep db 'SELECT i FROM t'
+          sho←Prep other 'SELECT i FROM t'
+          {}sqlite3.step sh
+          {}sqlite3.step sho
+          {}sqlite3.interrupt db
+          T.Eq sqlite3.SQLITE_ROW (sqlite3.step sho)
+          ⍝ Without this the row above would pass against an interrupt that
+          ⍝ did nothing at all.
+          :Trap 0
+              {}sqlite3.step sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          Fin sh
+          Fin sho
+          T.Eq 11 en
+          T.Ok 'the interrupted connection did stop' (∨/'SQLITE_INTERRUPT'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      sqlite3.close db
+      sqlite3.close other
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_reaches_every_running_statement;a;b;db;err;msgs;sh
+      ⍝ The interrupt belongs to the connection, not to a statement.
+      db←Fixture ⋄ err←⍬ ⋄ msgs←⍬
+      :Trap 0
+          a←Prep db 'SELECT i FROM t'
+          b←Prep db 'SELECT i FROM t ORDER BY i DESC'
+          {}sqlite3.step a
+          {}sqlite3.step b
+          {}sqlite3.interrupt db
+          :For sh :In a b
+              :Trap 0
+                  {}sqlite3.step sh
+                  msgs,←⊂'no signal'
+              :Else
+                  msgs,←⊂⎕DMX.EM
+              :EndTrap
+          :EndFor
+          Fin a
+          Fin b
+          T.Eq 2 (≢msgs)
+          T.Ok 'both statements were interrupted' ({∨/'SQLITE_INTERRUPT'⍷⍵}¨msgs)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupted_statement_is_reusable;db;en;err;sh
+      ⍝ The failed step leaves the statement ready to run from the start,
+      ⍝ with no reset needed.
+      db←Fixture ⋄ err←⍬ ⋄ en←0
+      :Trap 0
+          sh←Prep db 'SELECT i FROM t'
+          {}sqlite3.step sh
+          {}sqlite3.interrupt db
+          :Trap 0
+              {}sqlite3.step sh
+          :Else
+              en←⎕EN
+          :EndTrap
+          T.Eq 11 en
+          T.Eq (4 1⍴1 2 3 4) (sqlite3.table sh)
+          Fin sh
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_stays_in_force_while_a_statement_is_left_running;a;b;db;en;err;msg
+      ⍝ Interrupt between two steps and then walk away from the statement,
+      ⍝ and the connection refuses everything, prepare included, until the
+      ⍝ statement is dealt with.
+      db←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          a←Prep db 'SELECT i FROM t'
+          {}sqlite3.step a
+          {}sqlite3.interrupt db
+          :Trap 0
+              b←Prep db 'SELECT 42'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok 'a new statement is refused as interrupted' (∨/'SQLITE_INTERRUPT'⍷msg)
+          {}sqlite3.reset a
+          b←Prep db 'SELECT 42'
+          T.Eq (1 1⍴42) (sqlite3.table b)
+          Fin b
+          Fin a
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_idle_interrupt_does_not_cancel_the_next_statement;db;err;sh
+      ⍝ sqlite3's rule: with nothing running the call is a no-op, and a
+      ⍝ statement started afterwards is unaffected.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          {}sqlite3.interrupt db
+          sh←Prep db 'SELECT i FROM t'
+          T.Eq (4 1⍴1 2 3 4) (sqlite3.table sh)
+          Fin sh
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_from_a_user_function_stops_table;en;err;msg;sh
+      ⍝ step's shim route. The control runs first, on the same statement
+      ⍝ text, so the function is shown to be called once per row and to
+      ⍝ leave the result alone when it does not interrupt.
+      Db←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_function Db 'pass' 1 'Pass'
+          Seen←0 ⋄ At←¯1
+          sh←Prep Db 'SELECT pass(i) FROM t'
+          T.Eq (4 1⍴1 2 3 4) (sqlite3.table sh)
+          Fin sh
+          T.Eq 4 Seen
+          Seen←0 ⋄ At←2
+          sh←Prep Db 'SELECT pass(i) FROM t'
+          :Trap 0
+              {}sqlite3.table sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          Fin sh
+          T.Eq 11 en
+          T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
+          T.Eq 2 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      At←¯1
+      sqlite3.close Db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_from_a_user_function_stops_exec;en;err;msg
+      ⍝ exec's shim route, which is a different C entry point from step's.
+      Db←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_function Db 'pass' 1 'Pass'
+          Seen←0 ⋄ At←¯1
+          sqlite3.exec Db 'SELECT pass(i) FROM t'
+          T.Eq 4 Seen
+          Seen←0 ⋄ At←2
+          :Trap 0
+              sqlite3.exec Db 'SELECT pass(i) FROM t'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
+          T.Eq 2 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Sweep
+      At←¯1
+      sqlite3.close Db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_from_a_user_function_stops_busy_exec;en;err;msg
+      ⍝ The third shim entry point that can execute SQL.
+      Db←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_function Db 'pass' 1 'Pass'
+          Seen←0 ⋄ At←¯1
+          T.Eq sqlite3.SQLITE_OK (⊃'GiveUp' sqlite3.busy_exec Db 'SELECT pass(i) FROM t')
+          T.Eq 4 Seen
+          Seen←0 ⋄ At←2
+          :Trap 0
+              {}'GiveUp' sqlite3.busy_exec Db 'SELECT pass(i) FROM t'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
+          T.Eq 2 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      At←¯1
+      Sweep
+      sqlite3.close Db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupt_from_a_dfn_user_function;en;err;msg;sh
+      Db←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_function Db 'passd' 1 'PassD'
+          Seen←0 ⋄ At←¯1
+          sh←Prep Db 'SELECT passd(i) FROM t'
+          T.Eq (4 1⍴1 2 3 4) (sqlite3.table sh)
+          Fin sh
+          T.Eq 4 Seen
+          Seen←0 ⋄ At←2
+          sh←Prep Db 'SELECT passd(i) FROM t'
+          :Trap 0
+              {}sqlite3.table sh
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          Fin sh
+          T.Eq 11 en
+          T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
+          T.Eq 2 Seen
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      At←¯1
+      Sweep
+      sqlite3.close Db
+      Rethrow err
+    ∇
+
+    ∇ Test_interrupted_write_rolls_back_its_whole_transaction;en;err;msg
+      ⍝ sqlite3's rule, and a costly one to learn by accident: the row
+      ⍝ inserted BEFORE the interrupted statement goes too, and the
+      ⍝ transaction is over.
+      Db←Fixture ⋄ err←⍬ ⋄ en←0 ⋄ msg←''
+      :Trap 0
+          sqlite3.create_function Db 'pass' 1 'Pass'
+          sqlite3.exec Db 'BEGIN'
+          sqlite3.exec Db 'INSERT INTO t VALUES (100)'
+          T.Eq 5 (Count Db)
+          Seen←0 ⋄ At←2
+          :Trap 0
+              sqlite3.exec Db 'INSERT INTO t SELECT pass(i) FROM t'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          At←¯1
+          T.Eq 11 en
+          T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
+          T.Eq 4 (Count Db)
+          en←0 ⋄ msg←''
+          :Trap 0
+              sqlite3.exec Db 'COMMIT'
+          :Else
+              en←⎕EN ⋄ msg←⎕DMX.EM
+          :EndTrap
+          T.Eq 11 en
+          T.Ok 'no transaction is left to commit' (∨/'no transaction is active'⍷msg)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      At←¯1
+      Sweep
+      sqlite3.close Db
+      Rethrow err
+    ∇
+
+:EndNamespace
