@@ -1,0 +1,283 @@
+:Namespace test_metadata
+⍝ sqlite3_table_column_metadata: what the schema says about one column.
+⍝
+⍝ The argument is (db dbname table column) and the result is
+⍝ (decltype collation notnull primarykey autoincrement), two character
+⍝ vectors and three flags, each 0 or 1.
+⍝
+⍝ An empty dbname stands for the C API's NULL, which searches every
+⍝ attached database. That is this binding's convention: sqlite3 itself
+⍝ treats an empty string as the name of a database that does not exist.
+⍝
+⍝ Every refusal is checked by message as well as by ⎕EN. A DOMAIN ERROR
+⍝ out of ⎕NA marshalling is ⎕EN 11 too, so the number alone cannot tell a
+⍝ sqlite3 fault from a wrapper that let a bad argument through.
+⍝
+⍝ The no-shim half lives in test_noshim.apln. sqlite3 and T are injected by
+⍝ T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    ⍝ (⎕EN message) of the call, or (0 '') when it signals nothing. One dfn,
+    ⍝ so the guard covers the call.
+    Refused←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.table_column_metadata ⍵}
+
+    ∇ Rethrow err
+      :If 0≠≢err
+          ((⊃err).EM)⎕SIGNAL(⊃err).EN
+      :EndIf
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE, x, v VARCHAR(10), c X, "naïve ☃" REAL)'
+      sqlite3.exec db 'CREATE TABLE u (a INT, b TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID'
+      sqlite3.exec db 'CREATE TABLE plain (a TEXT)'
+      sqlite3.exec db 'CREATE TABLE s (c X)'
+      sqlite3.exec db 'CREATE VIEW vw AS SELECT name FROM t'
+      sqlite3.exec db 'CREATE TEMP TABLE tt (k BLOB PRIMARY KEY)'
+      sqlite3.exec db 'CREATE TEMP TABLE s (c BLOB NOT NULL)'
+      sqlite3.exec db 'ATTACH '':memory:'' AS aux'
+      sqlite3.exec db 'CREATE TABLE aux.only_aux (q NUMERIC PRIMARY KEY)'
+    ∇
+
+    ∇ Test_metadata_of_an_autoincrement_primary_key;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('INTEGER' 'BINARY' 0 1 1) (sqlite3.table_column_metadata db 'main' 't' 'id')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_of_a_not_null_column_with_a_collation;db;err
+      ⍝ With the test above, the two strings differ in both positions and
+      ⍝ the flags are 1 0 0 against 0 1 1, so no output can stand in for
+      ⍝ another unnoticed.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('TEXT' 'NOCASE' 1 0 0) (sqlite3.table_column_metadata db 'main' 't' 'name')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_of_a_plain_rowid;db;err
+      ⍝ A table with no INTEGER PRIMARY KEY still answers for rowid. 0 1 0
+      ⍝ is the one flag pattern here that separates primary key from
+      ⍝ autoincrement.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('INTEGER' 'BINARY' 0 1 0) (sqlite3.table_column_metadata db 'main' 'plain' 'rowid')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_of_a_composite_primary_key;db;err
+      ⍝ Both members report primary key, and sqlite3 reports them NOT NULL
+      ⍝ because the table is WITHOUT ROWID. One-character names, which
+      ⍝ arrive as scalars.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('INT' 'BINARY' 1 1 0) (sqlite3.table_column_metadata db 'main' 'u' 'a')
+          T.Eq ('TEXT' 'BINARY' 1 1 0) (sqlite3.table_column_metadata db 'main' 'u' 'b')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_declared_type_is_verbatim_or_empty;db;err
+      ⍝ The declared type as written, not an affinity; an empty character
+      ⍝ vector where the column declares none; and a one-character type is
+      ⍝ still a vector.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('VARCHAR(10)' 'BINARY' 0 0 0) (sqlite3.table_column_metadata db 'main' 't' 'v')
+          T.Eq ('' 'BINARY' 0 0 0) (sqlite3.table_column_metadata db 'main' 't' 'x')
+          T.Eq ((,'X') 'BINARY' 0 0 0) (sqlite3.table_column_metadata db 'main' 't' 'c')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_names_are_utf8_and_case_insensitive;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('REAL' 'BINARY' 0 0 0) (sqlite3.table_column_metadata db 'main' 't' 'naïve ☃')
+          T.Eq ('TEXT' 'NOCASE' 1 0 0) (sqlite3.table_column_metadata db 'MAIN' 'T' 'NAME')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_named_database_is_the_only_one_searched;db;em;en;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('BLOB' 'BINARY' 0 1 0) (sqlite3.table_column_metadata db 'temp' 'tt' 'k')
+          T.Eq ('NUMERIC' 'BINARY' 0 1 0) (sqlite3.table_column_metadata db 'aux' 'only_aux' 'q')
+          ⍝ Same name in two databases, told apart by the name given.
+          T.Eq ((,'X') 'BINARY' 0 0 0) (sqlite3.table_column_metadata db 'main' 's' 'c')
+          T.Eq ('BLOB' 'BINARY' 1 0 0) (sqlite3.table_column_metadata db 'temp' 's' 'c')
+          (en em)←Refused db 'main' 'tt' 'k'
+          T.Eq 11 en
+          T.Ok 'a temp table is not found under main' (∨/'no such table column: tt.k'⍷em)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_empty_database_name_searches_every_database;db;err
+      ⍝ Found in main, in temp and in an attached database, and where temp
+      ⍝ and main both have the table it is temp's that answers.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq ('TEXT' 'NOCASE' 1 0 0) (sqlite3.table_column_metadata db '' 't' 'name')
+          T.Eq ('BLOB' 'BINARY' 0 1 0) (sqlite3.table_column_metadata db '' 'tt' 'k')
+          T.Eq ('NUMERIC' 'BINARY' 0 1 0) (sqlite3.table_column_metadata db '' 'only_aux' 'q')
+          T.Eq ('BLOB' 'BINARY' 1 0 0) (sqlite3.table_column_metadata db '' 's' 'c')
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_missing_column_table_or_database_is_refused;db;em;en;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          (en em)←Refused db 'main' 't' 'nope'
+          T.Eq 11 en
+          T.Ok 'missing column: sqlite3''s own words' (∨/'no such table column: t.nope'⍷em)
+          T.Ok 'missing column: the result symbol' (∨/'SQLITE_ERROR'⍷em)
+          (en em)←Refused db 'main' 'nope' 'id'
+          T.Eq 11 en
+          T.Ok 'missing table' (∨/'no such table column: nope.id'⍷em)
+          (en em)←Refused db 'nope' 't' 'id'
+          T.Eq 11 en
+          T.Ok 'missing database' (∨/'no such table column: t.id'⍷em)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_view_withoutrowid_rowid_and_empty_names_are_sqlite3_errors;db;em;en;err
+      ⍝ sqlite3's own answers, passed through. No check of this binding's
+      ⍝ refuses them first, so a missing-name message is the evidence that
+      ⍝ sqlite3 was asked.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          (en em)←Refused db 'main' 'vw' 'name'
+          T.Eq 11 en
+          T.Ok 'a view has no column metadata' (∨/'no such table column: vw.name'⍷em)
+          (en em)←Refused db 'main' 'u' 'rowid'
+          T.Eq 11 en
+          T.Ok 'a WITHOUT ROWID table has no rowid' (∨/'no such table column: u.rowid'⍷em)
+          (en em)←Refused db 'main' 't' ''
+          T.Eq 11 en
+          T.Ok 'an empty column name' (∨/'no such table column: t.'⍷em)
+          (en em)←Refused db 'main' '' 'id'
+          T.Eq 11 en
+          T.Ok 'an empty table name' (∨/'no such table column: .id'⍷em)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_null_handle_is_refused;em;en
+      ⍝ Only API armor makes a NULL handle an answer and not a crash, so an
+      ⍝ unarmoured build must fail here before the call is made.
+      T.Eq 1 (sqlite3.compileoption_used 'ENABLE_API_ARMOR')
+      (en em)←Refused 0 'main' 't' 'id'
+      T.Eq 11 en
+      T.Ok 'message names the sqlite3 fault' (∨/'SQLITE_MISUSE'⍷em)
+    ∇
+
+    ∇ Test_metadata_argument_count_is_checked;db;em;en;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          (en em)←Refused db 't' 'id'
+          T.Eq 8 en
+          T.Ok 'three elements: names the shape wanted' (∨/'(db dbname table column)'⍷em)
+          (en em)←Refused db 'main' 't' 'id' 'extra'
+          T.Eq 8 en
+          T.Ok 'five elements: names the shape wanted' (∨/'(db dbname table column)'⍷em)
+          ⍝ Four elements, and still not an argument list.
+          (en em)←Refused 'abcd'
+          T.Eq 8 en
+          T.Ok 'a four-character vector: names the shape wanted' (∨/'(db dbname table column)'⍷em)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_each_name_must_be_text;db;em;en;err
+      ⍝ ⍬ as the database name is refused, not read as "every database":
+      ⍝ only an empty CHARACTER vector means that.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          (en em)←Refused db ⍬ 't' 'id'
+          T.Eq 8 en
+          T.Ok 'numeric empty database name' (∨/'database name'⍷em)
+          (en em)←Refused db 5 't' 'id'
+          T.Eq 8 en
+          T.Ok 'numeric database name' (∨/'database name'⍷em)
+          (en em)←Refused db 'main' 5 'id'
+          T.Eq 8 en
+          T.Ok 'numeric table name' (∨/'table name'⍷em)
+          (en em)←Refused db 'main' 't' 5
+          T.Eq 8 en
+          T.Ok 'numeric column name' (∨/'column name'⍷em)
+          (en em)←Refused db 'main' (2 2⍴'abcd') 'id'
+          T.Eq 8 en
+          T.Ok 'matrix table name' (∨/'table name'⍷em)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_metadata_each_name_refuses_an_embedded_nul;db;em;en;err;nul
+      ⍝ Marshalling cuts a name at the NUL, so 't',NUL would silently
+      ⍝ describe t. Each name is tried with everything before the NUL
+      ⍝ valid, which is the case that would otherwise succeed.
+      db←Fixture ⋄ err←⍬ ⋄ nul←⎕UCS 0
+      :Trap 0
+          (en em)←Refused db ('main',nul,'x') 't' 'id'
+          T.Eq 8 en
+          T.Ok 'database name' (∨/'database name may not contain a NUL'⍷em)
+          (en em)←Refused db 'main' ('t',nul,'x') 'id'
+          T.Eq 8 en
+          T.Ok 'table name' (∨/'table name may not contain a NUL'⍷em)
+          (en em)←Refused db 'main' 't' ('id',nul,'x')
+          T.Eq 8 en
+          T.Ok 'column name' (∨/'column name may not contain a NUL'⍷em)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+:EndNamespace

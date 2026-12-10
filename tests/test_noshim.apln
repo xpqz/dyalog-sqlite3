@@ -162,6 +162,20 @@
       T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
     ∇
 
+    ∇ Test_noshim_metadata_of_a_column;db
+      ⍝ Both forms, because they are two declarations: a named database and
+      ⍝ the empty name that searches them all.
+      ⍝
+      ⍝ The name is chosen to sort BEFORE Test_noshim_switch_to_shim_enables_a_udf.
+      ⍝ That test runs a shim-mode init, whose declarations the return to
+      ⍝ no-shim mode does not remove, so a test after it cannot see a
+      ⍝ declaration that only shim mode makes.
+      db←Fixture
+      T.Eq ('TEXT' 'BINARY' 0 0 0) (sqlite3.table_column_metadata db 'main' 't' 's')
+      T.Eq ('REAL' 'BINARY' 0 0 0) (sqlite3.table_column_metadata db '' 't' 'r')
+      sqlite3.close db
+    ∇
+
     ∇ Test_noshim_prepare_still_refuses_two_statements;db
       ⍝ prepare_v2 never used the shim; its single-statement rule is unchanged.
       db←sqlite3.open ':memory:'
