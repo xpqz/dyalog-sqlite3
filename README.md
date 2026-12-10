@@ -543,6 +543,41 @@ here must.
 inside `sqlite3_close`, which is a raw binding with no relay live, so the
 event is dropped rather than delivered.
 
+## Interrupting a statement
+
+`interrupt db` asks the connection to stop what it is running. A running
+statement that has more work to do signals `SQLITE_INTERRUPT` at its next
+`step`.
+
+```apl
+      sh ← sqlite3.prepare_v2 db 'SELECT i FROM t'
+      rc ← sqlite3.step sh
+      sqlite3.interrupt db
+      rc ← sqlite3.step sh
+Sqlite3 error: SQLITE_INTERRUPT: interrupted
+```
+
+It can be called between two steps, as above, or from inside a callback
+(a user function, a progress handler, an update hook) while `exec`, `step`
+or `busy_exec` runs the statement. It needs no shim; the callbacks do.
+
+- A statement that finishes before it next checks for an interrupt
+  completes normally, with no error. A single-row INSERT that interrupts
+  itself from a user function inserts its row.
+- With nothing running it is a no-op, and the next statement runs normally.
+- It applies to the connection: every running statement on it is
+  interrupted, and other connections are untouched.
+- While a statement is left partway through its rows the interrupt stays in
+  force, and `prepare_v2` and `exec` on that connection signal
+  `SQLITE_INTERRUPT` too. `step`, `reset` or `finalize` the statement to
+  clear it.
+- An interrupted statement can be run again without a `reset`.
+- An interrupted INSERT, UPDATE or DELETE inside an explicit transaction
+  rolls back the whole transaction.
+- The result is a shy `⍬`. In a dfn write `_←sqlite3.interrupt db`: called
+  bare, a shy function ends the dfn.
+- A NULL handle signals `SQLITE_MISUSE`.
+
 ## Binding parameters
 
 `sqlite3.bind` binds one value per statement parameter, where the parameter
@@ -656,6 +691,8 @@ A third arm: `update_hook`, `delete_update_hook`, `commit_hook`,
 **nothing at all**, not shyly withheld: there is simply no result.
 `exec` and `close` are the same. Nothing to assign, nothing a bare call
 would display.
+
+`interrupt` has no status either, and returns a shy `⍬`.
 
 ## NOTE: THIS IS C!
 

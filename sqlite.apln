@@ -385,6 +385,10 @@
       ⍝ https://www.sqlite.org/c3ref/total_changes.html
       ⎕NA'I4 ',lib,'|sqlite3_total_changes P'
 
+      ⍝ void sqlite3_interrupt(sqlite3*)
+      ⍝ https://www.sqlite.org/c3ref/interrupt.html
+      ⎕NA lib,'|sqlite3_interrupt P'
+
       ⍝ int sqlite3_busy_timeout(sqlite3*, int ms)
       ⍝ https://www.sqlite.org/c3ref/busy_timeout.html
       ⎕NA'I4 ',lib,'|sqlite3_busy_timeout P I4'
@@ -1110,6 +1114,22 @@
       r←sqlite3_total_changes db
     ∇
 
+    ∇ {r}←interrupt db
+      ⍝ Asks this connection to stop what it is running: a running statement
+      ⍝ with more work to do answers SQLITE_INTERRUPT at its next step, and
+      ⍝ one that finishes first completes normally. With nothing running it
+      ⍝ is a no-op. While a statement is left partway through, the interrupt
+      ⍝ stays in force and refuses new statements too.
+      ⍝
+      ⍝ Shy, with nothing to report, because its natural caller is a callback
+      ⍝ and a result-less function cannot be called from a dfn.
+      ⍝
+      ⍝ chkdb comes first so that a NULL handle never reaches the C call.
+      chkdb db
+      sqlite3_interrupt db
+      r←⍬
+    ∇
+
     ∇ {r}←busy_timeout(db ms);slot
       ⍝ A timeout IS a busy handler, so this REPLACES one registered through
       ⍝ busy_handler (and ms≤0 leaves the connection with neither). Blanking
@@ -1588,9 +1608,10 @@
     ∇
 
     ∇ chkdb db
-      ⍝ These three C functions return the previous pArg, not a result code, so
-      ⍝ a registration on a handle sqlite3 rejects is silently ignored — the
-      ⍝ caller is told nothing and the hook simply never fires. Refused here
+      ⍝ For C functions that return no result code: the hook registrations
+      ⍝ hand back the previous pArg and sqlite3_interrupt is void. A call on
+      ⍝ a handle sqlite3 rejects is silently ignored, so the caller is told
+      ⍝ nothing and the hook never fires or the statement never stops. Refused here
       ⍝ instead, and reported as the code the same mistake gets from
       ⍝ busy_handler and the rest of the surface, so a NULL handle answers in
       ⍝ one voice. Only NULL is reachable: sqlite3's own armor reads a magic
