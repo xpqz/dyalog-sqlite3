@@ -211,4 +211,65 @@
       T.Ok 'no refusal created anything' (~⎕NEXISTS path)
     ∇
 
+    ⍝ ─── a failed open releases its handle ────────────────────────────────────
+    ⍝
+    ⍝ A failed sqlite3_open still allocates a connection, and the caller never
+    ⍝ sees it, so only the library can close it. Nothing in the binding can
+    ⍝ observe that handle afterwards; sqlite3's own allocation counter can.
+    ⍝ Measured: 20 failed opens move sqlite3_memory_used by 0 bytes with the
+    ⍝ close in place and by about 30000 without it.
+
+    ∇ r←(attempt Held)n;db;i;m0;m1;mem;msg
+      ⍝ Bytes sqlite3 still holds after n failed opens. A zero means nothing
+      ⍝ on a counter that never moves (a build with memory statistics off
+      ⍝ answers 0 throughout), so the counter is first shown to rise while a
+      ⍝ connection is held. Each attempt must fail as a sqlite3 fault: 11 is
+      ⍝ DOMAIN ERROR too, so the message is checked as well.
+      'mem'⎕NA'I8 ',T.Lib,'|sqlite3_memory_used'
+      m0←mem
+      db←sqlite3.open ':memory:'
+      m1←mem
+      sqlite3.close db
+      T.Ok 'sqlite3_memory_used counts an open connection (memory statistics on)' (m1>m0)
+      r←mem
+      :For i :In ⍳n
+          msg←{0::⎕DMX.EM ⋄ ''⊣attempt ⍵}0
+          T.Ok 'the attempt failed inside sqlite3' ('Sqlite3 error: '≡15↑msg)
+      :EndFor
+      r←mem-r
+    ∇
+
+    ∇ Test_closed_connection_returns_its_memory;db;mem;m0
+      'mem'⎕NA'I8 ',T.Lib,'|sqlite3_memory_used'
+      m0←mem
+      db←sqlite3.open ':memory:'
+      T.Ok 'an open connection is counted (memory statistics on)' (mem>m0)
+      sqlite3.close db
+      T.Eq m0 mem
+    ∇
+
+    ∇ Test_failed_open_releases_its_handle
+      T.Eq 0 ({sqlite3.open '/nonexistent-directory/db.sqlite'} Held 20)
+    ∇
+
+    ∇ Test_failed_open_by_uri_releases_its_handle
+      ⍝ open's other way to fail: a URI filename naming an unknown VFS is
+      ⍝ SQLITE_ERROR, not SQLITE_CANTOPEN, so a close conditional on the
+      ⍝ result code is caught by one test or the other.
+      T.Eq 1 (sqlite3.compileoption_used 'USE_URI')
+      T.Eq 11 ({sqlite3.open 'file:/nonexistent-directory/db.sqlite?vfs=nosuchvfs'} T.En 0)
+      T.Ok 'fails as SQLITE_ERROR' (∨/'SQLITE_ERROR'⍷{0::⎕DMX.EM ⋄ ''⊣sqlite3.open ⍵}'file:/nonexistent-directory/db.sqlite?vfs=nosuchvfs')
+      T.Eq 0 ({sqlite3.open 'file:/nonexistent-directory/db.sqlite?vfs=nosuchvfs'} Held 20)
+    ∇
+
+    ∇ Test_failed_open_v2_releases_its_handle
+      T.Eq 0 ({sqlite3.open_v2 '/nonexistent-directory/db.sqlite' sqlite3.SQLITE_OPEN_READONLY} Held 20)
+    ∇
+
+    ∇ Test_failed_open_v2_named_vfs_releases_its_handle;path
+      path←Fresh 'vfs-leak'
+      T.Eq 0 (path{sqlite3.open_v2 ⍺⍺ (sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE) 'nosuchvfs'} Held 20)
+      T.Ok 'created nothing' (~⎕NEXISTS path)
+    ∇
+
 :EndNamespace
