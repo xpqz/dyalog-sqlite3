@@ -404,6 +404,24 @@
       ⍝ does, which is why both share hook_api's fourth element.
       ⎕NA'I4 ',lib,'|sqlite3_trace_v2 P U4 P P'
 
+      ⍝ int sqlite3_table_column_metadata(
+      ⍝    sqlite3 *db,                /* Connection handle */
+      ⍝    const char *zDbName,        /* Database name or NULL */
+      ⍝    const char *zTableName,     /* Table name */
+      ⍝    const char *zColumnName,    /* Column name */
+      ⍝    char const **pzDataType,    /* OUTPUT: Declared data type */
+      ⍝    char const **pzCollSeq,     /* OUTPUT: Collation sequence name */
+      ⍝    int *pNotNull,              /* OUTPUT: True if NOT NULL constraint exists */
+      ⍝    int *pPrimaryKey,           /* OUTPUT: True if column part of PK */
+      ⍝    int *pAutoinc               /* OUTPUT: True if column is auto-increment */
+      ⍝ )
+      ⍝ https://www.sqlite.org/c3ref/table_column_metadata.html
+      ⍝ Declared TWICE, as sqlite3_open_v2 is and for its reason: a NULL
+      ⍝ zDbName, which searches every attached database, cannot go through
+      ⍝ <0UTF8[], and a name cannot go through P.
+      ⎕NA'I4 ',lib,'|sqlite3_table_column_metadata P <0UTF8[] <0UTF8[] <0UTF8[] >P >P >I4 >I4 >I4'
+      'sqlite3_table_column_metadata_all'⎕NA'I4 ',lib,'|sqlite3_table_column_metadata P P <0UTF8[] <0UTF8[] >P >P >I4 >I4 >I4'
+
       ⍝ void sqlite3_progress_handler(sqlite3*, int, int(*)(void*), void*)
       ⍝ https://www.sqlite.org/c3ref/progress_handler.html
       ⍝ The instruction count comes BEFORE the callback, which is why this one
@@ -1128,6 +1146,42 @@
       chkdb db
       sqlite3_interrupt db
       r←⍬
+    ∇
+
+    ∇ r←table_column_metadata arg;ai;coll;column;db;dbname;nn;pk;rc;table;type
+      ⍝ What the schema says about one column:
+      ⍝ (decltype collation notnull primarykey autoincrement).
+      ⍝
+      ⍝ An empty dbname is sent as NULL, which searches every attached
+      ⍝ database. sqlite3 reads an empty STRING as the name of a database
+      ⍝ that does not exist, so nothing is lost by taking it for this.
+      :If (istext arg)∨4≠≢arg
+          'table_column_metadata takes (db dbname table column)'⎕SIGNAL 8
+      :EndIf
+      (db dbname table column)←arg
+      ⍝ Checked before ⎕NA sees them: marshalling answers a non-text name
+      ⍝ with a DOMAIN ERROR, which shares ⎕EN 11 with a sqlite3 fault.
+      :If ~istext dbname
+          'database name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      :If ~istext table
+          'table name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      :If ~istext column
+          'column name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      'database name' chknul dbname
+      'table name' chknul table
+      'column name' chknul column
+      :If 0=≢dbname
+          (rc type coll nn pk ai)←sqlite3_table_column_metadata_all db 0 table column 0 0 0 0 0
+      :Else
+          (rc type coll nn pk ai)←sqlite3_table_column_metadata db dbname table column 0 0 0 0 0
+      :EndIf
+      db errdb rc
+      ⍝ Both strings are copied before any further sqlite3 call: the
+      ⍝ pointers belong to the schema and are only good until the next one.
+      r←(cstr type)(cstr coll)nn pk ai
     ∇
 
     ∇ {r}←busy_timeout(db ms);slot

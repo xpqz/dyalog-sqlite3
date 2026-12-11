@@ -578,6 +578,35 @@ or `busy_exec` runs the statement. It needs no shim; the callbacks do.
   bare, a shy function ends the dfn.
 - A NULL handle signals `SQLITE_MISUSE`.
 
+## Column metadata
+
+`table_column_metadata` reports what the schema says about one column.
+
+```apl
+      sqlite3.exec db 'CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE, x)'
+      sqlite3.table_column_metadata db 'main' 't' 'id'
+ INTEGER  BINARY  0 1 1
+      sqlite3.table_column_metadata db 'main' 't' 'name'
+ TEXT  NOCASE  1 0 0
+```
+
+The argument is `(db dbname table column)`. The result is
+`(decltype collation notnull primarykey autoincrement)`: two character
+vectors and three flags, each 0 or 1.
+
+- `dbname` is `'main'`, `'temp'` or the name of an attached database. An
+  empty `dbname` searches every database; a temp table then answers ahead
+  of a `main` table of the same name.
+- The declared type is the text of the declaration, and empty for a column
+  declared without one.
+- `rowid` answers for any table that has one, including a table with no
+  integer primary key.
+- A missing column, table or database, a view, and `rowid` of a
+  `WITHOUT ROWID` table signal `SQLITE_ERROR: no such table column`.
+- A name that is not text, or that contains a NUL, is a caller fault
+  (`⎕EN` 8), and so is an argument that is not four elements.
+- A NULL handle signals `SQLITE_MISUSE`.
+
 ## Binding parameters
 
 `sqlite3.bind` binds one value per statement parameter, where the parameter
