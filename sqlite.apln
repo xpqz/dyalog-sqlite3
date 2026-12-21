@@ -145,15 +145,24 @@
     ⍝ accumulator whenever malloc handed back a reused address.
     agg_acc←⍬
 
-    ⍝ Open blob handles, one row each: (blob db last). sqlite3 offers no way
-    ⍝ from a blob handle to its connection, and it lets a connection close
-    ⍝ while a dead handle is outstanding, after which closing that handle
-    ⍝ is a use after free. The table supplies the connection for error
-    ⍝ messages, lets close release the dead ones first, and lets every blob
-    ⍝ call refuse a handle that is not in it. last is the result code of
-    ⍝ the handle's most recent read, write or reopen, which blob_close
-    ⍝ needs to tell a new failure from an old one repeated.
-    blob_reg←0 3⍴0
+    ⍝ Open blob handles, one row each: (blob db seen dead). sqlite3 offers no
+    ⍝ way from a blob handle to its connection, and it lets a connection
+    ⍝ close once its handles have given up their statements, after which
+    ⍝ closing one of them is a use after free. The table supplies the
+    ⍝ connection for error messages, lets close release those handles
+    ⍝ first, and lets every blob call refuse a handle that is not in it.
+    ⍝
+    ⍝ seen is the set of result codes, low byte, that the handle's calls
+    ⍝ have signalled since one last succeeded: blob_close needs it to tell
+    ⍝ a new failure from an old one handed back.
+    ⍝
+    ⍝ dead is set when sqlite3 has finalized the handle's statement, which
+    ⍝ is when the handle stops holding its connection open. That happens
+    ⍝ at a failed reopen, and at a read or write refused with exactly
+    ⍝ SQLITE_ABORT. A handle killed by ROLLBACK answers
+    ⍝ SQLITE_ABORT_ROLLBACK and keeps its statement, so it is not dead in
+    ⍝ this sense and still makes close BUSY.
+    blob_reg←0 4⍴0
 
     ⍝ Registered APL busy handlers, one item per slot: (db space expr), or ⍬
     ⍝ for a free slot. sqlite3 holds the slot INDEX as the handler's pArg, so
@@ -545,6 +554,15 @@
       ⍝ https://www.sqlite.org/c3ref/blob_close.html
       ⎕NA'I4 ',lib,'|sqlite3_blob_close P'
 
+      ⍝ int sqlite3_extended_errcode(sqlite3 *db)
+      ⍝ https://www.sqlite.org/c3ref/errcode.html
+      ⎕NA'I4 ',lib,'|sqlite3_extended_errcode P'
+
+      ⍝ int sqlite3_txn_state(sqlite3*, const char *zSchema)
+      ⍝ A NULL schema answers for the busiest one.
+      ⍝ https://www.sqlite.org/c3ref/txn_state.html
+      ⎕NA'I4 ',lib,'|sqlite3_txn_state P P'
+
       ⍝ const void *sqlite3_column_blob(sqlite3_stmt*, int iCol)
       ⍝ https://www.sqlite.org/c3ref/column_blob.html
       ⎕NA'P ',lib,'|sqlite3_column_blob P I4'
@@ -916,20 +934,17 @@
     ∇
 
     ∇ close db;blob;err;i;⎕CT;⎕DCT
-      ⍝ Dead blob handles go first. sqlite3 would close the connection
-      ⍝ around them and leave each pointing into freed memory. A read of no
-      ⍝ bytes tells them apart: SQLITE_ABORT from a dead handle, and
-      ⍝ nothing done to a live one, which is left to make the close BUSY.
-      ⍝ The code is masked to its low byte because a handle killed by
-      ⍝ ROLLBACK answers SQLITE_ABORT_ROLLBACK when extended result codes
-      ⍝ are on. Pointers are compared exactly.
+      ⍝ Blob handles that no longer hold a statement go first: sqlite3
+      ⍝ would close the connection around them and leave each pointing
+      ⍝ into freed memory. Every other handle keeps the close BUSY, exactly
+      ⍝ as in C, and is left to its owner, whose blob_close is the call
+      ⍝ that reports a write it could not commit. Pointers are compared
+      ⍝ exactly.
       ⎕CT←0
       ⎕DCT←0
-      :For blob :In (blob_reg[;1]=db)/blob_reg[;0]
-          :If SQLITE_ABORT=256|⊃sqlite3_blob_read blob 0 0 0
-              {}sqlite3_blob_close blob
-              blob_reg←(blob_reg[;0]≠blob)⌿blob_reg
-          :EndIf
+      :For blob :In ((blob_reg[;1]=db)∧blob_reg[;3]=1)/blob_reg[;0]
+          {}sqlite3_blob_close blob
+          blob_reg←(blob_reg[;0]≠blob)⌿blob_reg
       :EndFor
       ⍝ BUSY means the db did NOT close; errmsg (still readable, since
       ⍝ the handle survives a failed close) says why.
@@ -2577,6 +2592,11 @@
           'blob_open takes (db dbname table column rowid flags)'⎕SIGNAL 8
       :EndIf
       (db dbname table column rowid flags)←arg
+      ⍝ ⎕NA would take a one-element vector for the connection, and the
+      ⍝ table would then hold a row no comparison can read.
+      :If ~(0=≢⍴db)∧(⎕DR db)∊83 163 323 645 1287 11
+          'blob_open: db must be a connection handle'⎕SIGNAL 8
+      :EndIf
       :If ~istext dbname
           'database name must be a character vector'⎕SIGNAL 8
       :EndIf
@@ -2599,7 +2619,7 @@
       ⍝ release before the signal.
       (rc r)←sqlite3_blob_open db dbname table column rowid flags 0
       db errdb rc
-      blob_reg⍪←r db SQLITE_OK
+      blob_reg⍪←r db ⍬ 0
     ∇
 
     ∇ r←blob_find blob;⎕CT;⎕DCT
@@ -2629,6 +2649,23 @@
       db←blob_reg[i;1]
     ∇
 
+    ∇ blob blob_note rc;db;i
+      ⍝ Records what a read, write or reopen answered, before it is
+      ⍝ signalled. A success empties seen. The return value cannot tell
+      ⍝ SQLITE_ABORT from SQLITE_ABORT_ROLLBACK unless the connection has
+      ⍝ extended result codes on, so the connection is asked.
+      i←blob_find blob
+      :If rc=SQLITE_OK
+          blob_reg[i;2]←⊂⍬
+      :Else
+          db←blob_reg[i;1]
+          blob_reg[i;2]←⊂(⊃blob_reg[i;2])∪256|rc
+          :If SQLITE_ABORT=sqlite3_extended_errcode db
+              blob_reg[i;3]←1
+          :EndIf
+      :EndIf
+    ∇
+
     ∇ r←blob_bytes blob
       ⍝ On a dead handle this is sqlite3's answer, 0 or the old size.
       {}chkblob blob
@@ -2649,7 +2686,7 @@
       :EndIf
       db←chkblob blob
       (rc r)←sqlite3_blob_read blob n n offset
-      blob_reg[blob_find blob;2]←rc
+      blob blob_note rc
       db errdb rc
       ⍝ >U1[] collapses a one-byte result to a scalar.
       r←,r
@@ -2675,7 +2712,7 @@
       :EndIf
       db←chkblob blob
       r←sqlite3_blob_write blob val(≢val)offset
-      blob_reg[blob_find blob;2]←r
+      blob blob_note r
       db errdb r
     ∇
 
@@ -2692,21 +2729,32 @@
       :EndIf
       db←chkblob blob
       r←sqlite3_blob_reopen blob rowid
-      blob_reg[blob_find blob;2]←r
+      blob blob_note r
+      ⍝ Any failed reopen finishes the handle, whatever its code.
+      :If r≠SQLITE_OK
+          blob_reg[blob_find blob;3]←1
+      :EndIf
       db errdb r
     ∇
 
-    ∇ {r}←blob_close blob;db;i;last
-      ⍝ Releases the handle. Outside a transaction this is also where a
-      ⍝ write is committed, so a failure here is first-hand news of a lost
-      ⍝ write and is signalled. sqlite3 frees the handle whatever it
-      ⍝ returns, so the row goes before the signal.
+    ∇ {r}←blob_close blob;db;ended;i;seen
+      ⍝ Releases the handle. sqlite3 frees it whatever it returns, so the
+      ⍝ row goes before any signal.
       ⍝
-      ⍝ sqlite3 also returns, from close, the error of the handle's last
-      ⍝ read or write if that failed. The caller has had that signal
-      ⍝ already, and a cleanup close must not raise it a second time, so an
-      ⍝ rc equal to the one last recorded for the handle is returned as
-      ⍝ data, as finalize returns its repeat.
+      ⍝ Outside a transaction, closing the last writer is where the
+      ⍝ connection's pending write is committed, the handle's own and any
+      ⍝ made since by other means. If the close fails and the write
+      ⍝ transaction ends with it, that write has been rolled back, and the
+      ⍝ failure is signalled.
+      ⍝
+      ⍝ sqlite3 also hands back, from close, an error one of the handle's
+      ⍝ earlier calls stored. The caller has had that signal already, and a
+      ⍝ cleanup close must not raise it a second time, so unless the write
+      ⍝ transaction ended, a code the handle has signalled since its last
+      ⍝ success is returned as data, as finalize returns its repeat.
+      ⍝ Compared by low byte: the stored code can come back extended when
+      ⍝ it was signalled plain. While another writer keeps the transaction
+      ⍝ open, or inside BEGIN, nothing ends here and nothing is lost.
       ⍝
       ⍝ A handle that is not in the table has been closed already, by the
       ⍝ caller or by close of its connection. Calling sqlite3 again would
@@ -2721,10 +2769,14 @@
           r←SQLITE_MISUSE
           :Return
       :EndIf
-      (db last)←blob_reg[i;1 2]
+      db←blob_reg[i;1]
+      seen←⊃blob_reg[i;2]
       blob_reg←(i≠⍳≢blob_reg)⌿blob_reg
+      ⍝ 2 is SQLITE_TXN_WRITE.
+      ended←2=sqlite3_txn_state db 0
       r←sqlite3_blob_close blob
-      :If r≠last
+      ended∧←2≠sqlite3_txn_state db 0
+      :If ended∨~(256|r)∊seen
           db errdb r
       :EndIf
     ∇

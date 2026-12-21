@@ -13,7 +13,8 @@
 ⍝ how a read, write or reopen fault carries sqlite3's reason, which sqlite3
 ⍝ records on the connection; how a handle the library does not hold is
 ⍝ refused as SQLITE_MISUSE and never dereferenced; and how close releases
-⍝ the handles that have died, which sqlite3 would leave dangling.
+⍝ the handles sqlite3 has already let go of, which it would otherwise
+⍝ leave dangling.
 ⍝
 ⍝ Every refusal is checked by message as well as by ⎕EN: a DOMAIN ERROR out
 ⍝ of ⎕NA marshalling is ⎕EN 11 too.
@@ -470,7 +471,7 @@
           11 'SQLITE_ABORT: query aborted'Exactly sqlite3.blob_write Err b(,9)0
           ⍝ Even a write of nothing is sqlite3's to refuse.
           11 'SQLITE_ABORT: query aborted'Exactly sqlite3.blob_write Err b ⍬ 0
-          11 'SQLITE_ABORT: query aborted'Exactly sqlite3.blob_reopen Err b 2
+          11 'SQLITE_ABORT'Faults sqlite3.blob_reopen Err b 2
           rc←sqlite3.blob_close b
           Live~←b
           T.Eq sqlite3.SQLITE_OK rc
@@ -541,6 +542,10 @@
     ∇ Test_an_open_blob_keeps_its_connection_busy_until_closed;b;db;err;got;rc
       db←Fixture ⋄ err←⍬
       b←Open db 'main' 't' 'b' 2 RO
+      ⍝ Two refusals that leave the handle alive: neither may get it
+      ⍝ released by the close below.
+      {}sqlite3.blob_read Err b 1 9
+      {}sqlite3.blob_write Err b(,1)0
       got←TryClose db
       :If 0=⊃got
           ⍝ The connection is gone and the handle with it: nothing here
@@ -621,6 +626,9 @@
           8 'blob_open takes'Faults OpenErr db 'main' 't' 'b' 2
           8 'blob_open takes'Faults OpenErr db 'main' 't' 'b' 2 RO 0
           8 'blob_open takes'Faults OpenErr 'abcdef'
+          8 'connection'Faults OpenErr(,db)'main' 't' 'b' 2 RO
+          8 'connection'Faults OpenErr 'x' 'main' 't' 'b' 2 RO
+          8 'connection'Faults OpenErr(db db)'main' 't' 'b' 2 RO
           8 'database name'Faults OpenErr db 5 't' 'b' 2 RO
           8 'table name'Faults OpenErr db 'main' 5 'b' 2 RO
           8 'table name'Faults OpenErr db 'main'(1 1⍴'t')'b' 2 RO
@@ -718,16 +726,27 @@
       Rethrow err
     ∇
 
-    ∇ Test_blob_close_does_not_repeat_an_error_already_signalled;b;db;err
-      ⍝ sqlite3 hands the handle's last read or write error back from
-      ⍝ close. The caller has seen it once; a cleanup close that raised it
-      ⍝ again would bury whatever the caller was unwinding from.
+    ∇ Test_blob_close_does_not_repeat_an_error_already_signalled;b;db;err;first
+      ⍝ sqlite3 hands a handle's stored error back from close. The caller
+      ⍝ has seen it once; a cleanup close that raised it again would bury
+      ⍝ whatever the caller was unwinding from. Another handle is
+      ⍝ registered first, with no errors of its own, so the record
+      ⍝ consulted has to be this handle's. It is open for writing, which
+      ⍝ puts the connection in a write transaction throughout: that alone
+      ⍝ must not make a repeat look like a loss.
       db←Fixture ⋄ err←⍬
       :Trap 0
+          first←Open db 'main' 't' 'b' 1 RW
           b←sqlite3.blob_open db 'main' 't' 'b' 2 RO
           11 'SQLITE_READONLY: attempt to write a readonly database'Exactly sqlite3.blob_write Err b(,9)0
           T.Eq sqlite3.SQLITE_READONLY(sqlite3.blob_close b)
-          ⍝ A good call in between clears it.
+          ⍝ A different refusal in between does not displace the stored
+          ⍝ error inside sqlite3, and must not make it look new.
+          b←sqlite3.blob_open db 'main' 't' 'b' 2 RO
+          {}sqlite3.blob_write Err b(,9)0
+          11 'SQLITE_ERROR: SQL logic error'Exactly sqlite3.blob_read Err b 1 9
+          T.Eq sqlite3.SQLITE_READONLY(sqlite3.blob_close b)
+          ⍝ After a good call sqlite3 has nothing stored to hand back.
           b←sqlite3.blob_open db 'main' 't' 'b' 2 RO
           {}sqlite3.blob_write Err b(,9)0
           T.Eq(1 2)(sqlite3.blob_read b 2 0)
@@ -739,34 +758,58 @@
       Rethrow err
     ∇
 
-    ∇ RolledBack ext;b;db;err;got;rc
-      ⍝ A handle that wrote inside a transaction dies with its ROLLBACK.
-      ⍝ sqlite3 words that as SQLITE_ABORT, or SQLITE_ABORT_ROLLBACK with
-      ⍝ extended result codes on, and close has to see through both.
-      db←Fixture ⋄ err←⍬
-      {}sqlite3.extended_result_codes db ext
+    ∇ Test_blob_close_knows_an_error_under_either_spelling;b;db;got;rc
+      ⍝ Signalled as SQLITE_ABORT with extended result codes off, handed
+      ⍝ back by close as SQLITE_ABORT_ROLLBACK once they are on: the same
+      ⍝ error, and not a new one.
+      db←Fixture
       sqlite3.exec db 'BEGIN'
       b←sqlite3.blob_open db 'main' 't' 'b' 2 RW
       {}sqlite3.blob_write b(,9)0
       sqlite3.exec db 'ROLLBACK'
       got←sqlite3.blob_read Err b 1 0
-      rc←sqlite3.blob_close b
+      {}sqlite3.extended_result_codes db 1
+      rc←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0(sqlite3.blob_close ⍵)}b
+      sqlite3.close db
+      11 'SQLITE_ABORT: abort due to ROLLBACK'Exactly got
+      T.Eq(0 516)rc
+    ∇
+
+    ∇ r←RolledBackHandle ext;b;db
+      ⍝ (db handle told): a handle that wrote inside a transaction since
+      ⍝ rolled back, and what its next read answered.
+      db←Fixture
+      {}sqlite3.extended_result_codes db ext
+      sqlite3.exec db 'BEGIN'
+      b←sqlite3.blob_open db 'main' 't' 'b' 2 RW
+      {}sqlite3.blob_write b(,9)0
+      sqlite3.exec db 'ROLLBACK'
+      r←db b(sqlite3.blob_read Err b 1 0)
+    ∇
+
+    ∇ RolledBack ext;b;db;err;got;rc;told
+      ⍝ A handle opened for writing dies with a ROLLBACK, as SQLITE_ABORT,
+      ⍝ or SQLITE_ABORT_ROLLBACK with extended result codes on. Unlike a
+      ⍝ handle whose row changed, it keeps its statement after it has said
+      ⍝ so: the connection stays BUSY and the handle is the caller's to
+      ⍝ close. With nothing done since, that close hands the error back as
+      ⍝ data.
+      (db b told)←RolledBackHandle ext ⋄ err←⍬
+      got←TryClose db
+      :If 0=⊃got
+          'close succeeded with a rolled-back handle open'⎕SIGNAL 8
+      :EndIf
+      rc←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0(sqlite3.blob_close ⍵)}b
       :Trap 0
-          11 'SQLITE_ABORT'Faults got
-          ⍝ The read's error again, as data.
-          T.Eq sqlite3.SQLITE_ABORT(256|rc)
+          11 'SQLITE_ABORT'Faults told
+          11 'SQLITE_BUSY'Faults got
+          T.Eq(0(ext⊃4 516))rc
           T.Eq(1 2 3 4 5)(Stored db 2)
-          ⍝ And one left for close to find.
-          sqlite3.exec db 'BEGIN'
-          b←sqlite3.blob_open db 'main' 't' 'b' 2 RW
-          {}sqlite3.blob_write b(,9)0
-          sqlite3.exec db 'ROLLBACK'
       :Else
           err←,⊂⎕DMX
       :EndTrap
-      Rethrow err
       sqlite3.close db
-      T.Eq sqlite3.SQLITE_MISUSE(sqlite3.blob_close b)
+      Rethrow err
     ∇
 
     ∇ Test_rollback_kills_a_handle_that_wrote
@@ -777,16 +820,109 @@
       RolledBack 1
     ∇
 
+    ∇ ext Discarded how;b;db;err;g;got;rc;ro;told
+      ⍝ Work done on the connection after a rolled-back handle has
+      ⍝ answered SQLITE_ABORT is not committed while that handle is open,
+      ⍝ and closing the handle rolls it back. sqlite3 returns the old
+      ⍝ error from that close; blob_close signals it, because this time it
+      ⍝ cost something.
+      (db b told)←RolledBackHandle ext ⋄ err←⍬ ⋄ ro←0 ⋄ rc←sqlite3.SQLITE_OK
+      :If how≡'reader'
+          ⍝ A handle that only reads keeps a read transaction open, which
+          ⍝ is what the write transaction falls back to.
+          ro←sqlite3.blob_open db 'main' 't' 'b' 2 RO
+      :EndIf
+      :If how≢'blob'
+          sqlite3.exec db 'UPDATE t SET b=x''0708'' WHERE id=1'
+      :Else
+          g←sqlite3.blob_open db 'main' 't' 'b' 1 RW
+          {}sqlite3.blob_write g(7 8)0
+          rc←sqlite3.blob_close g
+      :EndIf
+      got←sqlite3.blob_close Err b
+      :Trap 0
+          11 'SQLITE_ABORT'Faults told
+          T.Eq sqlite3.SQLITE_OK rc
+          ⍝ The loss is real, so the signal is not a false alarm.
+          T.Eq(10⍴0)(Stored db 1)
+          11(ext⊃'SQLITE_ABORT: abort due to ROLLBACK' 'SQLITE_ABORT (516): abort due to ROLLBACK')Exactly got
+          T.Eq sqlite3.SQLITE_MISUSE(sqlite3.blob_close b)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      {}sqlite3.blob_close ro
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_close_signals_when_it_discards_work_beside_a_reader
+      0 Discarded 'reader'
+    ∇
+
+    ∇ Test_blob_close_signals_when_it_discards_later_work
+      0 Discarded 'sql'
+    ∇
+
+    ∇ Test_blob_close_signals_when_it_discards_later_work_extended_codes
+      1 Discarded 'sql'
+    ∇
+
+    ∇ Test_blob_close_signals_when_it_discards_another_handles_write
+      0 Discarded 'blob'
+    ∇
+
+    ∇ Test_blob_close_of_a_rolled_back_handle_spares_another_handles_write;b;db;err;g;rc;rg;told
+      ⍝ Another handle still holds the write transaction open, so closing
+      ⍝ the rolled-back one ends nothing and discards nothing: the old
+      ⍝ error comes back as data, and the other write is stored when its
+      ⍝ own handle closes.
+      (db b told)←RolledBackHandle 0 ⋄ err←⍬
+      g←sqlite3.blob_open db 'main' 't' 'b' 1 RW
+      {}sqlite3.blob_write g(7 8)0
+      rc←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0(sqlite3.blob_close ⍵)}b
+      rg←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0(sqlite3.blob_close ⍵)}g
+      :Trap 0
+          11 'SQLITE_ABORT'Faults told
+          T.Eq(0 4)rc
+          T.Eq(0 0)rg
+          T.Eq(7 8,8⍴0)(Stored db 1)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_close_of_a_rolled_back_handle_spares_an_open_transaction;b;db;err;rc;told
+      ⍝ Inside an explicit transaction the close rolls nothing back: the
+      ⍝ old error comes back as data and the work commits.
+      (db b told)←RolledBackHandle 0 ⋄ err←⍬
+      sqlite3.exec db 'BEGIN'
+      sqlite3.exec db 'UPDATE t SET b=x''0708'' WHERE id=1'
+      rc←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0(sqlite3.blob_close ⍵)}b
+      :Trap 0
+          11 'SQLITE_ABORT'Faults told
+          T.Eq(0 4)rc
+          sqlite3.exec db 'COMMIT'
+          T.Eq(7 8)(Stored db 1)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      sqlite3.close db
+      Rethrow err
+    ∇
+
     ∇ Test_blob_open_on_a_null_connection_is_misuse
       T.Eq 1(sqlite3.compileoption_used'ENABLE_API_ARMOR')
       11 'SQLITE_MISUSE'Faults sqlite3.blob_open Err 0 'main' 't' 'b' 2 RO
     ∇
 
     ∇ Test_closing_a_connection_releases_its_dead_handles;b;c;d;db;err;got;ob;od;other;why
-      ⍝ sqlite3 lets a connection close while a dead handle is outstanding
-      ⍝ and leaves the handle pointing into freed memory. Three ways to
-      ⍝ die: a failed reopen, a changed row the handle has not noticed yet,
-      ⍝ and a deleted row. A handle on ANOTHER connection is not touched.
+      ⍝ sqlite3 lets a connection close once its handles have died and been
+      ⍝ told so, and leaves each pointing into freed memory. Three ways to
+      ⍝ get there: a failed reopen, and a read refused because the row was
+      ⍝ changed, or deleted. A handle on ANOTHER connection is not touched,
+      ⍝ dead or alive.
       db←Fixture ⋄ err←⍬ ⋄ other←Fixture
       ob←sqlite3.blob_open other 'main' 't' 'b' 2 RO
       od←sqlite3.blob_open other 'main' 't' 'b' 1 RO
@@ -797,11 +933,15 @@
       why←sqlite3.blob_reopen Err b 98
       sqlite3.exec db 'UPDATE t SET x=''changed'' WHERE id=1'
       sqlite3.exec db 'DELETE FROM t WHERE id=-5'
+      why,←sqlite3.blob_read Err c 1 0
+      why,←sqlite3.blob_read Err d 1 0
       got←TryClose db
       :Trap 0
-          ⍝ The reason came from this handle's own connection, which is
+          ⍝ Each reason came from its handle's own connection, which is
           ⍝ not the one registered first.
-          11 'SQLITE_ERROR: no such rowid: 98'Exactly why
+          11 'SQLITE_ERROR: no such rowid: 98'Exactly 2↑why
+          11 'SQLITE_ABORT: query aborted'Exactly 2↑2↓why
+          11 'SQLITE_ABORT: query aborted'Exactly 4↓why
           T.Eq(0 '')got
           ⍝ The other connection's dead handle was not this close's to
           ⍝ release: it is still there to be closed.
@@ -816,6 +956,60 @@
       {}sqlite3.blob_close ob
       sqlite3.close other
       Rethrow err
+    ∇
+
+    ∇ Test_one_handles_death_does_not_mark_another;b;c;db;err;got
+      ⍝ The connection's last error is SQLITE_ABORT, from the handle that
+      ⍝ died, and a successful reopen does not reset it. The live handle
+      ⍝ that reopened must still hold the connection.
+      db←Fixture ⋄ err←⍬
+      c←sqlite3.blob_open db 'main' 't' 'b' 1 RO
+      b←Open db 'main' 't' 'b' 2 RO
+      sqlite3.exec db 'UPDATE t SET x=''changed'' WHERE id=1'
+      got←sqlite3.blob_read Err c 1 0
+      {}sqlite3.blob_reopen b 1099511627776
+      got,←TryClose db
+      :If 0=2⊃got
+          Live←⍬
+          'close succeeded with a live blob handle open'⎕SIGNAL 8
+      :EndIf
+      :Trap 0
+          11 'SQLITE_ABORT: query aborted'Exactly 2↑got
+          11 'SQLITE_BUSY'Faults 2↓got
+          T.Eq(170 187)(sqlite3.blob_read b 2 0)
+          T.Eq sqlite3.SQLITE_MISUSE(sqlite3.blob_close c)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_a_handle_that_has_not_been_told_it_died_keeps_its_connection;b;db;err;got
+      ⍝ The row has changed and the handle has not been used since.
+      ⍝ sqlite3 still holds the handle's statement, so the connection is
+      ⍝ BUSY, and the library does not go looking: finding out is a call
+      ⍝ on the handle, and that call can commit or lose a pending write.
+      db←Fixture ⋄ err←⍬
+      b←Open db 'main' 't' 'b' 2 RO
+      sqlite3.exec db 'UPDATE t SET x=''changed'' WHERE id=2'
+      got←TryClose db
+      :If 0=⊃got
+          Live←⍬
+          'close succeeded with an unused expired handle open'⎕SIGNAL 8
+      :EndIf
+      :Trap 0
+          11 'SQLITE_BUSY'Faults got
+          T.Eq 5(sqlite3.blob_bytes b)
+          11 'SQLITE_ABORT: query aborted'Exactly sqlite3.blob_read Err b 1 0
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Rethrow err
+      ⍝ Told now, so this close releases it.
+      Live←⍬
+      sqlite3.close db
+      T.Eq sqlite3.SQLITE_MISUSE(sqlite3.blob_close b)
     ∇
 
     ∇ Test_a_refused_close_leaves_live_handles_alone;b;c;db;err;got
@@ -874,6 +1068,9 @@
           h←sqlite3.blob_open a 'main' 't' 'b' 2 RW
           {}sqlite3.blob_write h(9 9 9)0
           T.Eq(9 9 9 4 5)(sqlite3.blob_read h 5 0)
+          ⍝ A refusal in between is a different error, already reported,
+          ⍝ and must not make the close keep quiet about this one.
+          11 'SQLITE_ERROR: SQL logic error'Exactly sqlite3.blob_write Err h(,1)9
           got←sqlite3.blob_close Err h
           11 'SQLITE_BUSY: database is locked'Exactly got
           T.Eq sqlite3.SQLITE_MISUSE(sqlite3.blob_close h)
@@ -888,6 +1085,46 @@
       {}TryClose a
       {}⎕NDELETE⍠1⊢path
       Done mem
+      Rethrow err
+    ∇
+
+    ∇ Test_close_does_not_lose_a_pending_write_quietly;a;b;err;got;h;path;sh;why
+      ⍝ A write waiting on its handle, the row then changed through the
+      ⍝ same connection, and another connection in the way of the commit.
+      ⍝ Any call on the handle now would find it expired and drop both
+      ⍝ changes without a word, so close must not make one: it stays BUSY,
+      ⍝ and the caller's own blob_close gets the commit's failure.
+      path←TmpFile 'pending' ⋄ err←⍬ ⋄ sh←0
+      a←sqlite3.open path
+      b←sqlite3.open path
+      sqlite3.exec a 'CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB, n INT)'
+      sqlite3.exec a 'INSERT INTO t VALUES (2, x''0102030405'', 0)'
+      h←sqlite3.blob_open a 'main' 't' 'b' 2 RW
+      {}sqlite3.blob_write h(9 9 9)0
+      sqlite3.exec a 'UPDATE t SET n=1 WHERE id=2'
+      sqlite3.exec b 'BEGIN'
+      sqlite3.exec b 'SELECT count(*) FROM t'
+      got←TryClose a
+      :If 0=⊃got
+          {}TryClose b
+          {}⎕NDELETE⍠1⊢path
+          'close succeeded and said nothing about the write it dropped'⎕SIGNAL 8
+      :EndIf
+      why←sqlite3.blob_close Err h
+      sqlite3.exec b 'COMMIT'
+      :Trap 0
+          11 'SQLITE_BUSY'Faults got
+          11 'SQLITE_BUSY: database is locked'Exactly why
+          sh←sqlite3.prepare_v2 a 'SELECT hex(b), n FROM t'
+          T.Eq(1 2⍴'0102030405' 0)(sqlite3.table sh)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      {}sqlite3.finalize sh
+      {}TryClose b
+      {}TryClose a
+      {}⎕NDELETE⍠1⊢path
+      {}⎕NDELETE⍠1⊢path,'-journal'
       Rethrow err
     ∇
 
@@ -912,6 +1149,7 @@
           T.Eq(,113)(sqlite3.blob_read(Open db 'main' 't' 'b' max RO)1 0)
           T.Eq(,129)(sqlite3.blob_read(Open db 'main' 't' 'b' min RO)1 0)
           8 'rowid'Faults OpenErr db 'main' 't' 'b'(2*62)RO
+          8 'rowid'Faults OpenErr db 'main' 't' 'b'(2+2*53)RO
           8 'rowid'Faults OpenErr db 'main' 't' 'b'(-2*63)RO
           8 'rowid'Faults OpenErr db 'main' 't' 'b'(Dec'2*63')RO
           8 'rowid'Faults OpenErr db 'main' 't' 'b'(Dec'¯1-2*63')RO

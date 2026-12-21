@@ -699,21 +699,41 @@ and transfers nothing. A write on a handle opened for reading signals
 `SQLITE_READONLY`. A count, offset, size, rowid or flag that is not an
 integer in range is `⎕EN` 8.
 
-Outside a transaction, a write is committed when its handle is closed.
-`blob_close` signals if that fails, for example `SQLITE_BUSY` while
-another connection holds a read lock, and the write is then lost. If the
-handle's last read or write failed, `blob_close` returns that same code
-again without signalling it a second time. The handle is released in
-every case.
+Outside a transaction, closing the last handle open for writing commits
+what the connection has pending: the handles' writes and any change made
+since by other means. If sqlite3 fails that close and the write
+transaction ends with it, `blob_close` signals: whatever was pending is
+lost. Otherwise a code the handle has already signalled is not signalled
+again: `blob_close` returns it. The handle is released in every case.
 
-While a handle is live, `close` of its connection signals `SQLITE_BUSY`,
+While a handle is open, `close` of its connection signals `SQLITE_BUSY`,
 and so does `COMMIT` if the handle was opened for writing.
 
 A handle dies when its row is changed or deleted by other means, when a
-`blob_reopen` fails, or when a transaction it wrote in is rolled back:
-`blob_read`, `blob_write` and `blob_reopen` then signal `SQLITE_ABORT`,
-and `blob_bytes` answers 0 or the old size. `close` of the connection
-releases its dead handles.
+`blob_reopen` fails, or when a transaction is rolled back, if the
+handle was opened for writing or the rollback undoes a schema change. It learns of this at its next `blob_read`,
+`blob_write` or `blob_reopen`, which signals `SQLITE_ABORT`; `blob_bytes`
+answers 0 or the old size.
+
+`close` of the connection releases a handle that has failed a reopen,
+or that has signalled `SQLITE_ABORT` because its row changed. Every
+other handle keeps the connection open until `blob_close`, including
+one that died and has not been used since, and one killed by a rollback.
+
+Close a handle opened for writing before anything else changes its
+row. If the row changes while a write is pending, the write and the
+other change are committed together when the handle is next used or
+closed. Should that commit fail, both are lost. `blob_close` signals
+the failure; a `blob_read`, `blob_write` or `blob_reopen` made first
+signals only `SQLITE_ABORT`, and the close after it returns
+`SQLITE_OK`.
+
+After a `ROLLBACK`, close every handle that was open for writing before
+doing anything else. While such a handle stays open, changes made
+outside a transaction are not committed. Closing it commits them only
+if it has not been used since the `ROLLBACK`. Otherwise they are rolled
+back, by a `blob_reopen`, or by `blob_close` after a `blob_read` or
+`blob_write`, and the call that rolls them back signals `SQLITE_ABORT`.
 
 The library knows which handles are open. `blob_bytes`, `blob_read`,
 `blob_write` and `blob_reopen` signal `SQLITE_MISUSE` for anything else,

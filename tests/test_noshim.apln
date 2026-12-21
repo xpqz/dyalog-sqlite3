@@ -163,7 +163,8 @@
     ∇
 
     ∇ Test_noshim_blob_io_round_trip;b;db;sh
-      ⍝ All seven declarations, none of which needs the shim. Named to sort
+      ⍝ Every declaration the blob calls use, a refused read included for
+      ⍝ the ones only a failure reaches. None needs the shim. Named to sort
       ⍝ BEFORE Test_noshim_switch_to_shim_enables_a_udf, for the reason
       ⍝ given in the test below.
       db←Fixture
@@ -178,6 +179,7 @@
       T.Eq(0 5 6 0)(sqlite3.blob_read b 4 0)
       {}sqlite3.blob_reopen b 2
       T.Eq(10 11)(sqlite3.blob_read b 2 0)
+      T.Eq 'Sqlite3 error: SQLITE_ERROR: SQL logic error'({0::⎕DMX.EM ⋄ sqlite3.blob_read ⍵}b 1 9)
       T.Eq sqlite3.SQLITE_OK (sqlite3.blob_close b)
       sqlite3.close db
     ∇
