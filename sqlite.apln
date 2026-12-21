@@ -145,6 +145,16 @@
     ⍝ accumulator whenever malloc handed back a reused address.
     agg_acc←⍬
 
+    ⍝ Open blob handles, one row each: (blob db last). sqlite3 offers no way
+    ⍝ from a blob handle to its connection, and it lets a connection close
+    ⍝ while a dead handle is outstanding, after which closing that handle
+    ⍝ is a use after free. The table supplies the connection for error
+    ⍝ messages, lets close release the dead ones first, and lets every blob
+    ⍝ call refuse a handle that is not in it. last is the result code of
+    ⍝ the handle's most recent read, write or reopen, which blob_close
+    ⍝ needs to tell a new failure from an old one repeated.
+    blob_reg←0 3⍴0
+
     ⍝ Registered APL busy handlers, one item per slot: (db space expr), or ⍬
     ⍝ for a free slot. sqlite3 holds the slot INDEX as the handler's pArg, so
     ⍝ a slot is blanked when its handler goes and never removed, for the same
@@ -494,6 +504,46 @@
       ⍝ Same SQLITE_TRANSIENT requirement as bind_text: Dyalog frees
       ⍝ the marshalled buffer when the call returns.
       ⎕NA'I4 ',lib,'|sqlite3_bind_blob P I4 <U1[] I4 I8'
+
+      ⍝ int sqlite3_bind_zeroblob(sqlite3_stmt*, int, int n)
+      ⍝ https://www.sqlite.org/c3ref/bind_blob.html
+      ⎕NA'I4 ',lib,'|sqlite3_bind_zeroblob P I4 I4'
+
+      ⍝ int sqlite3_blob_open(
+      ⍝   sqlite3*,
+      ⍝   const char *zDb,
+      ⍝   const char *zTable,
+      ⍝   const char *zColumn,
+      ⍝   sqlite3_int64 iRow,
+      ⍝   int flags,
+      ⍝   sqlite3_blob **ppBlob
+      ⍝ )
+      ⍝ https://www.sqlite.org/c3ref/blob_open.html
+      ⎕NA'I4 ',lib,'|sqlite3_blob_open P <0UTF8[] <0UTF8[] <0UTF8[] I8 I4 >P'
+
+      ⍝ int sqlite3_blob_bytes(sqlite3_blob *)
+      ⍝ https://www.sqlite.org/c3ref/blob_bytes.html
+      ⎕NA'I4 ',lib,'|sqlite3_blob_bytes P'
+
+      ⍝ int sqlite3_blob_read(sqlite3_blob *, void *Z, int N, int iOffset)
+      ⍝ https://www.sqlite.org/c3ref/blob_read.html
+      ⍝ No 0 prefix on the output: sqlite3 writes exactly N bytes and no
+      ⍝ terminator, and the buffer is Dyalog's own for the length of the call.
+      ⎕NA'I4 ',lib,'|sqlite3_blob_read P >U1[] I4 I4'
+
+      ⍝ int sqlite3_blob_write(sqlite3_blob *, const void *z, int n, int iOffset)
+      ⍝ https://www.sqlite.org/c3ref/blob_write.html
+      ⍝ sqlite3 copies the bytes into the database page before it returns,
+      ⍝ so the marshalled buffer need not outlive the call.
+      ⎕NA'I4 ',lib,'|sqlite3_blob_write P <U1[] I4 I4'
+
+      ⍝ int sqlite3_blob_reopen(sqlite3_blob *, sqlite3_int64)
+      ⍝ https://www.sqlite.org/c3ref/blob_reopen.html
+      ⎕NA'I4 ',lib,'|sqlite3_blob_reopen P I8'
+
+      ⍝ int sqlite3_blob_close(sqlite3_blob *)
+      ⍝ https://www.sqlite.org/c3ref/blob_close.html
+      ⎕NA'I4 ',lib,'|sqlite3_blob_close P'
 
       ⍝ const void *sqlite3_column_blob(sqlite3_stmt*, int iCol)
       ⍝ https://www.sqlite.org/c3ref/column_blob.html
@@ -865,7 +915,22 @@
       :EndIf
     ∇
 
-    ∇ close db;err;i
+    ∇ close db;blob;err;i;⎕CT;⎕DCT
+      ⍝ Dead blob handles go first. sqlite3 would close the connection
+      ⍝ around them and leave each pointing into freed memory. A read of no
+      ⍝ bytes tells them apart: SQLITE_ABORT from a dead handle, and
+      ⍝ nothing done to a live one, which is left to make the close BUSY.
+      ⍝ The code is masked to its low byte because a handle killed by
+      ⍝ ROLLBACK answers SQLITE_ABORT_ROLLBACK when extended result codes
+      ⍝ are on. Pointers are compared exactly.
+      ⎕CT←0
+      ⎕DCT←0
+      :For blob :In (blob_reg[;1]=db)/blob_reg[;0]
+          :If SQLITE_ABORT=256|⊃sqlite3_blob_read blob 0 0 0
+              {}sqlite3_blob_close blob
+              blob_reg←(blob_reg[;0]≠blob)⌿blob_reg
+          :EndIf
+      :EndFor
       ⍝ BUSY means the db did NOT close; errmsg (still readable, since
       ⍝ the handle survives a failed close) says why.
       err ← sqlite3_close db
@@ -2322,6 +2387,28 @@
       r←∧/(val=⌊val)∧(0≤val)∧val≤255
     ∇
 
+    ∇ r←lim isint val;hi;lo;⎕DCT;⎕FR
+      ⍝ A single integer that fits: lim is (signed bits), so 0 31 is
+      ⍝ 0…¯1+2*31 and 1 63 is any int64. The bounds are computed HERE,
+      ⍝ under ⎕FR←1287, where 2*63 is exact; a caller's 2*63 is an F8 and
+      ⍝ lands above it on conversion. ⎕DCT is zeroed for the reason isbytes
+      ⍝ gives.
+      ⍝
+      ⍝ An F8 beyond 2*53 is refused although it holds an integer: ⎕NA
+      ⍝ rounds it to 17 digits on the way to an int64, so 2*62 arrives as
+      ⍝ 4611686018427388000. Only a 128-bit decimal carries such a value.
+      ⎕DCT←0
+      ⎕FR←1287
+      lo←-(⊃lim)×2*⊃⌽lim
+      hi←2*⊃⌽lim
+      r←0
+      :If (0=≢⍴val)∧(⎕DR val)∊83 163 323 645 1287 11
+          :If (645≠⎕DR val)∨(|val)≤2*53
+              r←(val=⌊val)∧(val≥lo)∧val<hi
+          :EndIf
+      :EndIf
+    ∇
+
     ∇ r←istext val
       ⍝ THE definition of a bindable text value. bind's routing and
       ⍝ bind_text's refusal both use it: two hand-written complements here
@@ -2464,6 +2551,182 @@
       :endif
       r←sqlite3_bind_blob sqlite3_stmt iCol val (≢val) SQLITE_TRANSIENT
       (sqlite3_db_handle sqlite3_stmt) errdb r
+    ∇
+
+    ∇ {r}←bind_zeroblob(sqlite3_stmt iCol n)
+      ⍝ A BLOB of n zero bytes: the placeholder blob_write then fills, since
+      ⍝ a write cannot change a value's size. sqlite3 takes a negative n as
+      ⍝ zero; that is a caller fault here.
+      chkidx sqlite3_stmt iCol
+      :If ~0 31 isint n
+          'zeroblob size must be an integer 0…2147483647'⎕SIGNAL 8
+      :EndIf
+      r←sqlite3_bind_zeroblob sqlite3_stmt iCol n
+      (sqlite3_db_handle sqlite3_stmt)errdb r
+    ∇
+
+    ∇ r←blob_open arg;column;db;dbname;flags;rc;rowid;table
+      ⍝ blob_open (db dbname table column rowid flags) answers a handle on
+      ⍝ one stored BLOB or TEXT value, for blob_read and, when flags is
+      ⍝ nonzero, blob_write. The caller owns it: the connection will not
+      ⍝ close while the handle is live.
+      ⍝
+      ⍝ istext is tested before the length, as in open_v2: ≢ of a bare
+      ⍝ character vector is its character count.
+      :If (istext arg)∨6≠≢arg
+          'blob_open takes (db dbname table column rowid flags)'⎕SIGNAL 8
+      :EndIf
+      (db dbname table column rowid flags)←arg
+      :If ~istext dbname
+          'database name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      :If ~istext table
+          'table name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      :If ~istext column
+          'column name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      'database name'chknul dbname
+      'table name'chknul table
+      'column name'chknul column
+      :If ~1 63 isint rowid
+          'rowid must be an integer, and a 128-bit decimal beyond 2*53'⎕SIGNAL 8
+      :EndIf
+      :If ~1 31 isint flags
+          'flags must be an integer'⎕SIGNAL 8
+      :EndIf
+      ⍝ On failure sqlite3 leaves *ppBlob NULL, so there is nothing to
+      ⍝ release before the signal.
+      (rc r)←sqlite3_blob_open db dbname table column rowid flags 0
+      db errdb rc
+      blob_reg⍪←r db SQLITE_OK
+    ∇
+
+    ∇ r←blob_find blob;⎕CT;⎕DCT
+      ⍝ The handle's row in blob_reg, or ¯1. Anything that is not a single
+      ⍝ number is not a handle, and NULL is never in the table. The match
+      ⍝ is exact: under the default tolerance a pointer above 1E14 equals
+      ⍝ its neighbours.
+      ⎕CT←0
+      ⎕DCT←0
+      r←¯1
+      :If (0=≢⍴blob)∧(⎕DR blob)∊83 163 323 645 1287 11
+          r←blob_reg[;0]⍳blob
+          :If r=≢blob_reg
+              r←¯1
+          :EndIf
+      :EndIf
+    ∇
+
+    ∇ db←chkblob blob;i
+      ⍝ The connection of a handle this library opened and has not closed.
+      ⍝ Any other value is refused here and never reaches sqlite3, which
+      ⍝ would dereference it.
+      i←blob_find blob
+      :If i<0
+          0 errdb SQLITE_MISUSE
+      :EndIf
+      db←blob_reg[i;1]
+    ∇
+
+    ∇ r←blob_bytes blob
+      ⍝ On a dead handle this is sqlite3's answer, 0 or the old size.
+      {}chkblob blob
+      r←sqlite3_blob_bytes blob
+    ∇
+
+    ∇ r←blob_read arg;blob;db;n;offset;rc
+      ⍝ blob_read (blob count offset): count bytes starting at offset.
+      :If 3≠≢arg
+          'blob_read takes (blob count offset)'⎕SIGNAL 8
+      :EndIf
+      (blob n offset)←arg
+      :If ~0 31 isint n
+          'count must be a non-negative integer'⎕SIGNAL 8
+      :EndIf
+      :If ~0 31 isint offset
+          'offset must be a non-negative integer'⎕SIGNAL 8
+      :EndIf
+      db←chkblob blob
+      (rc r)←sqlite3_blob_read blob n n offset
+      blob_reg[blob_find blob;2]←rc
+      db errdb rc
+      ⍝ >U1[] collapses a one-byte result to a scalar.
+      r←,r
+    ∇
+
+    ∇ {r}←blob_write arg;blob;db;offset;val
+      ⍝ blob_write (blob bytes offset): overwrite in place. The value keeps
+      ⍝ its size; a write that would run past the end is refused whole.
+      ⍝ Outside a transaction the write is committed by blob_close, not
+      ⍝ here.
+      :If 3≠≢arg
+          'blob_write takes (blob bytes offset)'⎕SIGNAL 8
+      :EndIf
+      (blob val offset)←arg
+      :If ~isblob val
+          'blob must be a numeric vector'⎕SIGNAL 8
+      :EndIf
+      :If ~isbytes val
+          'blob elements must be integers 0…255'⎕SIGNAL 8
+      :EndIf
+      :If ~0 31 isint offset
+          'offset must be a non-negative integer'⎕SIGNAL 8
+      :EndIf
+      db←chkblob blob
+      r←sqlite3_blob_write blob val(≢val)offset
+      blob_reg[blob_find blob;2]←r
+      db errdb r
+    ∇
+
+    ∇ {r}←blob_reopen arg;blob;db;rowid
+      ⍝ blob_reopen (blob rowid): point the handle at another row of the
+      ⍝ same column. After a failure sqlite3 answers SQLITE_ABORT to every
+      ⍝ further call on the handle.
+      :If 2≠≢arg
+          'blob_reopen takes (blob rowid)'⎕SIGNAL 8
+      :EndIf
+      (blob rowid)←arg
+      :If ~1 63 isint rowid
+          'rowid must be an integer, and a 128-bit decimal beyond 2*53'⎕SIGNAL 8
+      :EndIf
+      db←chkblob blob
+      r←sqlite3_blob_reopen blob rowid
+      blob_reg[blob_find blob;2]←r
+      db errdb r
+    ∇
+
+    ∇ {r}←blob_close blob;db;i;last
+      ⍝ Releases the handle. Outside a transaction this is also where a
+      ⍝ write is committed, so a failure here is first-hand news of a lost
+      ⍝ write and is signalled. sqlite3 frees the handle whatever it
+      ⍝ returns, so the row goes before the signal.
+      ⍝
+      ⍝ sqlite3 also returns, from close, the error of the handle's last
+      ⍝ read or write if that failed. The caller has had that signal
+      ⍝ already, and a cleanup close must not raise it a second time, so an
+      ⍝ rc equal to the one last recorded for the handle is returned as
+      ⍝ data, as finalize returns its repeat.
+      ⍝
+      ⍝ A handle that is not in the table has been closed already, by the
+      ⍝ caller or by close of its connection. Calling sqlite3 again would
+      ⍝ be a use after free, so nothing is called and the result says so,
+      ⍝ as data. NULL is sqlite3's documented no-op.
+      r←SQLITE_OK
+      :If blob≡0
+          :Return
+      :EndIf
+      i←blob_find blob
+      :If i<0
+          r←SQLITE_MISUSE
+          :Return
+      :EndIf
+      (db last)←blob_reg[i;1 2]
+      blob_reg←(i≠⍳≢blob_reg)⌿blob_reg
+      r←sqlite3_blob_close blob
+      :If r≠last
+          db errdb r
+      :EndIf
     ∇
 
     ∇ {r}←bind(sqlite3_stmt vals);cls;codes;col;n;val;⎕IO

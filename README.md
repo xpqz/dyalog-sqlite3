@@ -652,6 +652,82 @@ refusal. The typed functions `bind_text`, `bind_int`, `bind_int64`,
 `bind_double`, `bind_blob` and `bind_null` take an explicit 1-based
 parameter index.
 
+## Incremental BLOB I/O
+
+`column_blob` and `bind_blob` move a whole value. These read and write
+part of one in place:
+
+```apl
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE media (id INTEGER PRIMARY KEY, data BLOB)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO media VALUES (1, ?)'
+      sqlite3.bind_zeroblob sh 1 8
+      sqlite3.step sh
+101
+      sqlite3.finalize sh
+      blob←sqlite3.blob_open db 'main' 'media' 'data' 1 1
+      sqlite3.blob_bytes blob
+8
+      sqlite3.blob_write blob (1 2 3 4) 0
+      sqlite3.blob_write blob (5 6 7 8) 4
+      sqlite3.blob_read blob 3 2
+3 4 5
+      sqlite3.blob_close blob
+      sqlite3.close db
+```
+
+- `bind_zeroblob (stmt index n)` binds a BLOB of `n` zero bytes. A write
+  cannot change a value's size, so this is how a value of the right size
+  gets there first. A size above the connection's length limit binds, and
+  the statement then fails at `step` with `SQLITE_TOOBIG`.
+- `blob_open (db dbname table column rowid flags)` returns a handle on
+  one value. `flags` 0 opens it for reading, any other integer for
+  reading and writing. `dbname` is `'main'`, `'temp'` or an attached
+  name. The value must be a BLOB or TEXT; TEXT is seen as its UTF-8
+  bytes. A view, a `WITHOUT ROWID` table, and for writing an indexed
+  column, are refused.
+- `blob_bytes blob` is the size of the value.
+- `blob_read (blob count offset)` returns `count` bytes as a vector.
+- `blob_write (blob bytes offset)` overwrites in place. `bytes` is a
+  numeric vector of integers 0…255.
+- `blob_reopen (blob rowid)` moves the handle to another row of the same
+  column.
+- `blob_close blob` releases the handle.
+
+A read or write that reaches outside the value signals `SQLITE_ERROR`
+and transfers nothing. A write on a handle opened for reading signals
+`SQLITE_READONLY`. A count, offset, size, rowid or flag that is not an
+integer in range is `⎕EN` 8.
+
+Outside a transaction, a write is committed when its handle is closed.
+`blob_close` signals if that fails, for example `SQLITE_BUSY` while
+another connection holds a read lock, and the write is then lost. If the
+handle's last read or write failed, `blob_close` returns that same code
+again without signalling it a second time. The handle is released in
+every case.
+
+While a handle is live, `close` of its connection signals `SQLITE_BUSY`,
+and so does `COMMIT` if the handle was opened for writing.
+
+A handle dies when its row is changed or deleted by other means, when a
+`blob_reopen` fails, or when a transaction it wrote in is rolled back:
+`blob_read`, `blob_write` and `blob_reopen` then signal `SQLITE_ABORT`,
+and `blob_bytes` answers 0 or the old size. `close` of the connection
+releases its dead handles.
+
+The library knows which handles are open. `blob_bytes`, `blob_read`,
+`blob_write` and `blob_reopen` signal `SQLITE_MISUSE` for anything else,
+a handle already closed included. `blob_close` of such a value calls
+nothing and returns `SQLITE_MISUSE`; of 0, `SQLITE_OK`. A handle is one
+number, so a vector of handles is such a value too. A closed handle is
+recognised until sqlite3 gives its address to a new one.
+
+A rowid beyond 2*53 must be a 128-bit decimal (`⎕FR←1287`), which is how
+`last_insert_rowid` returns one. An F8 of that size reaches sqlite3
+rounded to 17 digits, as a different rowid. `blob_open` refuses it.
+`blob_reopen` cannot: a handle is itself a 128-bit decimal, so
+`blob (2*62)` is converted, and rounded, before the call.
+
 ## Reusing a statement
 
 `sqlite3.reset` rewinds a statement for another run, and bindings survive.
@@ -691,16 +767,20 @@ prints nothing, and callers who want the code assign it or prefix with
 `⊢`. They are `bind` and the `bind_*` family, `finalize`, `reset`,
 `clear_bindings`, `busy_timeout`, `extended_result_codes`,
 `busy_handler`, `delete_busy_handler`, `create_function`,
-`create_aggregate` and `delete_function`.
+`create_aggregate`, `delete_function`, `blob_write`, `blob_reopen` and
+`blob_close`.
 
 Shy does not mean unchecked. The `bind_*` family, `busy_timeout`,
-`extended_result_codes`, `busy_handler`, `delete_busy_handler` and the
-function registration calls route a non-`SQLITE_OK` code through
+`extended_result_codes`, `busy_handler`, `delete_busy_handler`,
+`blob_write`, `blob_reopen` and the function registration calls route a
+non-`SQLITE_OK` code through
 sqlite3's own error message and SIGNAL it, so their shy result is a
 confirmation rather than the error report. `finalize`, `reset` and
 `clear_bindings` really do hand theirs back unchecked, because their rc
 only repeats an error already reported about a resource sqlite3 has
-freed regardless. `bind` signals too, but for caller faults of its own
+freed regardless. `blob_close` does both: it signals a new failure and
+returns a repeated one, or `SQLITE_MISUSE` for a handle it does not
+hold. `bind` signals too, but for caller faults of its own
 (`⎕EN` 8: wrong value count, an unsupported type) rather than for a
 result code.
 
