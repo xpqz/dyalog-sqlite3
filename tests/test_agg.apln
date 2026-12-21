@@ -882,6 +882,80 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_an_apl_aggregate_is_refused_as_a_window_function;db;got
+      ⍝ A window function hands back rows while its aggregate is still
+      ⍝ accumulating, which is the one arrangement that would leave an
+      ⍝ accumulator live on a waiting statement. sqlite3 refuses it at
+      ⍝ prepare, because create_aggregate registers no xValue or xInverse.
+      db←Fixture
+      sqlite3.create_aggregate db 'aplpeek' 1 'Peek' 'Id'
+      got←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0(sqlite3.prepare_v2 ⍵)}db 'SELECT aplpeek(i) OVER () FROM t'
+      sqlite3.close db
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: aplpeek() may not be used as a window function')got
+    ∇
+
+    ∇ Test_no_accumulator_is_live_while_a_statement_waits_on_a_row;db;err;live;q;rc;sh;shapes
+      ⍝ reset and finalize are raw bindings with no relay live. An xFinal
+      ⍝ that fired inside one of them could not reach APL, and its
+      ⍝ accumulator would stay claimed for good. What keeps that from
+      ⍝ happening is sqlite3's code generator, not this library: it
+      ⍝ finishes every aggregate before it hands back the row built from
+      ⍝ it, so a statement abandoned on a row has none in flight. That is
+      ⍝ a property of the sqlite3 this was measured on, pinned here across
+      ⍝ the shapes that put an aggregate and a returned row in one
+      ⍝ statement, so that a release which changes it fails loudly.
+      ⍝
+      ⍝ Seen is the control: Peek records the live count from INSIDE each
+      ⍝ step, where it must be at least 1, or the zeros below say nothing.
+      db←Fixture ⋄ err←⍬ ⋄ sh←0
+      sqlite3.exec db 'CREATE INDEX tg ON t(g)'
+      sqlite3.exec db 'CREATE TABLE u (k INTEGER, y INTEGER)'
+      sqlite3.exec db 'INSERT INTO u VALUES (0,10),(0,20),(1,30),(2,40),(2,50)'
+      sqlite3.create_aggregate db 'aplpeek' 1 'Peek' 'Id'
+      shapes←⍬
+      shapes,←⊂'SELECT g, aplpeek(i) FROM t INDEXED BY tg GROUP BY g'
+      shapes,←⊂'SELECT g, aplpeek(i) FROM t NOT INDEXED GROUP BY g'
+      shapes,←⊂'SELECT g, aplpeek(i) FROM t GROUP BY g ORDER BY 2 DESC'
+      shapes,←⊂'SELECT g, aplpeek(i), aplpeek(DISTINCT i) FROM t GROUP BY g'
+      shapes,←⊂'SELECT g, aplpeek(i ORDER BY i DESC) FROM t GROUP BY g'
+      shapes,←⊂'SELECT g, aplpeek(i) FILTER (WHERE i>1) FROM t GROUP BY g HAVING aplpeek(i)>=0'
+      shapes,←⊂'SELECT i, (SELECT aplpeek(y) FROM u WHERE u.k=t.g) FROM t'
+      shapes,←⊂'SELECT i FROM t WHERE i > (SELECT aplpeek(y) FROM u WHERE u.k=t.g)'
+      shapes,←⊂'SELECT i, (SELECT aplpeek(y) FROM u GROUP BY k LIMIT 1 OFFSET 1) FROM t'
+      shapes,←⊂'SELECT i FROM t WHERE EXISTS (SELECT aplpeek(y) FROM u WHERE u.k=t.g GROUP BY u.k)'
+      shapes,←⊂'SELECT * FROM u, (SELECT g, aplpeek(i) a FROM t GROUP BY g) s WHERE u.k=s.g'
+      shapes,←⊂'WITH c AS NOT MATERIALIZED (SELECT g, aplpeek(i) a FROM t GROUP BY g) SELECT * FROM c, u WHERE u.k=c.g'
+      shapes,←⊂'SELECT t.g, aplpeek(u.y) FROM t JOIN u ON u.k=t.g GROUP BY t.g'
+      shapes,←⊂'SELECT g, aplpeek(i) FROM t GROUP BY g UNION ALL SELECT k, aplpeek(y) FROM u GROUP BY k ORDER BY 1'
+      shapes,←⊂'SELECT g, sum(aplpeek(i)) OVER (ORDER BY g) FROM t GROUP BY g'
+      :Trap 0
+          :For q :In shapes
+              Seen←⍬
+              sh←sqlite3.prepare_v2 db q
+              rc←sqlite3.step sh
+              live←LiveAcc ⍬
+              ⍝ Abandoned on its first row, both ways.
+              {}sqlite3.reset sh
+              live,←LiveAcc ⍬
+              rc,←sqlite3.step sh
+              live,←LiveAcc ⍬
+              {}sqlite3.finalize sh ⋄ sh←0
+              live,←LiveAcc ⍬
+              T.Eq(2⍴sqlite3.SQLITE_ROW)rc
+              T.Ok('the aggregate ran: ',q)(0<≢Seen)
+              T.Ok('an accumulator was live inside every step: ',q)(∧/1≤Seen)
+              T.Eq((0 0 0 0)q)(live q)
+          :EndFor
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      :If 0≠≢err
+          ⎕SIGNAL⊂('EN'((⊃err).EN))('EM'((⊃err).EM))('Message'((⊃err).Message))
+      :EndIf
+    ∇
+
     ∇ Test_aggregate_releases_its_accumulator_when_the_step_fails;db;live;sh
       ⍝ The abandoned-statement case. The step fails on row
       ⍝ two, so the statement never reaches the aggregate's value — and
