@@ -162,6 +162,26 @@
       T.Ok 'reported as an interrupt' (∨/'SQLITE_INTERRUPT'⍷msg)
     ∇
 
+    ∇ Test_noshim_blob_io_round_trip;b;db;sh
+      ⍝ All seven declarations, none of which needs the shim. Named to sort
+      ⍝ BEFORE Test_noshim_switch_to_shim_enables_a_udf, for the reason
+      ⍝ given in the test below.
+      db←Fixture
+      sqlite3.exec db 'CREATE TABLE z (id INTEGER PRIMARY KEY, b BLOB)'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO z VALUES (1, ?), (2, x''0A0B'')'
+      {}sqlite3.bind_zeroblob sh 1 4
+      T.Eq sqlite3.SQLITE_DONE (sqlite3.step sh)
+      {}sqlite3.finalize sh
+      b←sqlite3.blob_open db 'main' 'z' 'b' 1 1
+      T.Eq 4 (sqlite3.blob_bytes b)
+      {}sqlite3.blob_write b (5 6) 1
+      T.Eq(0 5 6 0)(sqlite3.blob_read b 4 0)
+      {}sqlite3.blob_reopen b 2
+      T.Eq(10 11)(sqlite3.blob_read b 2 0)
+      T.Eq sqlite3.SQLITE_OK (sqlite3.blob_close b)
+      sqlite3.close db
+    ∇
+
     ∇ Test_noshim_metadata_of_a_column;db
       ⍝ Both forms, because they are two declarations: a named database and
       ⍝ the empty name that searches them all.

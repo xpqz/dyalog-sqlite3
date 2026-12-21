@@ -1,0 +1,659 @@
+:Namespace test_blobio
+⍝ Incremental BLOB I/O: read and write part of a stored value in place.
+⍝
+⍝ blob_open (db dbname table column rowid flags) answers a handle on ONE
+⍝ value, flags 0 for reading and nonzero for writing. blob_read
+⍝ (blob n offset) and blob_write (blob bytes offset) move bytes,
+⍝ blob_bytes is the value's size, blob_reopen (blob rowid) moves the handle
+⍝ to another row of the same column, and blob_close releases it. A write
+⍝ cannot change a value's size, so bind_zeroblob (stmt index n) is how a
+⍝ value of the right size gets there first.
+⍝
+⍝ sqlite3 reports a read, write or reopen fault on the CONNECTION, and a
+⍝ blob handle does not lead back to one, so those faults carry the result
+⍝ symbol alone. blob_open has the connection and carries the reason too.
+⍝
+⍝ Every refusal is checked by message as well as by ⎕EN: a DOMAIN ERROR out
+⍝ of ⎕NA marshalling is ⎕EN 11 too.
+⍝
+⍝ The no-shim half lives in test_noshim.apln. sqlite3 and T are injected by
+⍝ T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Live←⍬
+    RW←1
+    RO←0
+
+    ⍝ (⎕EN message) of applying the operand, or (0 '') when it signals
+    ⍝ nothing. One dfn, so the guard covers the call.
+    Err←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣⍺⍺ ⍵}
+
+    ∇ spec Faults got;en;frag
+      (en frag)←spec
+      T.Eq en(⊃got)
+      T.Ok('message carries ',frag)(∨/frag⍷⊃⌽got)
+    ∇
+
+    ∇ r←DecNear n;⎕FR
+      ⍝ A 128-bit decimal that differs from n below F8's precision.
+      ⎕FR←1287
+      r←n+1E¯30
+    ∇
+
+    ∇ spec Exactly got;en;sym
+      ⍝ For the calls that have no connection to ask: the symbol and
+      ⍝ nothing after it.
+      (en sym)←spec
+      T.Eq(en('Sqlite3 error: ',sym))got
+    ∇
+
+    ∇ Rethrow err
+      :If 0≠≢err
+          ⎕SIGNAL⊂('EN'((⊃err).EN))('EM'((⊃err).EM))('Message'((⊃err).Message))
+      :EndIf
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB, x TEXT, k INT UNIQUE)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1, zeroblob(10), ''hello'', 7)'
+      sqlite3.exec db 'INSERT INTO t VALUES (2, x''0102030405'', ''abc'', 8)'
+      sqlite3.exec db 'INSERT INTO t VALUES (3, NULL, NULL, 9)'
+      sqlite3.exec db 'INSERT INTO t VALUES (4, x'''', ''z'', 10)'
+      sqlite3.exec db 'INSERT INTO t VALUES (1099511627776, x''AABB'', ''big'', 11)'
+      sqlite3.exec db 'INSERT INTO t VALUES (-5, x''C0C1'', ''neg'', 12)'
+      sqlite3.exec db 'CREATE TABLE w (a TEXT PRIMARY KEY, b BLOB) WITHOUT ROWID'
+      sqlite3.exec db 'INSERT INTO w VALUES (''k'', x''00'')'
+      sqlite3.exec db 'CREATE VIEW v AS SELECT id, b FROM t'
+      sqlite3.exec db 'ATTACH '':memory:'' AS aux'
+      sqlite3.exec db 'CREATE TABLE aux.t (id INTEGER PRIMARY KEY, b BLOB)'
+      sqlite3.exec db 'INSERT INTO aux.t VALUES (2, x''F0F1F2'')'
+    ∇
+
+    ∇ b←Open args
+      b←sqlite3.blob_open args
+      Live,←b
+    ∇
+
+    ⍝ Err for blob_open. A handle it should not have been given still goes
+    ⍝ into Live, so the report is the failed assertion and not Done's
+    ⍝ SQLITE_BUSY.
+    OpenErr←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣Open ⍵}
+
+    ∇ Shut b
+      {}sqlite3.blob_close b
+      Live~←b
+    ∇
+
+    ∇ Done db;b
+      ⍝ A test that fails partway leaves a handle open, and close then
+      ⍝ answers SQLITE_BUSY, which would replace the real failure in the
+      ⍝ report. :For, not ¨, because Live is usually empty.
+      :For b :In Live
+          {}sqlite3.blob_close b
+      :EndFor
+      Live←⍬
+      sqlite3.close db
+    ∇
+
+    ∇ r←Stored(db id);rc;sh
+      ⍝ The value as SQL sees it, which is what a write has to change.
+      sh←sqlite3.prepare_v2 db 'SELECT b FROM t WHERE id=?'
+      {}sqlite3.bind_int64 sh 1 id
+      rc←sqlite3.step sh
+      r←sqlite3.column_blob sh 0
+      {}sqlite3.finalize sh
+      T.Eq sqlite3.SQLITE_ROW rc
+    ∇
+
+    ⍝ ─── bind_zeroblob ────────────────────────────────────────────────────────
+
+    ∇ Test_bind_zeroblob_stores_n_zero_bytes;db;err;sh
+      db←Fixture ⋄ err←⍬ ⋄ sh←0
+      :Trap 0
+          sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (50, ?, ?, 50)'
+          T.Eq sqlite3.SQLITE_OK(sqlite3.bind_zeroblob sh 1 300)
+          {}sqlite3.bind_zeroblob sh 2 0
+          T.Eq sqlite3.SQLITE_DONE(sqlite3.step sh)
+          {}sqlite3.finalize sh ⋄ sh←0
+          T.Eq(300⍴0)(Stored db 50)
+          sh←sqlite3.prepare_v2 db 'SELECT typeof(b), length(b), typeof(x), length(x) FROM t WHERE id=50'
+          T.Eq(1 4⍴'blob' 300 'blob' 0)(sqlite3.table sh)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      {}sqlite3.finalize sh
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_bind_zeroblob_refuses_a_bad_index_or_size;db;err;sh
+      ⍝ sqlite3 takes a negative size as zero and answers a bad index with
+      ⍝ a quiet SQLITE_RANGE. Both are caller faults here, as for every
+      ⍝ other bind.
+      db←Fixture ⋄ err←⍬ ⋄ sh←0
+      :Trap 0
+          sh←sqlite3.prepare_v2 db 'SELECT ?'
+          8 'parameter index'Faults sqlite3.bind_zeroblob Err sh 0 5
+          8 'parameter index'Faults sqlite3.bind_zeroblob Err sh 2 5
+          8 'size'Faults sqlite3.bind_zeroblob Err sh 1 ¯1
+          8 'size'Faults sqlite3.bind_zeroblob Err sh 1 2.5
+          8 'size'Faults sqlite3.bind_zeroblob Err sh 1(3 4)
+          8 'size'Faults sqlite3.bind_zeroblob Err sh 1 'x'
+          8 'size'Faults sqlite3.bind_zeroblob Err sh 1(2*31)
+          8 'size'Faults sqlite3.bind_zeroblob Err sh 1(1+1E¯15)
+          8 'size'Faults sqlite3.bind_zeroblob Err sh 1(DecNear 1)
+          ⍝ Nothing above bound anything: the parameter is still NULL.
+          T.Eq sqlite3.SQLITE_ROW(sqlite3.step sh)
+          T.Eq sqlite3.SQLITE_NULL(sqlite3.column_type sh 0)
+          ⍝ sqlite3's own refusal, with the connection's reason: a
+          ⍝ statement that has been stepped and not reset cannot be bound.
+          11 'SQLITE_MISUSE'Faults sqlite3.bind_zeroblob Err sh 1 5
+          11 'API misuse'Faults sqlite3.bind_zeroblob Err sh 1 5
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      {}sqlite3.finalize sh
+      Done db
+      Rethrow err
+    ∇
+
+    ⍝ ─── reading ──────────────────────────────────────────────────────────────
+
+    ∇ Test_blob_bytes_is_the_size_of_the_value;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq 10(sqlite3.blob_bytes Open db 'main' 't' 'b' 1 RO)
+          T.Eq 5(sqlite3.blob_bytes Open db 'main' 't' 'b' 2 RO)
+          T.Eq 0(sqlite3.blob_bytes Open db 'main' 't' 'b' 4 RO)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_read_returns_the_bytes_asked_for;b;db;err
+      ⍝ Three different slices of five distinct bytes, so neither the count
+      ⍝ nor the offset can be ignored or swapped unnoticed.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RO
+          T.Eq(1 2 3 4 5)(sqlite3.blob_read b 5 0)
+          T.Eq(2 3)(sqlite3.blob_read b 2 1)
+          T.Eq(4 5)(sqlite3.blob_read b 2 3)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_read_of_one_or_no_bytes_is_a_vector;b;db;err
+      ⍝ ⎕NA collapses a one-element output to a scalar. T.Eq compares with
+      ⍝ ≡, so the shapes are part of the assertion.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RO
+          T.Eq(,4)(sqlite3.blob_read b 1 3)
+          T.Eq(,0)(⍴sqlite3.blob_read b 0 0)
+          T.Eq(,0)(⍴sqlite3.blob_read b 0 5)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_read_outside_the_value_signals;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RO
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_read Err b 5 1
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_read Err b 1 5
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_read Err b 0 6
+          ⍝ The handle is still good after a refused read.
+          T.Eq(1 2 3 4 5)(sqlite3.blob_read b 5 0)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_read_refuses_bad_arguments;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RO
+          8 'blob_read takes'Faults sqlite3.blob_read Err b 5
+          8 'blob_read takes'Faults sqlite3.blob_read Err b 5 0 0
+          8 'count'Faults sqlite3.blob_read Err b ¯1 0
+          8 'count'Faults sqlite3.blob_read Err b 1.5 0
+          ⍝ Within the default comparison tolerance of 1, F8 and DECF.
+          8 'count'Faults sqlite3.blob_read Err b(1+1E¯15)0
+          8 'count'Faults sqlite3.blob_read Err b(DecNear 1)0
+          8 'offset'Faults sqlite3.blob_read Err b 1(1+1E¯15)
+          8 'count'Faults sqlite3.blob_read Err b(1 2)0
+          8 'count'Faults sqlite3.blob_read Err b 'a' 0
+          8 'offset'Faults sqlite3.blob_read Err b 1 ¯1
+          8 'offset'Faults sqlite3.blob_read Err b 1 0.5
+          8 'offset'Faults sqlite3.blob_read Err b 1(0 1)
+          8 'count'Faults sqlite3.blob_read Err b(2*31)0
+          8 'offset'Faults sqlite3.blob_read Err b 1(2*31)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_open_reads_text_as_its_utf8_bytes;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db 'UPDATE t SET x=''né'' WHERE id=2'
+          b←Open db 'main' 't' 'x' 2 RO
+          T.Eq 3(sqlite3.blob_bytes b)
+          T.Eq(110 195 169)(sqlite3.blob_read b 3 0)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_open_takes_a_64_bit_rowid;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b'(2*40)RO
+          T.Eq(170 187)(sqlite3.blob_read b 2 0)
+          {}sqlite3.blob_reopen b 2
+          {}sqlite3.blob_reopen b(2*40)
+          T.Eq(170 187)(sqlite3.blob_read b 2 0)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_a_negative_rowid_is_a_rowid;b;db;err
+      ⍝ There is no row 5, so a sign lost on the way shows.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' ¯5 RO
+          T.Eq(192 193)(sqlite3.blob_read b 2 0)
+          {}sqlite3.blob_reopen b 2
+          {}sqlite3.blob_reopen b ¯5
+          T.Eq(192 193)(sqlite3.blob_read b 2 0)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_open_honours_the_database_name;db;err
+      ⍝ main.t and aux.t both have a row 2, with different values.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          T.Eq(240 241 242)(sqlite3.blob_read(Open db 'aux' 't' 'b' 2 RO)3 0)
+          T.Eq(1 2 3)(sqlite3.blob_read(Open db 'main' 't' 'b' 2 RO)3 0)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ⍝ ─── writing ──────────────────────────────────────────────────────────────
+
+    ∇ Test_blob_write_changes_the_stored_value_in_place;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RW
+          T.Eq sqlite3.SQLITE_OK(sqlite3.blob_write b(9 8)1)
+          {}sqlite3.blob_write b(,7)4
+          {}sqlite3.blob_write b ⍬ 0
+          T.Eq(1 9 8 4 7)(sqlite3.blob_read b 5 0)
+          ⍝ A Boolean vector is bytes too.
+          {}sqlite3.blob_write b(1 0 1)1
+          T.Eq(1 1 0 1 7)(sqlite3.blob_read b 5 0)
+          {}sqlite3.blob_write b(9 8 4)1
+          Shut b
+          T.Eq(1 9 8 4 7)(Stored db 2)
+          ⍝ No other row was touched.
+          T.Eq(10⍴0)(Stored db 1)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_write_cannot_grow_the_value;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RW
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_write Err b(9 9)4
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_write Err b(,9)5
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_write Err b(6⍴9)0
+          Shut b
+          T.Eq(1 2 3 4 5)(Stored db 2)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_write_needs_a_handle_opened_for_writing;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RO
+          11 'SQLITE_READONLY'Exactly sqlite3.blob_write Err b(,9)0
+          ⍝ Measured: the refused write leaves the handle readable.
+          T.Eq(1 2 3 4 5)(sqlite3.blob_read b 5 0)
+          Shut b
+          T.Eq(1 2 3 4 5)(Stored db 2)
+          ⍝ Any nonzero flag opens for writing, as in C.
+          b←Open db 'main' 't' 'b' 2 5
+          {}sqlite3.blob_write b(,9)0
+          Shut b
+          T.Eq(9 2 3 4 5)(Stored db 2)
+          b←Open db 'main' 't' 'b' 2 ¯1
+          {}sqlite3.blob_write b(,8)0
+          Shut b
+          T.Eq(8 2 3 4 5)(Stored db 2)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_write_refuses_bad_arguments;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RW
+          8 'blob_write takes'Faults sqlite3.blob_write Err b(1 2)
+          8 'blob_write takes'Faults sqlite3.blob_write Err b(1 2)0 0
+          8 'numeric vector'Faults sqlite3.blob_write Err b 7 0
+          8 'numeric vector'Faults sqlite3.blob_write Err b 'ab' 0
+          8 'numeric vector'Faults sqlite3.blob_write Err b(1 2⍴7)0
+          8 '0…255'Faults sqlite3.blob_write Err b(1 256)0
+          8 '0…255'Faults sqlite3.blob_write Err b(1 ¯1)0
+          8 '0…255'Faults sqlite3.blob_write Err b(1 2.5)0
+          8 'offset'Faults sqlite3.blob_write Err b(1 2)¯1
+          8 'offset'Faults sqlite3.blob_write Err b(1 2)0.5
+          8 'offset'Faults sqlite3.blob_write Err b(1 2)(0 1)
+          8 'offset'Faults sqlite3.blob_write Err b(1 2)(1+1E¯15)
+          8 'offset'Faults sqlite3.blob_write Err b(1 2)(DecNear 1)
+          8 'offset'Faults sqlite3.blob_write Err b(1 2)(2*31)
+          Shut b
+          T.Eq(1 2 3 4 5)(Stored db 2)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_a_value_streams_in_and_out_in_chunks;b;data;db;err;got;i;n;sh
+      ⍝ The use the API exists for: a placeholder of the right size, filled
+      ⍝ a piece at a time and read back in pieces of a different size, so
+      ⍝ no chunk boundary of the write lines up with one of the read.
+      db←Fixture ⋄ err←⍬ ⋄ sh←0
+      :Trap 0
+          n←1000
+          data←256|7×⍳n
+          sh←sqlite3.prepare_v2 db 'INSERT INTO t VALUES (60, ?, NULL, 60)'
+          {}sqlite3.bind_zeroblob sh 1 n
+          T.Eq sqlite3.SQLITE_DONE(sqlite3.step sh)
+          {}sqlite3.finalize sh ⋄ sh←0
+          b←Open db 'main' 't' 'b' 60 RW
+          T.Eq n(sqlite3.blob_bytes b)
+          :For i :In 64×⍳⌈n÷64
+              {}sqlite3.blob_write b(data[i+⍳64⌊n-i])i
+          :EndFor
+          got←⍬
+          :For i :In 97×⍳⌈n÷97
+              got,←sqlite3.blob_read b(97⌊n-i)i
+          :EndFor
+          T.Eq data got
+          Shut b
+          T.Eq data(Stored db 60)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      {}sqlite3.finalize sh
+      Done db
+      Rethrow err
+    ∇
+
+    ⍝ ─── reopen ───────────────────────────────────────────────────────────────
+
+    ∇ Test_blob_reopen_moves_the_handle_to_another_row;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RW
+          T.Eq sqlite3.SQLITE_OK(sqlite3.blob_reopen b 1)
+          T.Eq 10(sqlite3.blob_bytes b)
+          {}sqlite3.blob_write b(6 6)8
+          T.Eq(0 6 6)(sqlite3.blob_read b 3 7)
+          {}sqlite3.blob_reopen b 4
+          T.Eq 0(sqlite3.blob_bytes b)
+          Shut b
+          T.Eq(0 0 0 0 0 0 0 0 6 6)(Stored db 1)
+          T.Eq(1 2 3 4 5)(Stored db 2)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_a_failed_blob_reopen_leaves_a_dead_handle;b;db;err;rc
+      ⍝ sqlite3's rule: after a failed reopen every call on the handle
+      ⍝ answers SQLITE_ABORT, a reopen onto a good row included, and the
+      ⍝ handle still has to be closed.
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RW
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_reopen Err b 99
+          11 'SQLITE_ABORT'Exactly sqlite3.blob_read Err b 1 0
+          11 'SQLITE_ABORT'Exactly sqlite3.blob_write Err b(,9)0
+          ⍝ Even a write of nothing is sqlite3's to refuse.
+          11 'SQLITE_ABORT'Exactly sqlite3.blob_write Err b ⍬ 0
+          11 'SQLITE_ABORT'Exactly sqlite3.blob_reopen Err b 2
+          rc←sqlite3.blob_close b
+          Live~←b
+          T.Eq sqlite3.SQLITE_OK rc
+          b←Open db 'main' 't' 'b' 2 RW
+          11 'SQLITE_ERROR'Exactly sqlite3.blob_reopen Err b 3
+          Shut b
+          T.Eq(1 2 3 4 5)(Stored db 2)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_reopen_refuses_bad_arguments;b;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RO
+          8 'blob_reopen takes'Faults sqlite3.blob_reopen Err b 1 1
+          8 'blob_reopen takes'Faults sqlite3.blob_reopen Err,b
+          8 'rowid'Faults sqlite3.blob_reopen Err b 1.5
+          8 'rowid'Faults sqlite3.blob_reopen Err b 'a'
+          8 'rowid'Faults sqlite3.blob_reopen Err b(1 2)
+          8 'rowid'Faults sqlite3.blob_reopen Err b(2*63)
+          8 'rowid'Faults sqlite3.blob_reopen Err b(-2*64)
+          8 'rowid'Faults sqlite3.blob_reopen Err b(1+1E¯15)
+          8 'rowid'Faults sqlite3.blob_reopen Err b(DecNear 1)
+          ⍝ None of those reached sqlite3, where a failure kills the handle.
+          T.Eq(1 2 3 4 5)(sqlite3.blob_read b 5 0)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ⍝ ─── lifetime ─────────────────────────────────────────────────────────────
+
+    ∇ Test_changing_the_row_expires_the_handle;b;db;err;rc
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          b←Open db 'main' 't' 'b' 2 RO
+          sqlite3.exec db 'UPDATE t SET x=''other'' WHERE id=1'
+          T.Eq(1 2 3 4 5)(sqlite3.blob_read b 5 0)
+          sqlite3.exec db 'UPDATE t SET x=''mine'' WHERE id=2'
+          11 'SQLITE_ABORT'Exactly sqlite3.blob_read Err b 5 0
+          rc←sqlite3.blob_close b
+          Live~←b
+          T.Eq sqlite3.SQLITE_OK rc
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ r←TryClose db
+      ⍝ close has no result, so it cannot be called from a guarded dfn.
+      r←0 ''
+      :Trap 0
+          sqlite3.close db
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ Test_an_open_blob_keeps_its_connection_busy_until_closed;b;db;err;got;rc
+      db←Fixture ⋄ err←⍬
+      b←Open db 'main' 't' 'b' 2 RO
+      got←TryClose db
+      :If 0=⊃got
+          ⍝ The connection is gone and the handle with it: nothing here
+          ⍝ may be touched again, Done included.
+          Live←⍬
+          'close succeeded with a blob handle open'⎕SIGNAL 8
+      :EndIf
+      :Trap 0
+          11 'SQLITE_BUSY'Faults got
+          ⍝ The refused close left both usable.
+          T.Eq(1 2 3 4 5)(sqlite3.blob_read b 5 0)
+          rc←sqlite3.blob_close b
+          Live~←b
+          T.Eq sqlite3.SQLITE_OK rc
+          ⍝ blob_close is what released it: the close below would signal
+          ⍝ otherwise, and is deliberately outside the trap.
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Rethrow err
+      Done db
+    ∇
+
+    ∇ Test_a_write_handle_holds_its_transaction_open;b;db;err;got
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          sqlite3.exec db 'BEGIN'
+          b←Open db 'main' 't' 'b' 2 RW
+          {}sqlite3.blob_write b(,9)0
+          got←TryExec db 'COMMIT'
+          11 'SQLITE_BUSY'Faults got
+          Shut b
+          T.Eq(0 '')(TryExec db 'COMMIT')
+          T.Eq(9 2 3 4 5)(Stored db 2)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ r←TryExec(db sql)
+      r←0 ''
+      :Trap 0
+          sqlite3.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ⍝ ─── blob_open refusals ───────────────────────────────────────────────────
+
+    ∇ Test_blob_open_names_what_it_cannot_open;db;err
+      db←Fixture ⋄ err←⍬
+      :Trap 0
+          11 'no such rowid: 99'Faults OpenErr db 'main' 't' 'b' 99 RO
+          11 'SQLITE_ERROR'Faults OpenErr db 'main' 't' 'b' 99 RO
+          11 'type null'Faults OpenErr db 'main' 't' 'b' 3 RO
+          11 'type integer'Faults OpenErr db 'main' 't' 'k' 2 RO
+          11 'no such table: main.zz'Faults OpenErr db 'main' 'zz' 'b' 2 RO
+          11 'no such column'Faults OpenErr db 'main' 't' 'zz' 2 RO
+          11 'no such table: nodb.t'Faults OpenErr db 'nodb' 't' 'b' 2 RO
+          11 'without rowid'Faults OpenErr db 'main' 'w' 'b' 1 RO
+          11 'view'Faults OpenErr db 'main' 'v' 'b' 2 RO
+          11 'indexed column'Faults OpenErr db 'main' 't' 'k' 2 RW
+          ⍝ Not one of them left a handle behind: Done's close would be
+          ⍝ SQLITE_BUSY.
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_blob_open_refuses_bad_arguments;db;err;nul
+      db←Fixture ⋄ err←⍬ ⋄ nul←'a',(⎕UCS 0),'b'
+      :Trap 0
+          8 'blob_open takes'Faults OpenErr db 'main' 't' 'b' 2
+          8 'blob_open takes'Faults OpenErr db 'main' 't' 'b' 2 RO 0
+          8 'blob_open takes'Faults OpenErr 'abcdef'
+          8 'database name'Faults OpenErr db 5 't' 'b' 2 RO
+          8 'table name'Faults OpenErr db 'main' 5 'b' 2 RO
+          8 'table name'Faults OpenErr db 'main'(1 1⍴'t')'b' 2 RO
+          8 'column name'Faults OpenErr db 'main' 't' 5 2 RO
+          8 'database name'Faults OpenErr db nul 't' 'b' 2 RO
+          8 'table name'Faults OpenErr db 'main' nul 'b' 2 RO
+          8 'column name'Faults OpenErr db 'main' 't' nul 2 RO
+          8 'rowid'Faults OpenErr db 'main' 't' 'b' 2.5 RO
+          8 'rowid'Faults OpenErr db 'main' 't' 'b' 'x' RO
+          8 'rowid'Faults OpenErr db 'main' 't' 'b'(1 2)RO
+          8 'flags'Faults OpenErr db 'main' 't' 'b' 2 'x'
+          8 'flags'Faults OpenErr db 'main' 't' 'b' 2(0 1)
+          8 'flags'Faults OpenErr db 'main' 't' 'b' 2 0.5
+          8 'rowid'Faults OpenErr db 'main' 't' 'b'(2*63)RO
+          8 'rowid'Faults OpenErr db 'main' 't' 'b'(-2*64)RO
+          8 'rowid'Faults OpenErr db 'main' 't' 'b'(2+1E¯15)RO
+          8 'rowid'Faults OpenErr db 'main' 't' 'b'(DecNear 2)RO
+          8 'flags'Faults OpenErr db 'main' 't' 'b' 2(2*31)
+          8 'flags'Faults OpenErr db 'main' 't' 'b' 2(¯1-2*31)
+          8 'flags'Faults OpenErr db 'main' 't' 'b' 2(1E¯15)
+          8 'flags'Faults OpenErr db 'main' 't' 'b' 2(DecNear 0)
+      :Else
+          err←,⊂⎕DMX
+      :EndTrap
+      Done db
+      Rethrow err
+    ∇
+
+    ∇ Test_a_null_handle_is_misuse_everywhere_but_close
+      ⍝ sqlite3 answers these itself only when built with API armor, and
+      ⍝ blob_bytes not even then: it reports a size of 0.
+      T.Eq 1(sqlite3.compileoption_used'ENABLE_API_ARMOR')
+      11 'SQLITE_MISUSE'Faults sqlite3.blob_open Err 0 'main' 't' 'b' 2 RO
+      11 'SQLITE_MISUSE'Exactly sqlite3.blob_bytes Err 0
+      11 'SQLITE_MISUSE'Exactly sqlite3.blob_read Err 0 1 0
+      11 'SQLITE_MISUSE'Exactly sqlite3.blob_write Err 0(,1)0
+      11 'SQLITE_MISUSE'Exactly sqlite3.blob_reopen Err 0 1
+      ⍝ Closing NULL is a documented no-op, as for finalize.
+      T.Eq sqlite3.SQLITE_OK(sqlite3.blob_close 0)
+    ∇
+
+:EndNamespace
