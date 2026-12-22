@@ -1,0 +1,453 @@
+:Namespace test_backup
+⍝ Online backup: backup_init, backup_step, backup_remaining,
+⍝ backup_pagecount, backup_finish.
+⍝
+⍝ sqlite3 protects the source of an unfinished backup (its close is BUSY)
+⍝ and not the destination, whose close it would carry out, leaving the
+⍝ backup pointing into freed memory. The library remembers each handle with
+⍝ its two connections: that is how the destination's close is refused, and
+⍝ how a handle the library does not hold is refused as SQLITE_MISUSE and
+⍝ never dereferenced.
+⍝
+⍝ A failing backup_step leaves no message on either connection, so its code
+⍝ stands alone. Every refusal is checked by message as well as by ⎕EN.
+⍝
+⍝ The no-shim half lives in test_noshim.apln. sqlite3 and T are injected by
+⍝ T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Rows←2000
+
+    ⍝ (⎕EN message) of applying the operand, or (0 '') when it signals
+    ⍝ nothing. One dfn, so the guard covers the call.
+    Err←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣⍺⍺ ⍵}
+
+    ∇ spec Exactly got;en;sym
+      (en sym)←spec
+      T.Eq(en('Sqlite3 error: ',sym))got
+    ∇
+
+    ∇ spec Says got;en;text
+      (en text)←spec
+      T.Eq(en text)got
+    ∇
+
+    ∇ r←TmpPath dummy;dir
+      dir←2 ⎕NQ'.' 'GetEnvironment' 'TMPDIR'
+      :If 0=≢dir
+          dir←'/tmp/'
+      :EndIf
+      :If '/'≠⊃⌽dir
+          dir,←'/'
+      :EndIf
+      r←dir,'dyalog-sqlite3-backup-',(⍕?1000000),'.db'
+    ∇
+
+    ∇ Discard path;sfx
+      :For sfx :In ''('-journal')('-wal')('-shm')
+          {}⎕NDELETE⍠1⊢path,sfx
+      :EndFor
+    ∇
+
+    ∇ db←Source path;sql
+      ⍝ Enough rows that the database runs to a couple of hundred pages,
+      ⍝ so a step of a few pages leaves most of it to do.
+      db←sqlite3.open path
+      sqlite3.exec db'CREATE TABLE t (a, b)'
+      sql←'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<',(⍕Rows),') INSERT INTO t SELECT i, hex(randomblob(200)) FROM c'
+      sqlite3.exec db sql
+    ∇
+
+    ∇ r←Count db;sh
+      ⍝ Rows of t, or the fault as (⎕EN message).
+      :Trap 0
+          sh←sqlite3.prepare_v2 db'SELECT count(*) FROM t'
+          r←⊃⊃sqlite3.table sh
+          {}sqlite3.finalize sh
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←TryClose db
+      r←0 ''
+      :Trap 0
+          sqlite3.close db
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←TryExec(db sql)
+      r←0 ''
+      :Trap 0
+          sqlite3.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ Shut dbs;db
+      :For db :In dbs
+          {}TryClose db
+      :EndFor
+    ∇
+
+    ⍝ ─── the copy ─────────────────────────────────────────────────────────────
+
+    ∇ Test_backup_copies_a_database_in_one_step;b;before;dst;got;src
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      before←Count dst
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_finish b
+      got,←Count dst
+      Shut src dst
+      ⍝ The control: the destination had no such table.
+      T.Eq 11(⊃before)
+      T.Eq(sqlite3.SQLITE_DONE sqlite3.SQLITE_OK Rows)got
+    ∇
+
+    ∇ Test_backup_steps_a_few_pages_at_a_time;b;dst;first;last;rc;src;start;steps
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      start←sqlite3.backup_remaining b
+      start,←sqlite3.backup_pagecount b
+      rc←sqlite3.backup_step b 5
+      first←rc,sqlite3.backup_remaining b
+      first,←sqlite3.backup_pagecount b
+      steps←1
+      :While rc=sqlite3.SQLITE_OK
+          rc←sqlite3.backup_step b 50
+          steps+←1
+      :EndWhile
+      last←rc,sqlite3.backup_remaining b
+      last,←sqlite3.backup_finish b
+      last,←Count dst
+      Shut src dst
+      ⍝ Neither count is known before the first step.
+      T.Eq(0 0)start
+      T.Eq sqlite3.SQLITE_OK(⊃first)
+      T.Ok 'the database is many pages'(100<2⊃first)
+      T.Eq 5(-/⌽1↓first)
+      T.Ok 'it took several steps'(3<steps)
+      T.Eq(sqlite3.SQLITE_DONE 0 sqlite3.SQLITE_OK Rows)last
+    ∇
+
+    ∇ Test_backup_step_after_done_is_done_again;b;dst;got;src
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_step b 1
+      got,←sqlite3.backup_finish b
+      Shut src dst
+      T.Eq(sqlite3.(SQLITE_DONE SQLITE_DONE SQLITE_DONE SQLITE_OK))got
+    ∇
+
+    ∇ Test_backup_picks_up_a_write_to_the_source;b;dst;got;part;src
+      ⍝ Written through the source connection itself, which sqlite3 allows
+      ⍝ mid-backup: the copy starts over and the new row is in it.
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      part←sqlite3.backup_step b 5
+      sqlite3.exec src'INSERT INTO t VALUES (0, 0)'
+      got←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_finish b
+      got,←Count dst
+      Shut src dst
+      T.Eq sqlite3.SQLITE_OK part
+      T.Eq(sqlite3.SQLITE_DONE sqlite3.SQLITE_OK,Rows+1)got
+    ∇
+
+    ∇ Test_backup_abandoned_part_way_leaves_the_destination_as_it_was;b;dst;got;src
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      sqlite3.exec dst'CREATE TABLE keep (a)'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b 5
+      got,←sqlite3.backup_finish b
+      got,←⊃Count dst
+      got,←⊃TryExec dst'INSERT INTO keep VALUES (1)'
+      Shut src dst
+      T.Eq(sqlite3.SQLITE_OK sqlite3.SQLITE_OK 11 0)got
+    ∇
+
+    ∇ Test_backup_into_a_file_persists;b;dst;got;path;src
+      path←TmpPath ⍬ ⋄ Discard path
+      src←Source':memory:' ⋄ dst←sqlite3.open path
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_finish b
+      Shut src dst
+      dst←sqlite3.open path
+      got,←Count dst
+      Shut,dst
+      Discard path
+      T.Eq(sqlite3.SQLITE_DONE sqlite3.SQLITE_OK Rows)got
+    ∇
+
+    ⍝ ─── backup_init refusals ─────────────────────────────────────────────────
+
+    ∇ Test_backup_init_reports_sqlite3s_reason;dst;got;src
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      got←⊂sqlite3.backup_init Err src'main'src'main'
+      got,←⊂sqlite3.backup_init Err dst'main'src'nosuch'
+      got,←⊂sqlite3.backup_init Err dst'nosuch'src'main'
+      sqlite3.exec dst'CREATE TABLE z (a)'
+      sqlite3.exec dst'BEGIN IMMEDIATE'
+      got,←⊂sqlite3.backup_init Err dst'main'src'main'
+      sqlite3.exec dst'ROLLBACK'
+      {}sqlite3.extended_result_codes dst 1
+      got,←⊂sqlite3.backup_init Err dst'main'src'nosuch'
+      Shut src dst
+      11 'SQLITE_ERROR: source and destination must be distinct'Exactly 0⊃got
+      11 'SQLITE_ERROR: unknown database nosuch'Exactly 1⊃got
+      11 'SQLITE_ERROR: unknown database nosuch'Exactly 2⊃got
+      11 'SQLITE_ERROR: destination database is in use'Exactly 3⊃got
+      11 'SQLITE_ERROR: unknown database nosuch'Exactly 4⊃got
+    ∇
+
+    ∇ Test_a_refused_backup_init_leaves_nothing_behind;dst;got;src
+      ⍝ Nothing was opened, so nothing holds either connection.
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      got←⊃sqlite3.backup_init Err dst'main'src'nosuch'
+      got,←⊃TryClose dst
+      got,←⊃TryClose src
+      T.Eq(11 0 0)got
+    ∇
+
+    ∇ Test_backup_init_refuses_bad_arguments;dst;got;src
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      got←⊂sqlite3.backup_init Err dst'main'src
+      got,←⊂sqlite3.backup_init Err'main'
+      got,←⊂sqlite3.backup_init Err dst 5 src'main'
+      got,←⊂sqlite3.backup_init Err dst'main'src 5
+      got,←⊂sqlite3.backup_init Err dst('ma',(⎕UCS 0),'in')src'main'
+      got,←⊂sqlite3.backup_init Err dst'main'src('ma',(⎕UCS 0),'in')
+      got,←⊂sqlite3.backup_init Err(,dst)'main'src'main'
+      got,←⊂sqlite3.backup_init Err dst'main'(,src)'main'
+      got,←⊂sqlite3.backup_init Err dst'main' 'src' 'main'
+      got,←⊂sqlite3.backup_init Err'd' 'main'src'main'
+      got,←⊂sqlite3.backup_init Err 4 1⍴dst'main'src'main'
+      got,←⊂sqlite3.backup_init Err 0'main'src'main'
+      got,←⊂sqlite3.backup_init Err dst'main' 0'main'
+      Shut src dst
+      8 'backup_init takes (dest destname source sourcename)'Says 0⊃got
+      8 'backup_init takes (dest destname source sourcename)'Says 1⊃got
+      8 'database name must be a character vector'Says 2⊃got
+      8 'database name must be a character vector'Says 3⊃got
+      T.Eq 8(⊃4⊃got)
+      T.Eq 8(⊃5⊃got)
+      8 'backup_init: dest and source must be connection handles'Says 6⊃got
+      8 'backup_init: dest and source must be connection handles'Says 7⊃got
+      8 'backup_init: dest and source must be connection handles'Says 8⊃got
+      8 'backup_init: dest and source must be connection handles'Says 9⊃got
+      8 'backup_init takes (dest destname source sourcename)'Says 10⊃got
+      11 'SQLITE_MISUSE'Exactly 11⊃got
+      11 'SQLITE_MISUSE'Exactly 12⊃got
+    ∇
+
+    ⍝ ─── handles the library does not hold ────────────────────────────────────
+
+    ∇ Test_a_backup_handle_the_library_does_not_hold_is_misuse;b;dst;got;src
+      ⍝ A finished handle is freed memory, and any other number was never a
+      ⍝ handle. Neither reaches sqlite3.
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      {}sqlite3.backup_step b ¯1
+      {}sqlite3.backup_finish b
+      got←⊂sqlite3.backup_step Err b 1
+      got,←⊂sqlite3.backup_remaining Err b
+      got,←⊂sqlite3.backup_pagecount Err b
+      got,←⊂sqlite3.backup_step Err 12345 1
+      got,←⊂sqlite3.backup_step Err 0 1
+      got,←⊂sqlite3.backup_remaining Err(b b)
+      got,←⊂sqlite3.backup_finish b
+      got,←⊂sqlite3.backup_finish 0
+      got,←⊂sqlite3.backup_finish'b'
+      Shut src dst
+      11 'SQLITE_MISUSE'Exactly 0⊃got
+      11 'SQLITE_MISUSE'Exactly 1⊃got
+      11 'SQLITE_MISUSE'Exactly 2⊃got
+      11 'SQLITE_MISUSE'Exactly 3⊃got
+      11 'SQLITE_MISUSE'Exactly 4⊃got
+      11 'SQLITE_MISUSE'Exactly 5⊃got
+      T.Eq(3⍴sqlite3.SQLITE_MISUSE)(6↓got)
+    ∇
+
+    ∇ Test_backup_step_refuses_a_page_count_that_is_not_an_integer;b;dst;fin;got;src
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←⊂sqlite3.backup_step Err b 1.5
+      got,←⊂sqlite3.backup_step Err b'x'
+      got,←⊂sqlite3.backup_step Err b
+      got,←⊂sqlite3.backup_step Err'ab'
+      got,←⊂sqlite3.backup_step Err 2 1⍴b 1
+      got,←⊂sqlite3.backup_step Err b(2*31)
+      fin←sqlite3.backup_step b ¯1
+      fin,←sqlite3.backup_finish b
+      got,←⊂fin
+      Shut src dst
+      8 'page count must be an integer'Says 0⊃got
+      8 'page count must be an integer'Says 1⊃got
+      8 'backup_step takes (backup npages)'Says 2⊃got
+      8 'backup_step takes (backup npages)'Says 3⊃got
+      8 'backup_step takes (backup npages)'Says 4⊃got
+      8 'page count must be an integer'Says 5⊃got
+      T.Eq(sqlite3.SQLITE_DONE sqlite3.SQLITE_OK)(6⊃got)
+    ∇
+
+    ⍝ ─── lifetimes ────────────────────────────────────────────────────────────
+
+    ∇ Test_close_of_a_destination_is_refused_while_its_backup_is_live;after;b;dst;got;src
+      ⍝ sqlite3 would close it. The backup then points into freed memory
+      ⍝ and its next step, or its finish, takes the interpreter down.
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      {}sqlite3.backup_step b 5
+      got←TryClose dst
+      :If 0=⊃got
+          ⍝ Nothing further may touch b.
+          {}TryClose src
+          'close succeeded on the destination of a live backup'⎕SIGNAL 8
+      :EndIf
+      after←sqlite3.backup_step b ¯1
+      after,←sqlite3.backup_finish b
+      after,←Count dst
+      after,←⊃TryClose dst
+      Shut,src
+      11 'SQLITE_BUSY: unable to close: destination of an unfinished backup'Exactly got
+      T.Eq(sqlite3.SQLITE_DONE sqlite3.SQLITE_OK Rows 0)after
+    ∇
+
+    ∇ Test_close_of_a_source_is_refused_while_its_backup_is_live;after;b;dst;got;src
+      ⍝ sqlite3's own refusal, and its own message.
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      {}sqlite3.backup_step b 5
+      got←TryClose src
+      after←sqlite3.backup_step b ¯1
+      after,←sqlite3.backup_finish b
+      after,←Count dst
+      after,←⊃TryClose src
+      Shut,dst
+      11 'SQLITE_BUSY: unable to close due to unfinalized statements or unfinished backups'Exactly got
+      T.Eq(sqlite3.SQLITE_DONE sqlite3.SQLITE_OK Rows 0)after
+    ∇
+
+    ∇ Test_one_backups_finish_does_not_free_another_destination;a;b;d1;d2;got;src
+      src←Source':memory:' ⋄ d1←sqlite3.open':memory:' ⋄ d2←sqlite3.open':memory:'
+      a←sqlite3.backup_init d1'main'src'main'
+      b←sqlite3.backup_init d2'main'src'main'
+      {}sqlite3.backup_step a ¯1
+      {}sqlite3.backup_finish a
+      got←⊃TryClose d2
+      got,←⊃TryClose d1
+      got,←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_finish b
+      got,←Count d2
+      got,←⊃TryClose d2
+      Shut,src
+      T.Eq(11 0,sqlite3.SQLITE_DONE sqlite3.SQLITE_OK,Rows,0)got
+    ∇
+
+    ∇ Test_two_backups_into_one_destination_both_hold_it;a;b;dst;got;src
+      ⍝ sqlite3 allows it. The destination stays held until the second
+      ⍝ finish, not the first.
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      a←sqlite3.backup_init dst'main'src'main'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_finish a
+      got,←⊃TryClose dst
+      got,←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_finish b
+      got,←⊃TryClose dst
+      Shut,src
+      T.Eq(sqlite3.SQLITE_OK 11 sqlite3.SQLITE_DONE sqlite3.SQLITE_OK 0)got
+    ∇
+
+    ∇ Test_a_backup_outlives_a_second_init;b;dst;got;src
+      ⍝ init empties the callback registries. A backup is not a callback.
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      b←sqlite3.backup_init dst'main'src'main'
+      sqlite3.init T.Lib T.Shim
+      got←⊃TryClose dst
+      got,←{0::⎕DMX.EN ⋄ sqlite3.backup_step ⍵}b ¯1
+      got,←sqlite3.backup_finish b
+      Shut src dst
+      T.Eq(11 sqlite3.SQLITE_DONE sqlite3.SQLITE_OK)got
+    ∇
+
+    ⍝ ─── codes from backup_step ───────────────────────────────────────────────
+
+    ∇ Test_backup_step_returns_busy_and_can_be_tried_again;b;dst;got;lock;path;src
+      ⍝ BUSY is an answer, not a fault: the caller waits and steps again.
+      path←TmpPath ⍬ ⋄ Discard path
+      src←Source path ⋄ lock←sqlite3.open path ⋄ dst←sqlite3.open':memory:'
+      sqlite3.exec lock'BEGIN EXCLUSIVE'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_step b ¯1
+      sqlite3.exec lock'COMMIT'
+      got,←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_finish b
+      got,←Count dst
+      Shut src lock dst
+      Discard path
+      T.Eq(sqlite3.SQLITE_BUSY sqlite3.SQLITE_BUSY sqlite3.SQLITE_DONE sqlite3.SQLITE_OK Rows)got
+    ∇
+
+    ∇ Test_backup_step_is_busy_while_the_source_holds_a_write_transaction;b;dst;got;src
+      src←Source':memory:' ⋄ dst←sqlite3.open':memory:'
+      sqlite3.exec src'BEGIN IMMEDIATE'
+      sqlite3.exec src'INSERT INTO t VALUES (0, 0)'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b ¯1
+      sqlite3.exec src'COMMIT'
+      got,←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_finish b
+      got,←Count dst
+      Shut src dst
+      T.Eq(sqlite3.SQLITE_BUSY sqlite3.SQLITE_DONE sqlite3.SQLITE_OK,Rows+1)got
+    ∇
+
+    ∇ Test_backup_finish_returns_the_last_steps_code_and_does_not_signal;b;dst;got;lock;path;src
+      ⍝ sqlite3's finish repeats what the last step answered. The caller
+      ⍝ has had it once, as a result or as a signal, so it comes back as
+      ⍝ a result here. The handle is released all the same.
+      path←TmpPath ⍬ ⋄ Discard path
+      src←Source path ⋄ lock←sqlite3.open path ⋄ dst←sqlite3.open':memory:'
+      sqlite3.exec lock'BEGIN EXCLUSIVE'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b ¯1
+      got,←{0::⎕DMX.EN ⋄ sqlite3.backup_finish ⍵}b
+      sqlite3.exec lock'COMMIT'
+      got,←⊃TryClose dst
+      Shut src lock
+      Discard path
+      T.Eq(sqlite3.SQLITE_BUSY sqlite3.SQLITE_BUSY 0)got
+    ∇
+
+    ∇ Test_backup_step_signals_a_fatal_code_alone;b;dst;fin;got;path;src
+      ⍝ A read-only destination. sqlite3 leaves no message on either
+      ⍝ connection for a failed step, so the code is all there is to show:
+      ⍝ the connection's own text at that moment is 'not an error'.
+      path←TmpPath ⍬ ⋄ Discard path
+      dst←sqlite3.open path
+      sqlite3.exec dst'CREATE TABLE k (a)'
+      sqlite3.close dst
+      src←Source':memory:'
+      dst←sqlite3.open_v2 path sqlite3.SQLITE_OPEN_READONLY''
+      b←sqlite3.backup_init dst'main'src'main'
+      got←⊂sqlite3.backup_step Err b ¯1
+      got,←⊂sqlite3.backup_step Err b ¯1
+      fin←{0::⎕DMX.EN ⋄ sqlite3.backup_finish ⍵}b
+      Shut src dst
+      Discard path
+      11 'SQLITE_READONLY'Exactly 0⊃got
+      11 'SQLITE_READONLY'Exactly 1⊃got
+      T.Eq sqlite3.SQLITE_READONLY fin
+    ∇
+
+:EndNamespace

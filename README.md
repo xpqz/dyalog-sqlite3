@@ -770,6 +770,59 @@ rounded, as a different rowid. `blob_open` refuses it.
 `blob_reopen` cannot: a handle is itself a 128-bit decimal, so
 `blob (2*62)` is converted, and rounded, before the call.
 
+## Online backup
+
+Copies one database into another while the source stays in use:
+
+```apl
+      src←sqlite3.open ':memory:'
+      sqlite3.exec src 'CREATE TABLE t (a)'
+      sqlite3.exec src 'INSERT INTO t VALUES (1), (2), (3)'
+      dst←sqlite3.open ':memory:'
+      b←sqlite3.backup_init dst 'main' src 'main'
+      sqlite3.backup_step b ¯1
+101
+      sqlite3.backup_finish b
+      sh←sqlite3.prepare_v2 dst 'SELECT count(*) FROM t'
+      sqlite3.table sh
+3
+      sqlite3.finalize sh
+      sqlite3.close src
+      sqlite3.close dst
+```
+
+- `backup_init (dest destname source sourcename)` returns a handle. The
+  names are database names within each connection, `'main'` for the
+  database it was opened on. The two connections must differ.
+- `backup_step (backup npages)` copies up to `npages` pages, and all
+  that remain when `npages` is negative. It returns `SQLITE_OK` when
+  there is more to copy and `SQLITE_DONE` when there is not.
+  `SQLITE_BUSY` and `SQLITE_LOCKED` are returned too: the step can be
+  tried again. Any other code is final and is signalled, by its symbol
+  alone: sqlite3 records no message for it.
+- `backup_remaining backup` and `backup_pagecount backup` answer the
+  pages still to copy and the pages in the source, as of the last
+  `backup_step`. Both are 0 before the first.
+- `backup_finish backup` releases the handle. A copy that has not
+  reached `SQLITE_DONE` is abandoned and the destination is as it was.
+  The shy result is `SQLITE_OK`, or the error code the backup last
+  recorded, normally that of the last `backup_step`. It does not
+  signal.
+
+A change to the source made through the source connection is picked up:
+the copy starts over. While the source connection holds a write
+transaction open, `backup_step` returns `SQLITE_BUSY`.
+
+Until `backup_finish`, `close` of either connection signals
+`SQLITE_BUSY`. Do not use the destination connection for anything else
+until then. This is sqlite3's rule and the library does not enforce it:
+a read through the destination can signal `SQLITE_CORRUPT`, and a write
+through it ends the interpreter with `syserror 999`.
+
+The library knows which backup handles are open. Any other value, a
+handle already finished included, is refused as `SQLITE_MISUSE`;
+`backup_finish` of such a value returns `SQLITE_MISUSE`.
+
 ## Reusing a statement
 
 `sqlite3.reset` rewinds a statement for another run, and bindings survive.
@@ -809,8 +862,8 @@ prints nothing, and callers who want the code assign it or prefix with
 `⊢`. They are `bind` and the `bind_*` family, `finalize`, `reset`,
 `clear_bindings`, `busy_timeout`, `extended_result_codes`,
 `busy_handler`, `delete_busy_handler`, `create_function`,
-`create_aggregate`, `delete_function`, `blob_write`, `blob_reopen` and
-`blob_close`.
+`create_aggregate`, `delete_function`, `blob_write`, `blob_reopen`,
+`blob_close` and `backup_finish`.
 
 Shy does not mean unchecked. The `bind_*` family, `busy_timeout`,
 `extended_result_codes`, `busy_handler`, `delete_busy_handler`,
@@ -822,9 +875,13 @@ confirmation rather than the error report. `finalize`, `reset` and
 only repeats an error already reported about a resource sqlite3 has
 freed regardless. `blob_close` does both: it signals a new failure and
 returns a repeated one, or `SQLITE_MISUSE` for a handle it does not
-hold. `bind` signals too, but for caller faults of its own
+hold. `backup_finish` only returns: its code repeats the last
+`backup_step`. `bind` signals too, but for caller faults of its own
 (`⎕EN` 8: wrong value count, an unsupported type) rather than for a
 result code.
+
+`backup_step` returns its four codes, displayed, and signals any other
+by its symbol alone.
 
 `step` returns `SQLITE_ROW`/`SQLITE_DONE` (displayed; assign it as the
 examples do) and signals any error rc, a first-hand fault nothing else
@@ -871,5 +928,12 @@ With the shim, `init` pins the shim and with it libsqlite3 for the life of
 the process, so a handle stays usable across a `⎕FIX`. Everything
 registered through it before the `⎕FIX` is gone all the same: an SQL
 function registered earlier aborts its statement as stale, and an earlier
-hook is not called. A second `init` has the same effect. A rebuilt shim at the same path is not
+hook is not called. A second `init` has the same effect.
+
+A `⎕FIX` also forgets every blob and backup handle, with or without the
+shim: each is refused as `SQLITE_MISUSE` afterwards and can no longer be
+closed or finished. The connection of a forgotten blob handle and the
+source of a forgotten backup will not close; the destination of one
+will, and is no longer protected. Close blob
+handles and finish backups before a `⎕FIX`. A rebuilt shim at the same path is not
 loaded until the process restarts.

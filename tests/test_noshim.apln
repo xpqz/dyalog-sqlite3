@@ -197,6 +197,39 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_noshim_backup_round_trip;b;dst;got;sh;src
+      ⍝ Named to sort before Test_noshim_switch_to_shim_enables_a_udf, as
+      ⍝ the blob round trip above is.
+      src←Fixture ⋄ dst←sqlite3.open':memory:'
+      sqlite3.exec src'CREATE TABLE z (a)'
+      sqlite3.exec src'INSERT INTO z VALUES (1), (2), (3)'
+      b←sqlite3.backup_init dst'main'src'main'
+      got←sqlite3.backup_step b ¯1
+      got,←sqlite3.backup_pagecount b
+      got,←sqlite3.backup_remaining b
+      got,←sqlite3.backup_finish b
+      sh←sqlite3.prepare_v2 dst'SELECT count(*) FROM z'
+      got,←⊃⊃sqlite3.table sh
+      {}sqlite3.finalize sh
+      sqlite3.close src
+      sqlite3.close dst
+      T.Ok 'the source has pages'(0<1⊃got)
+      T.Eq(sqlite3.SQLITE_DONE 0 sqlite3.SQLITE_OK 3)(got[0 2 3 4])
+    ∇
+
+    ∇ Test_noshim_backup_outlives_a_second_init;b;dst;got;src
+      src←Fixture ⋄ dst←sqlite3.open':memory:'
+      sqlite3.exec src'CREATE TABLE z (a)'
+      b←sqlite3.backup_init dst'main'src'main'
+      sqlite3.init T.Lib
+      got←{0::⎕DMX.EN ⋄ 0⊣sqlite3.close ⍵}dst
+      got,←{0::⎕DMX.EN ⋄ sqlite3.backup_step ⍵}b ¯1
+      got,←sqlite3.backup_finish b
+      sqlite3.close src
+      sqlite3.close dst
+      T.Eq(11 sqlite3.SQLITE_DONE sqlite3.SQLITE_OK)got
+    ∇
+
     ∇ Test_noshim_metadata_of_a_column;db
       ⍝ Both forms, because they are two declarations: a named database and
       ⍝ the empty name that searches them all.

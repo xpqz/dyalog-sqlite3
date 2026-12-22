@@ -164,6 +164,13 @@
     ⍝ this sense and still makes close BUSY.
     blob_reg←0 4⍴0
 
+    ⍝ Unfinished backups, one row each: (backup dest source). sqlite3
+    ⍝ refuses to close the source of one and closes the destination
+    ⍝ without complaint, leaving the backup pointing into freed memory.
+    ⍝ The row is how close refuses the destination, and how a handle the
+    ⍝ library does not hold is told from one it does.
+    backup_reg←0 3⍴0
+
     ⍝ Registered APL busy handlers, one item per slot: (db space expr), or ⍬
     ⍝ for a free slot. sqlite3 holds the slot INDEX as the handler's pArg, so
     ⍝ a slot is blanked when its handler goes and never removed, for the same
@@ -554,6 +561,22 @@
       ⍝ int sqlite3_blob_close(sqlite3_blob *)
       ⍝ https://www.sqlite.org/c3ref/blob_close.html
       ⎕NA'I4 ',lib,'|sqlite3_blob_close P'
+
+      ⍝ sqlite3_backup *sqlite3_backup_init(sqlite3 *pDest, const char *zDestName, sqlite3 *pSource, const char *zSourceName)
+      ⍝ https://www.sqlite.org/c3ref/backup_finish.html
+      ⎕NA'P ',lib,'|sqlite3_backup_init P <0UTF8[] P <0UTF8[]'
+
+      ⍝ int sqlite3_backup_step(sqlite3_backup *p, int nPage)
+      ⎕NA'I4 ',lib,'|sqlite3_backup_step P I4'
+
+      ⍝ int sqlite3_backup_finish(sqlite3_backup *p)
+      ⎕NA'I4 ',lib,'|sqlite3_backup_finish P'
+
+      ⍝ int sqlite3_backup_remaining(sqlite3_backup *p)
+      ⎕NA'I4 ',lib,'|sqlite3_backup_remaining P'
+
+      ⍝ int sqlite3_backup_pagecount(sqlite3_backup *p)
+      ⎕NA'I4 ',lib,'|sqlite3_backup_pagecount P'
 
       ⍝ int sqlite3_extended_errcode(sqlite3 *db)
       ⍝ https://www.sqlite.org/c3ref/errcode.html
@@ -969,6 +992,12 @@
           {}sqlite3_blob_close blob
           blob_reg←(blob_reg[;0]≠blob)⌿blob_reg
       :EndFor
+      ⍝ sqlite3 would close the destination of an unfinished backup and
+      ⍝ leave the backup dangling. Refused in the words it uses for the
+      ⍝ source, which it does protect.
+      :If db∊backup_reg[;1]
+          (sqlmsg SQLITE_BUSY'unable to close: destination of an unfinished backup')⎕SIGNAL 11
+      :EndIf
       ⍝ BUSY means the db did NOT close; errmsg (still readable, since
       ⍝ the handle survives a failed close) says why.
       err ← sqlite3_close db
@@ -2701,6 +2730,116 @@
       (rc r)←sqlite3_blob_open db dbname table column rowid flags 0
       db errdb rc
       blob_reg⍪←r db ⍬ 0
+    ∇
+
+    ∇ r←backup_init arg;dest;destname;rc;source;sourcename
+      ⍝ backup_init (dest destname source sourcename) answers a handle on a
+      ⍝ copy of one database into another, for backup_step. The caller owns
+      ⍝ it, and neither connection will close until backup_finish. The
+      ⍝ destination must not be used for anything else until then: that is
+      ⍝ sqlite3's rule, and nothing here can enforce it.
+      :If (istext arg)∨(1≠≢⍴arg)∨4≠≢arg
+          'backup_init takes (dest destname source sourcename)'⎕SIGNAL 8
+      :EndIf
+      (dest destname source sourcename)←arg
+      :If ~∧/{(0=≢⍴⍵)∧(⎕DR ⍵)∊83 163 323 645 1287 11}¨dest source
+          'backup_init: dest and source must be connection handles'⎕SIGNAL 8
+      :EndIf
+      :If ~(istext destname)∧istext sourcename
+          'database name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      'database name'chknul destname
+      'database name'chknul sourcename
+      ⍝ What sqlite3 does with a NULL connection depends on how it was
+      ⍝ built: refused with a code that says nothing useful, or
+      ⍝ dereferenced.
+      :If (dest=0)∨source=0
+          0 errdb SQLITE_MISUSE
+      :EndIf
+      r←sqlite3_backup_init dest destname source sourcename
+      :If r=0
+          ⍝ A pointer comes back, not a code. The code and the reason are
+          ⍝ on the destination.
+          rc←sqlite3_extended_errcode dest
+          dest errdb rc+SQLITE_ERROR×rc=SQLITE_OK
+      :EndIf
+      backup_reg⍪←r dest source
+    ∇
+
+    ∇ r←backup_find backup;⎕CT;⎕DCT
+      ⍝ The handle's row in backup_reg, or ¯1, on blob_find's terms.
+      ⎕CT←0
+      ⎕DCT←0
+      r←¯1
+      :If (0=≢⍴backup)∧(⎕DR backup)∊83 163 323 645 1287 11
+          r←backup_reg[;0]⍳backup
+          :If r=≢backup_reg
+              r←¯1
+          :EndIf
+      :EndIf
+    ∇
+
+    ∇ chkbackup backup
+      ⍝ A handle this library opened and has not finished. Any other value
+      ⍝ is refused here and never reaches sqlite3, which would dereference
+      ⍝ it.
+      :If 0>backup_find backup
+          0 errdb SQLITE_MISUSE
+      :EndIf
+    ∇
+
+    ∇ r←backup_step arg;backup;npages
+      ⍝ backup_step (backup npages) copies up to npages pages, all that
+      ⍝ remain when npages is negative. SQLITE_OK says there is more to do
+      ⍝ and SQLITE_DONE that there is not. SQLITE_BUSY and SQLITE_LOCKED
+      ⍝ are answers too: the step may be tried again. Any other code is
+      ⍝ final and is signalled.
+      :If (istext arg)∨(1≠≢⍴arg)∨2≠≢arg
+          'backup_step takes (backup npages)'⎕SIGNAL 8
+      :EndIf
+      (backup npages)←arg
+      chkbackup backup
+      :If ~1 31 isint npages
+          'page count must be an integer'⎕SIGNAL 8
+      :EndIf
+      r←sqlite3_backup_step backup npages
+      ⍝ Exactly these: sqlite3 itself treats an extended BUSY or LOCKED
+      ⍝ as final and answers it again at every later step.
+      :If ~r∊SQLITE_OK SQLITE_DONE SQLITE_BUSY SQLITE_LOCKED
+          ⍝ sqlite3 sets no message for a failed step, on either
+          ⍝ connection, so whatever one holds belongs to an earlier call.
+          0 errdb r
+      :EndIf
+    ∇
+
+    ∇ r←backup_remaining backup
+      ⍝ Pages still to copy, as of the last backup_step. 0 before the first.
+      chkbackup backup
+      r←sqlite3_backup_remaining backup
+    ∇
+
+    ∇ r←backup_pagecount backup
+      ⍝ Pages in the source, as of the last backup_step. 0 before the first.
+      chkbackup backup
+      r←sqlite3_backup_pagecount backup
+    ∇
+
+    ∇ {r}←backup_finish backup;i
+      ⍝ Releases the handle and both connections. A copy that did not reach
+      ⍝ SQLITE_DONE is abandoned and the destination is as it was.
+      ⍝
+      ⍝ The result is sqlite3's: SQLITE_OK, or the code the backup last
+      ⍝ recorded, which is nearly always one backup_step has reported
+      ⍝ already. It is returned and not signalled. A
+      ⍝ value that is not a live handle answers SQLITE_MISUSE and is not
+      ⍝ passed on: a second finish would be a double free.
+      i←backup_find backup
+      :If i<0
+          r←SQLITE_MISUSE
+          :Return
+      :EndIf
+      backup_reg←(i≠⍳≢backup_reg)⌿backup_reg
+      r←sqlite3_backup_finish backup
     ∇
 
     ∇ r←blob_find blob;⎕CT;⎕DCT
