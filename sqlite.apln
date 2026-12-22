@@ -55,6 +55,14 @@
     ⍝ Runtime limit categories; see https://www.sqlite.org/c3ref/c_limit_attached.html
     (SQLITE_LIMIT_LENGTH SQLITE_LIMIT_SQL_LENGTH SQLITE_LIMIT_COLUMN SQLITE_LIMIT_EXPR_DEPTH SQLITE_LIMIT_COMPOUND_SELECT SQLITE_LIMIT_VDBE_OP SQLITE_LIMIT_FUNCTION_ARG SQLITE_LIMIT_ATTACHED SQLITE_LIMIT_LIKE_PATTERN_LENGTH SQLITE_LIMIT_VARIABLE_NUMBER SQLITE_LIMIT_TRIGGER_DEPTH SQLITE_LIMIT_WORKER_THREADS SQLITE_LIMIT_PARSER_DEPTH) ← ⍳13
 
+    ⍝ Counters for status, db_status and stmt_status; see
+    ⍝ https://www.sqlite.org/c3ref/c_status_malloc_count.html,
+    ⍝ https://www.sqlite.org/c3ref/c_dbstatus_options.html and
+    ⍝ https://www.sqlite.org/c3ref/c_stmtstatus_counter.html
+    (SQLITE_STATUS_MEMORY_USED SQLITE_STATUS_PAGECACHE_USED SQLITE_STATUS_PAGECACHE_OVERFLOW SQLITE_STATUS_SCRATCH_USED SQLITE_STATUS_SCRATCH_OVERFLOW SQLITE_STATUS_MALLOC_SIZE SQLITE_STATUS_PARSER_STACK SQLITE_STATUS_PAGECACHE_SIZE SQLITE_STATUS_SCRATCH_SIZE SQLITE_STATUS_MALLOC_COUNT) ← ⍳10
+    (SQLITE_DBSTATUS_LOOKASIDE_USED SQLITE_DBSTATUS_CACHE_USED SQLITE_DBSTATUS_SCHEMA_USED SQLITE_DBSTATUS_STMT_USED SQLITE_DBSTATUS_LOOKASIDE_HIT SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL SQLITE_DBSTATUS_CACHE_HIT SQLITE_DBSTATUS_CACHE_MISS SQLITE_DBSTATUS_CACHE_WRITE SQLITE_DBSTATUS_DEFERRED_FKS SQLITE_DBSTATUS_CACHE_USED_SHARED SQLITE_DBSTATUS_CACHE_SPILL) ← ⍳13
+    (SQLITE_STMTSTATUS_FULLSCAN_STEP SQLITE_STMTSTATUS_SORT SQLITE_STMTSTATUS_AUTOINDEX SQLITE_STMTSTATUS_VM_STEP SQLITE_STMTSTATUS_REPREPARE SQLITE_STMTSTATUS_RUN SQLITE_STMTSTATUS_FILTER_MISS SQLITE_STMTSTATUS_FILTER_HIT SQLITE_STMTSTATUS_MEMUSED) ← (1+⍳8),99
+
     ∇ r←dylibext plat
       ⍝ ⎕NA adds no extension of its own, and the Dyalog helper library
       ⍝ carrying MEMCPY, STRLEN and STRNCPY is named differently on every
@@ -345,6 +353,18 @@
       ⍝ int sqlite3_data_count(sqlite3_stmt *pStmt)
       ⍝ https://www.sqlite.org/c3ref/data_count.html
       ⎕NA'I4 ',lib,'|sqlite3_data_count P'
+
+      ⍝ int sqlite3_status64(int op, sqlite3_int64 *pCurrent, sqlite3_int64 *pHighwater, int resetFlag)
+      ⍝ https://www.sqlite.org/c3ref/status.html
+      ⎕NA'I4 ',lib,'|sqlite3_status64 I4 >I8 >I8 I4'
+
+      ⍝ int sqlite3_db_status(sqlite3*, int op, int *pCur, int *pHiwtr, int resetFlg)
+      ⍝ https://www.sqlite.org/c3ref/db_status.html
+      ⎕NA'I4 ',lib,'|sqlite3_db_status P I4 >I4 >I4 I4'
+
+      ⍝ int sqlite3_stmt_status(sqlite3_stmt*, int op, int resetFlg)
+      ⍝ https://www.sqlite.org/c3ref/stmt_status.html
+      ⎕NA'I4 ',lib,'|sqlite3_stmt_status P I4 I4'
 
       ⍝ int sqlite3_stmt_readonly(sqlite3_stmt *pStmt)
       ⍝ https://www.sqlite.org/c3ref/stmt_readonly.html
@@ -1361,6 +1381,86 @@
 
     ∇ r←limit(db id newVal)
       r←sqlite3_limit db id newVal
+    ∇
+
+    ∇ what chkcounter(op reset);⎕CT;⎕DCT;⎕FR
+      ⍝ Exactly 0 or 1: under the default tolerance a neighbour of 1 would
+      ⍝ pass and be truncated on its way to C. ⎕FR as well, or a 128-bit
+      ⍝ decimal neighbour is rounded to 1 before it is compared.
+      ⎕FR←1287
+      ⎕CT←0
+      ⎕DCT←0
+      :If ~1 31 isint op
+          (what,': the counter must be an integer')⎕SIGNAL 8
+      :EndIf
+      :If ~(reset≡0)∨reset≡1
+          (what,': reset must be 0 or 1')⎕SIGNAL 8
+      :EndIf
+    ∇
+
+    ∇ r←status arg;cur;hi;op;rc;reset
+      ⍝ status (op reset) answers (current highwater) for one of the
+      ⍝ process-wide SQLITE_STATUS_* counters. A nonzero reset sets the
+      ⍝ highwater mark back to the current value after reading it.
+      :If (istext arg)∨(1≠≢⍴arg)∨2≠≢arg
+          'status takes (op reset)'⎕SIGNAL 8
+      :EndIf
+      (op reset)←arg
+      'status'chkcounter op reset
+      (rc cur hi)←sqlite3_status64 op 0 0 reset
+      ⍝ No connection is involved, so there is no message to fetch.
+      0 errdb rc
+      r←cur hi
+    ∇
+
+    ∇ r←db_status arg;cur;db;hi;op;rc;reset
+      ⍝ db_status (db op reset) answers (current highwater) for one of
+      ⍝ this connection's SQLITE_DBSTATUS_* counters. A nonzero reset sets
+      ⍝ the highwater mark back, or the count to zero, as the counter has
+      ⍝ it.
+      :If (istext arg)∨(1≠≢⍴arg)∨3≠≢arg
+          'db_status takes (db op reset)'⎕SIGNAL 8
+      :EndIf
+      (db op reset)←arg
+      :If ~(0=≢⍴db)∧(⎕DR db)∊83 163 323 645 1287 11
+          'db_status: db must be a connection handle'⎕SIGNAL 8
+      :EndIf
+      'db_status'chkcounter op reset
+      chkdb db
+      (rc cur hi)←sqlite3_db_status db op 0 0 reset
+      ⍝ sqlite3 refuses a counter it does not know without recording a
+      ⍝ message, so the connection's text belongs to an earlier call.
+      0 errdb rc
+      r←cur hi
+    ∇
+
+    ∇ r←stmt_status arg;known;op;reset;stmt
+      ⍝ stmt_status (stmt op reset) answers one of a prepared statement's
+      ⍝ SQLITE_STMTSTATUS_* counters. A nonzero reset zeroes it after
+      ⍝ reading it, the memory figure excepted.
+      :If (istext arg)∨(1≠≢⍴arg)∨3≠≢arg
+          'stmt_status takes (stmt op reset)'⎕SIGNAL 8
+      :EndIf
+      (stmt op reset)←arg
+      :If ~(0=≢⍴stmt)∧(⎕DR stmt)∊83 163 323 645 1287 11
+          'stmt_status: stmt must be a statement handle'⎕SIGNAL 8
+      :EndIf
+      'stmt_status'chkcounter op reset
+      ⍝ sqlite3 has no code to refuse with here: the counter indexes an
+      ⍝ array, checked only in a build with API armor, and a NULL
+      ⍝ statement is dereferenced without it. Both are refused first. The
+      ⍝ two filter counters arrived in 3.38.0.
+      known←SQLITE_STMTSTATUS_FULLSCAN_STEP SQLITE_STMTSTATUS_SORT SQLITE_STMTSTATUS_AUTOINDEX SQLITE_STMTSTATUS_VM_STEP SQLITE_STMTSTATUS_REPREPARE SQLITE_STMTSTATUS_RUN SQLITE_STMTSTATUS_MEMUSED
+      :If 3038000≤sqlite3_libversion_number
+          known,←SQLITE_STMTSTATUS_FILTER_MISS SQLITE_STMTSTATUS_FILTER_HIT
+      :EndIf
+      :If ~op∊known
+          'stmt_status: unknown counter'⎕SIGNAL 8
+      :EndIf
+      :If stmt=0
+          0 errdb SQLITE_MISUSE
+      :EndIf
+      r←sqlite3_stmt_status stmt op reset
     ∇
 
     ∇ r←(handler busy_exec)(db sql);brc;calls;cb_err;cb_kind;rc;slot

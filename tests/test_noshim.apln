@@ -230,6 +230,20 @@
       T.Eq(11 sqlite3.SQLITE_DONE sqlite3.SQLITE_OK)got
     ∇
 
+    ∇ Test_noshim_counters;db;got;sh
+      db←Fixture
+      sqlite3.exec db'CREATE TABLE z (a)'
+      sqlite3.exec db'INSERT INTO z VALUES (1), (2), (3)'
+      sh←sqlite3.prepare_v2 db'SELECT a FROM z'
+      {}sqlite3.table sh
+      got←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_RUN 0
+      got,←0<⊃sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_STMT_USED 0
+      got,←0<⊃sqlite3.status sqlite3.SQLITE_STATUS_MALLOC_COUNT 0
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Eq(1 1 1)got
+    ∇
+
     ∇ Test_noshim_metadata_of_a_column;db
       ⍝ Both forms, because they are two declarations: a named database and
       ⍝ the empty name that searches them all.

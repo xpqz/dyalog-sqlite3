@@ -1,0 +1,264 @@
+:Namespace test_status
+⍝ Runtime counters: status (process), db_status (connection), stmt_status
+⍝ (statement).
+⍝
+⍝ status and db_status answer (current highwater). sqlite3 refuses a
+⍝ counter it does not know with a code and no message, so the code stands
+⍝ alone. stmt_status has no way to refuse at all: its counter indexes an
+⍝ array and its statement is dereferenced, so the library checks both.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Err←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣⍺⍺ ⍵}
+
+    ∇ r←DecNear n;⎕FR
+      ⍝ A 128-bit decimal that differs from n below F8's precision.
+      ⎕FR←1287
+      r←n+1E¯30
+    ∇
+
+    ∇ spec Says got;en;text
+      (en text)←spec
+      T.Eq(en text)got
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE t (a)'
+      sqlite3.exec db'INSERT INTO t VALUES (3), (1), (2)'
+    ∇
+
+    ∇ r←TryExec(db sql)
+      r←0 ''
+      :Trap 0
+          sqlite3.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ⍝ ─── status ───────────────────────────────────────────────────────────────
+
+    ∇ Test_status_answers_current_and_highwater;count;db;mem
+      db←Fixture
+      mem←sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 0
+      count←sqlite3.status sqlite3.SQLITE_STATUS_MALLOC_COUNT 0
+      sqlite3.close db
+      T.Eq(,2)(⍴mem)
+      T.Ok 'memory is in use (memory statistics on)'(0<⊃mem)
+      T.Ok 'the highwater mark is no lower'(≥/⌽mem)
+      T.Ok 'allocations are outstanding'(0<⊃count)
+      T.Ok 'the two counters differ'(mem≢count)
+    ∇
+
+    ∇ Test_status_resets_the_highwater_mark_only_when_asked;after;before;db;kept;low;sh
+      ⍝ A megabyte allocated and let go leaves the mark far above what is
+      ⍝ in use.
+      db←Fixture
+      ⍝ Brought down first, so the mark measured is this test's own.
+      {}sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 1
+      low←sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 0
+      sh←sqlite3.prepare_v2 db'SELECT length(randomblob(1000000))'
+      {}sqlite3.table sh
+      {}sqlite3.finalize sh
+      before←sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 0
+      kept←sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 1
+      after←sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 0
+      sqlite3.close db
+      T.Ok 'the mark started near use (memory statistics on)'((0<⊃low)∧100000>-/⌽low)
+      T.Ok 'the mark stood a megabyte above use'(1000000≤-/⌽before)
+      ⍝ The resetting call still answers the mark it found.
+      T.Eq before kept
+      T.Ok 'the mark came down'(1000000≤(1⊃before)-1⊃after)
+    ∇
+
+    ∇ Test_status_refuses_a_counter_sqlite3_does_not_know;got
+      got←⊂sqlite3.status Err 99 0
+      got,←⊂sqlite3.status Err ¯1 0
+      T.Eq(11 'Sqlite3 error: SQLITE_MISUSE')(0⊃got)
+      T.Eq(11 'Sqlite3 error: SQLITE_MISUSE')(1⊃got)
+    ∇
+
+    ∇ Test_status_refuses_bad_arguments;got
+      got←⊂sqlite3.status Err 0
+      got,←⊂sqlite3.status Err'ab'
+      got,←⊂sqlite3.status Err 2 1⍴0
+      got,←⊂sqlite3.status Err 1.5 0
+      got,←⊂sqlite3.status Err'a' 0
+      got,←⊂sqlite3.status Err 0 2
+      got,←⊂sqlite3.status Err 0(1+1E¯15)
+      got,←⊂sqlite3.status Err 0(DecNear 1)
+      got,←⊂sqlite3.status Err 0 0 0
+      got,←⊂sqlite3.status Err 0(0 1)
+      8 'status takes (op reset)'Says 0⊃got
+      8 'status takes (op reset)'Says 1⊃got
+      8 'status takes (op reset)'Says 2⊃got
+      8 'status: the counter must be an integer'Says 3⊃got
+      8 'status: the counter must be an integer'Says 4⊃got
+      8 'status: reset must be 0 or 1'Says 5⊃got
+      8 'status: reset must be 0 or 1'Says 6⊃got
+      8 'status: reset must be 0 or 1'Says 7⊃got
+      8 'status: reset must be 0 or 1'Says 9⊃got
+      8 'status takes (op reset)'Says 8⊃got
+    ∇
+
+    ⍝ ─── db_status ────────────────────────────────────────────────────────────
+
+    ∇ Test_db_status_counts_this_connections_statements;db;got;other;sh
+      ⍝ Memory held by prepared statements: none, some, none again, and
+      ⍝ none throughout on a connection that prepared nothing.
+      db←Fixture ⋄ other←Fixture
+      got←⊃sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_STMT_USED 0
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t'
+      got,←0<⊃sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_STMT_USED 0
+      got,←⊃sqlite3.db_status other sqlite3.SQLITE_DBSTATUS_STMT_USED 0
+      {}sqlite3.finalize sh
+      got,←⊃sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_STMT_USED 0
+      got,←0<⊃sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_SCHEMA_USED 0
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq(0 1 0 0 1)got
+    ∇
+
+    ∇ Test_db_status_resets_only_when_asked;after;again;db;first
+      ⍝ Lookaside hits are reported as a highwater mark, and a reset
+      ⍝ zeroes it.
+      db←Fixture
+      first←sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_LOOKASIDE_HIT 0
+      again←sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_LOOKASIDE_HIT 1
+      after←sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_LOOKASIDE_HIT 0
+      sqlite3.close db
+      T.Eq(,2)(⍴first)
+      T.Ok 'the lookaside was used'(0<1⊃first)
+      T.Eq first again
+      T.Eq(0 0)after
+    ∇
+
+    ∇ Test_db_status_refuses_an_unknown_counter_by_its_code_alone;db;got;planted
+      ⍝ sqlite3 records no message for it, so the text on the connection
+      ⍝ is the one planted here.
+      db←Fixture
+      planted←TryExec db'SELECT * FROM nosuch'
+      got←sqlite3.db_status Err db 99 0
+      sqlite3.close db
+      T.Ok 'a stale message was on the connection'(∨/'no such table'⍷1⊃planted)
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR')got
+    ∇
+
+    ∇ Test_db_status_refuses_bad_arguments;db;got
+      db←Fixture
+      got←⊂sqlite3.db_status Err db 0
+      got,←⊂sqlite3.db_status Err'abc'
+      got,←⊂sqlite3.db_status Err 3 1⍴0
+      got,←⊂sqlite3.db_status Err(,db)0 0
+      got,←⊂sqlite3.db_status Err'd' 0 0
+      got,←⊂sqlite3.db_status Err db 1.5 0
+      got,←⊂sqlite3.db_status Err db 0 2
+      got,←⊂sqlite3.db_status Err 0 0 0
+      sqlite3.close db
+      8 'db_status takes (db op reset)'Says 0⊃got
+      8 'db_status takes (db op reset)'Says 1⊃got
+      8 'db_status takes (db op reset)'Says 2⊃got
+      8 'db_status: db must be a connection handle'Says 3⊃got
+      8 'db_status: db must be a connection handle'Says 4⊃got
+      8 'db_status: the counter must be an integer'Says 5⊃got
+      8 'db_status: reset must be 0 or 1'Says 6⊃got
+      T.Eq(11 'Sqlite3 error: SQLITE_MISUSE')(7⊃got)
+    ∇
+
+    ⍝ ─── stmt_status ──────────────────────────────────────────────────────────
+
+    ∇ Test_stmt_status_counts_what_the_statement_did;db;got;idle;other;sh
+      ⍝ Three rows read by a full scan and sorted, run once.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t ORDER BY a'
+      other←sqlite3.prepare_v2 db'SELECT a FROM t ORDER BY a'
+      idle←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_RUN 0
+      {}sqlite3.table sh
+      got←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_RUN 0
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_SORT 0
+      got,←0<sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_FULLSCAN_STEP 0
+      got,←0<sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_VM_STEP 0
+      got,←0<sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_MEMUSED 0
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_AUTOINDEX 0
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_FILTER_HIT 0
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_FILTER_MISS 0
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_REPREPARE 0
+      got,←sqlite3.stmt_status other sqlite3.SQLITE_STMTSTATUS_RUN 0
+      {}sqlite3.finalize sh
+      {}sqlite3.finalize other
+      sqlite3.close db
+      T.Eq 0 idle
+      T.Eq(1 1 1 1 1 0 0 0 0 0)got
+    ∇
+
+    ∇ Test_stmt_status_resets_only_when_asked;db;got;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t'
+      {}sqlite3.table sh
+      got←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_VM_STEP 0
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_VM_STEP 0
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_VM_STEP 1
+      got,←sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_VM_STEP 0
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Ok 'steps were counted'(0<⊃got)
+      T.Eq(3⍴⊃got)(3↑got)
+      T.Eq 0(3⊃got)
+    ∇
+
+    ∇ Test_stmt_status_refuses_what_sqlite3_would_not_check;db;got;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t'
+      got←⊂sqlite3.stmt_status Err sh 0 0
+      got,←⊂sqlite3.stmt_status Err sh 50 0
+      got,←⊂sqlite3.stmt_status Err sh ¯1 0
+      got,←⊂sqlite3.stmt_status Err sh 9 0
+      got,←⊂sqlite3.stmt_status Err 0 sqlite3.SQLITE_STMTSTATUS_RUN 0
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      8 'stmt_status: unknown counter'Says 0⊃got
+      8 'stmt_status: unknown counter'Says 1⊃got
+      8 'stmt_status: unknown counter'Says 2⊃got
+      8 'stmt_status: unknown counter'Says 3⊃got
+      T.Eq(11 'Sqlite3 error: SQLITE_MISUSE')(4⊃got)
+    ∇
+
+    ∇ Test_stmt_status_refuses_bad_arguments;db;got;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db'SELECT a FROM t'
+      got←⊂sqlite3.stmt_status Err sh 1
+      got,←⊂sqlite3.stmt_status Err'abc'
+      got,←⊂sqlite3.stmt_status Err 3 1⍴0
+      got,←⊂sqlite3.stmt_status Err(,sh)1 0
+      got,←⊂sqlite3.stmt_status Err's' 1 0
+      got,←⊂sqlite3.stmt_status Err sh 1.5 0
+      got,←⊂sqlite3.stmt_status Err sh 1 2
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      8 'stmt_status takes (stmt op reset)'Says 0⊃got
+      8 'stmt_status takes (stmt op reset)'Says 1⊃got
+      8 'stmt_status takes (stmt op reset)'Says 2⊃got
+      8 'stmt_status: stmt must be a statement handle'Says 3⊃got
+      8 'stmt_status: stmt must be a statement handle'Says 4⊃got
+      8 'stmt_status: the counter must be an integer'Says 5⊃got
+      8 'stmt_status: reset must be 0 or 1'Says 6⊃got
+    ∇
+
+    ∇ Test_the_counter_constants_are_sqlite3s;got
+      ⍝ Every name, each against the number in sqlite3.h.
+      got←sqlite3.(SQLITE_STATUS_MEMORY_USED SQLITE_STATUS_PAGECACHE_USED SQLITE_STATUS_PAGECACHE_OVERFLOW SQLITE_STATUS_SCRATCH_USED SQLITE_STATUS_SCRATCH_OVERFLOW)
+      got,←sqlite3.(SQLITE_STATUS_MALLOC_SIZE SQLITE_STATUS_PARSER_STACK SQLITE_STATUS_PAGECACHE_SIZE SQLITE_STATUS_SCRATCH_SIZE SQLITE_STATUS_MALLOC_COUNT)
+      T.Eq(0 1 2 3 4 5 6 7 8 9)got
+      got←sqlite3.(SQLITE_DBSTATUS_LOOKASIDE_USED SQLITE_DBSTATUS_CACHE_USED SQLITE_DBSTATUS_SCHEMA_USED SQLITE_DBSTATUS_STMT_USED SQLITE_DBSTATUS_LOOKASIDE_HIT)
+      got,←sqlite3.(SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL SQLITE_DBSTATUS_CACHE_HIT SQLITE_DBSTATUS_CACHE_MISS SQLITE_DBSTATUS_CACHE_WRITE)
+      got,←sqlite3.(SQLITE_DBSTATUS_DEFERRED_FKS SQLITE_DBSTATUS_CACHE_USED_SHARED SQLITE_DBSTATUS_CACHE_SPILL)
+      T.Eq(0 1 2 3 4 5 6 7 8 9 10 11 12)got
+      got←sqlite3.(SQLITE_STMTSTATUS_FULLSCAN_STEP SQLITE_STMTSTATUS_SORT SQLITE_STMTSTATUS_AUTOINDEX SQLITE_STMTSTATUS_VM_STEP SQLITE_STMTSTATUS_REPREPARE)
+      got,←sqlite3.(SQLITE_STMTSTATUS_RUN SQLITE_STMTSTATUS_FILTER_MISS SQLITE_STMTSTATUS_FILTER_HIT SQLITE_STMTSTATUS_MEMUSED)
+      T.Eq(1 2 3 4 5 6 7 8 99)got
+    ∇
+
+:EndNamespace

@@ -823,6 +823,47 @@ The library knows which backup handles are open. Any other value, a
 handle already finished included, is refused as `SQLITE_MISUSE`;
 `backup_finish` of such a value returns `SQLITE_MISUSE`.
 
+## Runtime counters
+
+sqlite3 keeps counters for the process, for each connection and for each
+prepared statement:
+
+```apl
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE t (a)'
+      sqlite3.exec db 'INSERT INTO t VALUES (3), (1), (2)'
+      sh←sqlite3.prepare_v2 db 'SELECT a FROM t ORDER BY a'
+      {}sqlite3.table sh
+      sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_SORT 0
+1
+      sqlite3.stmt_status sh sqlite3.SQLITE_STMTSTATUS_FULLSCAN_STEP 0
+2
+      0<⊃sqlite3.db_status db sqlite3.SQLITE_DBSTATUS_STMT_USED 0
+1
+      0<⊃sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 0
+1
+      sqlite3.finalize sh
+      sqlite3.close db
+```
+
+- `status (op reset)` returns `(current highwater)` for a process-wide
+  `SQLITE_STATUS_*` counter.
+- `db_status (db op reset)` returns `(current highwater)` for one of a
+  connection's `SQLITE_DBSTATUS_*` counters.
+- `stmt_status (stmt op reset)` returns one of a statement's
+  `SQLITE_STMTSTATUS_*` counters, a single number.
+
+`reset` is 0 or 1. With 1 the call answers what it found and then
+resets: a highwater mark to the current value, a count to zero.
+`SQLITE_STMTSTATUS_MEMUSED` is not reset. A library built or configured
+with memory statistics off, as the macOS system one is, answers 0 for
+the memory counters of `status`.
+
+`status` and `db_status` signal a counter sqlite3 does not know by the
+code alone, `SQLITE_MISUSE` and `SQLITE_ERROR` respectively.
+`stmt_status` refuses one itself, with `⎕EN` 8, as sqlite3 does not
+check it. A NULL connection or statement signals `SQLITE_MISUSE`.
+
 ## Reusing a statement
 
 `sqlite3.reset` rewinds a statement for another run, and bindings survive.
