@@ -215,6 +215,13 @@
     ⍝ the previous mode still describes the namespace.
     has_shim←0
 
+    ⍝ Whether the library init bound can load extensions at all. One built
+    ⍝ with SQLITE_OMIT_LOAD_EXTENSION, as the macOS system one is, does not
+    ⍝ export the two functions, and declaring them would fail init for
+    ⍝ everything else. 1 until init has looked, so that a call before init
+    ⍝ fails as every other wrapper does and does not blame the library.
+    has_loadext←1
+
     ⍝ This init's generation; see tag. Script level for the same reason.
     generation←0
 
@@ -598,6 +605,22 @@
       ⍝ int sqlite3_backup_pagecount(sqlite3_backup *p)
       ⎕NA'I4 ',lib,'|sqlite3_backup_pagecount P'
 
+      ⍝ int sqlite3_enable_load_extension(sqlite3 *db, int onoff)
+      ⍝ int sqlite3_load_extension(sqlite3 *db, const char *zFile, const char *zProc, char **pzErrMsg)
+      ⍝ https://www.sqlite.org/c3ref/load_extension.html
+      ⍝ Declared only where the library has them; see has_loadext. Expunged
+      ⍝ otherwise, so that names left by an earlier init on another library
+      ⍝ cannot reach a function this one does not export. The load is
+      ⍝ declared twice, as sqlite3_open_v2 is: a NULL zProc asks for the
+      ⍝ default entry point, and <0UTF8[] cannot express NULL.
+      has_loadext←0=sqlite3_compileoption_used⊂'OMIT_LOAD_EXTENSION'
+      {}⎕EX'sqlite3_enable_load_extension' 'sqlite3_load_extension' 'sqlite3_load_extension_proc'
+      :If has_loadext
+          ⎕NA'I4 ',lib,'|sqlite3_enable_load_extension P I4'
+          ⎕NA'I4 ',lib,'|sqlite3_load_extension P <0UTF8[] P >P'
+          'sqlite3_load_extension_proc'⎕NA'I4 ',lib,'|sqlite3_load_extension P <0UTF8[] <0UTF8[] >P'
+      :EndIf
+
       ⍝ int sqlite3_extended_errcode(sqlite3 *db)
       ⍝ https://www.sqlite.org/c3ref/errcode.html
       ⎕NA'I4 ',lib,'|sqlite3_extended_errcode P'
@@ -926,6 +949,7 @@
     ∇ r ← open filename;err;msg
       'filename' chknul filename
       (err r) ← sqlite3_open filename 1
+      noloadext r
       :if err ≠ SQLITE_OK
           ⍝ A failed open still returns a live handle whose errmsg explains
           ⍝ the failure; read it, close the handle (otherwise it leaks,
@@ -987,6 +1011,7 @@
           'VFS name' chknul vfs
           (err r)←sqlite3_open_v2_vfs path 1 flags vfs
       :EndIf
+      noloadext r
       :If err ≠ SQLITE_OK
           ⍝ Same contract as open: a failed open_v2 still returns a live
           ⍝ handle whose errmsg explains the failure (measured, including for
@@ -1377,6 +1402,90 @@
       ⍝ SQLITE_MISUSE from a rejected handle is not swallowed.
       r←sqlite3_extended_result_codes db onoff
       db errdb r
+    ∇
+
+    ∇ noloadext db
+      ⍝ A library built with SQLITE_ENABLE_LOAD_EXTENSION opens every
+      ⍝ connection with loading already on. Here it is on only once
+      ⍝ enable_load_extension has been called, whatever the build.
+      :If has_loadext∧db≠0
+          {}sqlite3_enable_load_extension db 0
+      :EndIf
+    ∇
+
+    ∇ chkloadext noun
+      ⍝ Nothing failed: the library init was given cannot do this. ⎕EN 11
+      ⍝ as for any other refusal that comes from sqlite3.
+      :If ~has_loadext
+          (noun,': this sqlite3 library was built without extension loading')⎕SIGNAL 11
+      :EndIf
+    ∇
+
+    ∇ {r}←enable_load_extension arg;db;onoff;⎕CT;⎕DCT;⎕FR
+      ⍝ enable_load_extension (db onoff) lets this connection load
+      ⍝ extensions, or stops it. It is off until asked for: an extension
+      ⍝ is native code run inside this process. While it is on, SQL run on
+      ⍝ the connection can load one too, through load_extension().
+      :If (istext arg)∨(1≠≢⍴arg)∨2≠≢arg
+          'enable_load_extension takes (db onoff)'⎕SIGNAL 8
+      :EndIf
+      (db onoff)←arg
+      :If ~(0=≢⍴db)∧(⎕DR db)∊83 163 323 645 1287 11
+          'enable_load_extension: db must be a connection handle'⎕SIGNAL 8
+      :EndIf
+      ⎕FR←1287
+      ⎕CT←0
+      ⎕DCT←0
+      :If ~(onoff≡0)∨onoff≡1
+          'enable_load_extension: onoff must be 0 or 1'⎕SIGNAL 8
+      :EndIf
+      chkloadext'enable_load_extension'
+      chkdb db
+      r←sqlite3_enable_load_extension db onoff
+      db errdb r
+    ∇
+
+    ∇ {r}←load_extension arg;db;entry;file;msg;p
+      ⍝ load_extension (db file entry) loads a compiled extension into this
+      ⍝ connection. entry names its entry point; '' leaves sqlite3 to find
+      ⍝ it, as sqlite3_extension_init or by the file's name. Refused until
+      ⍝ enable_load_extension has turned loading on.
+      :If (istext arg)∨(1≠≢⍴arg)∨3≠≢arg
+          'load_extension takes (db file entry)'⎕SIGNAL 8
+      :EndIf
+      (db file entry)←arg
+      :If ~(0=≢⍴db)∧(⎕DR db)∊83 163 323 645 1287 11
+          'load_extension: db must be a connection handle'⎕SIGNAL 8
+      :EndIf
+      :If ~istext file
+          'file name must be a character vector'⎕SIGNAL 8
+      :EndIf
+      :If ~istext entry
+          'entry point must be a character vector'⎕SIGNAL 8
+      :EndIf
+      'file name'chknul file
+      'entry point'chknul entry
+      chkloadext'load_extension'
+      chkdb db
+      :If 0=≢entry
+          (r p)←sqlite3_load_extension db file 0 0
+      :Else
+          (r p)←sqlite3_load_extension_proc db file entry 0
+      :EndIf
+      :If r≠SQLITE_OK
+          ⍝ The reason comes back in memory sqlite3 allocated and the
+          ⍝ caller frees. It is not on the connection.
+          ⍝ Freed before it is decoded: sqlite3 cuts the text at a byte
+          ⍝ count, which can split a character, and nothing may come
+          ⍝ between the read and the release.
+          msg←''
+          :If p≠0
+              msg←,get(len p)p(len p)
+              sqlite3_free p
+              msg←cutstr msg
+          :EndIf
+          (sqlmsg r msg)⎕SIGNAL 11
+      :EndIf
     ∇
 
     ∇ r←limit(db id newVal)
@@ -2561,6 +2670,25 @@
           l←len p
           r←'UTF-8'⎕UCS get l p l
       :endif
+    ∇
+
+    ∇ r←cutstr bytes;at;lead;need
+      ⍝ Decode UTF-8 that may have been cut inside its last character: an
+      ⍝ incomplete last character is dropped. Bytes that are not UTF-8 for
+      ⍝ any other reason come back one character each.
+      lead←⍸192≤bytes
+      :If 0<≢lead
+          at←⊃⌽lead
+          need←2+(224≤bytes[at])+240≤bytes[at]
+          :If (248>bytes[at])∧need>(≢bytes)-at
+              bytes←at↑bytes
+          :EndIf
+      :EndIf
+      :Trap 11
+          r←'UTF-8'⎕UCS bytes
+      :Else
+          r←⎕UCS bytes
+      :EndTrap
     ∇
 
     ∇ r←isblob val

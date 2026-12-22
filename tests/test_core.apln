@@ -650,7 +650,7 @@
       r,←'blob_open' 'blob_bytes' 'blob_read' 'chkblob' 'blob_find' 'exact64'
       r,←'backup_init' 'backup_find' 'backup_step' 'backup_remaining' 'backup_pagecount'
       r,←'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index'
-      r,←'rcsym' 'sqlmsg' 'cstr' 'isblob' 'isbytes' 'istext' 'dylibext' 'nonfinite' 'valclass'
+      r,←'rcsym' 'sqlmsg' 'cstr' 'cutstr' 'isblob' 'isbytes' 'istext' 'dylibext' 'nonfinite' 'valclass'
       r,←'busy_find' 'busy_slot' 'hook_noun' 'hook_addr' 'hook_find' 'hook_slot'
       r,←⊂'timeout_find'
       r,←'tag' 'untag'
@@ -671,6 +671,7 @@
       r←'bind_text' 'bind_int' 'bind_int64' 'bind_double' 'bind_null' 'bind_blob' 'bind' 'finalize' 'reset' 'clear_bindings' 'busy_timeout' 'extended_result_codes'
       r,←'busy_handler' 'delete_busy_handler' 'create_function' 'create_aggregate' 'delete_function'
       r,←'bind_zeroblob' 'blob_write' 'blob_reopen' 'blob_close' 'backup_finish'
+      r,←'enable_load_extension' 'load_extension'
     ∇
 
     ∇ r←ShyEmpty
@@ -682,7 +683,7 @@
 
     ∇ r←NoResult
       ⍝ Nothing to return: these check and discard, or signal, or declare.
-      r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx' 'chkdb' 'chkfn' 'chkshim'
+      r←'init' 'errdb' 'close' 'exec' 'chknul' 'chkidx' 'chkdb' 'chkfn' 'chkshim' 'chkloadext' 'noloadext'
       r,←'update_hook' 'commit_hook' 'rollback_hook' 'delete_update_hook' 'delete_commit_hook' 'delete_rollback_hook'
       r,←'hook_register' 'hook_unregister' 'hook_call' 'busy_relay' 'busy_call' 'udf_relay' 'udf_call' 'udf_result'
       r,←'progress_handler' 'delete_progress_handler'

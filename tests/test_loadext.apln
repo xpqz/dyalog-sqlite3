@@ -1,0 +1,338 @@
+:Namespace test_loadext
+⍝ Loading a compiled extension: enable_load_extension, load_extension.
+⍝
+⍝ The extension is tests/ext/helloext.c, compiled here to a file of its own
+⍝ under $TMPDIR. A failed load reports its reason in memory sqlite3
+⍝ allocates for the purpose, not on the connection, so each failure is
+⍝ checked by its whole message.
+⍝
+⍝ A library built without extension loading does not export the two
+⍝ functions. The macOS system library is one, and the last test binds it in
+⍝ a namespace of its own.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Err←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣⍺⍺ ⍵}
+
+    ∇ r←DecNear n;⎕FR
+      ⍝ A 128-bit decimal that differs from n below F8's precision.
+      ⎕FR←1287
+      r←n+1E¯30
+    ∇
+
+    ∇ spec Says got;en;text
+      (en text)←spec
+      T.Eq(en text)got
+    ∇
+
+    ∇ r←Headers dummy;c;here
+      ⍝ The directory holding sqlite3ext.h for the library under test:
+      ⍝ beside it as a Homebrew or autoconf install lays it out, or as an
+      ⍝ unpacked amalgamation does. The macOS SDK's copy will not do: it
+      ⍝ calls sqlite3 directly and does not go through the routine table
+      ⍝ an extension is handed.
+      here←(-⊥⍨'/'≠T.Lib)↓T.Lib
+      :For c :In (here,'../include')(here,'src')(¯1↓here)
+          :If ⎕NEXISTS c,'/sqlite3ext.h'
+              r←c
+              :Return
+          :EndIf
+      :EndFor
+      ('no sqlite3ext.h found beside ',T.Lib)⎕SIGNAL 11
+    ∇
+
+    ∇ r←Built dummy;dir;out
+      ⍝ The compiled extension. Each test builds it and deletes it; one
+      ⍝ fixed name, so a test that dies first leaves a single file for
+      ⍝ the next build to overwrite.
+      dir←2 ⎕NQ'.' 'GetEnvironment' 'TMPDIR'
+      :If 0=≢dir
+          dir←'/tmp/'
+      :EndIf
+      :If '/'≠⊃⌽dir
+          dir,←'/'
+      :EndIf
+      out←dir,'dyalog-sqlite3-helloext.dylib'
+      {}⎕SH'cc -dynamiclib -O2 -Wall -Wextra -fPIC -I''',(Headers ⍬),''' -o ''',out,''' ''',T.Root,'/tests/ext/helloext.c'''
+      r←out
+    ∇
+
+    ∇ r←Ask(db sql);sh
+      ⍝ The one value sql answers, or the fault as (⎕EN message).
+      :Trap 0
+          sh←sqlite3.prepare_v2 db sql
+          r←⊃,sqlite3.table sh
+          {}sqlite3.finalize sh
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ Test_an_extension_loads_once_loading_is_enabled;before;db;ext;got;rc
+      ext←Built ⍬
+      db←sqlite3.open':memory:'
+      before←Ask db'SELECT hello()'
+      rc←sqlite3.enable_load_extension db 1
+      rc,←sqlite3.load_extension db ext''
+      got←Ask db'SELECT hello()'
+      sqlite3.close db
+      {}⎕NDELETE ext
+      ⍝ The control: no such function before the load.
+      T.Ok 'no such function before the load'(∨/'no such function: hello'⍷1⊃before)
+      T.Eq'hello'got
+      T.Eq(2⍴sqlite3.SQLITE_OK)rc
+    ∇
+
+    ∇ Test_load_extension_is_refused_until_enabled;db;ext;got
+      ext←Built ⍬
+      db←sqlite3.open':memory:'
+      got←⊂sqlite3.load_extension Err db ext''
+      {}sqlite3.enable_load_extension db 1
+      {}sqlite3.enable_load_extension db 0
+      got,←⊂sqlite3.load_extension Err db ext''
+      got,←⊂Ask db'SELECT hello()'
+      sqlite3.close db
+      {}⎕NDELETE ext
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 0⊃got
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 1⊃got
+      T.Ok 'still no such function'(∨/'no such function: hello'⍷1⊃2⊃got)
+    ∇
+
+    ∇ Test_load_extension_runs_the_entry_point_it_is_given;db;ext;got
+      ⍝ The named entry point registers hello2 and not hello.
+      ext←Built ⍬
+      db←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      {}sqlite3.load_extension db ext'helloext_second'
+      got←⊂Ask db'SELECT hello2()'
+      got,←⊂Ask db'SELECT hello()'
+      sqlite3.close db
+      {}⎕NDELETE ext
+      T.Eq'hello again'(0⊃got)
+      T.Ok 'the default entry point did not run'(∨/'no such function: hello'⍷1⊃1⊃got)
+    ∇
+
+    ∇ Test_loading_is_enabled_per_connection;db;ext;got;other
+      ext←Built ⍬
+      db←sqlite3.open':memory:' ⋄ other←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      got←⊂sqlite3.load_extension Err other ext''
+      {}sqlite3.load_extension db ext''
+      got,←⊂Ask other'SELECT hello()'
+      got,←⊂Ask db'SELECT hello()'
+      sqlite3.close db
+      sqlite3.close other
+      {}⎕NDELETE ext
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 0⊃got
+      T.Ok 'not loaded into the other connection'(∨/'no such function: hello'⍷1⊃1⊃got)
+      T.Eq'hello'(2⊃got)
+    ∇
+
+    ∇ Test_a_failed_load_gives_the_reason_sqlite3_allocated;db;ext;got;planted
+      ⍝ None of these reasons is on the connection, whose own message is
+      ⍝ planted first to show it is not the one reported.
+      ext←Built ⍬
+      db←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      planted←Ask db'SELECT * FROM nosuch'
+      got←⊂sqlite3.load_extension Err db ext'helloext_refuses'
+      got,←⊂sqlite3.load_extension Err db ext'no_such_entry'
+      got,←⊂sqlite3.load_extension Err db'/nonexistent/dir/ext' ''
+      got,←⊂Ask db'SELECT 1'
+      sqlite3.close db
+      {}⎕NDELETE ext
+      T.Ok 'a stale message was on the connection'(∨/'no such table'⍷1⊃planted)
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: error during initialization: helloext says no')(0⊃got)
+      T.Eq 11(⊃1⊃got)
+      T.Ok 'the missing entry point is named'(∨/'no_such_entry'⍷1⊃1⊃got)
+      T.Eq 11(⊃2⊃got)
+      T.Ok 'the missing file is named'(∨/'/nonexistent/dir/ext'⍷1⊃2⊃got)
+      ⍝ The connection is none the worse.
+      T.Eq 1(3⊃got)
+    ∇
+
+    ∇ Test_a_failed_load_frees_its_message;alloc;db;free;i;m0;m1;m2;mem;p
+      ⍝ The control is an allocation the counter must see, so that a
+      ⍝ library with memory statistics off does not pass on two zeros.
+      'mem'⎕NA'I8 ',T.Lib,'|sqlite3_memory_used'
+      'alloc'⎕NA'P ',T.Lib,'|sqlite3_malloc I4'
+      'free'⎕NA T.Lib,'|sqlite3_free P'
+      db←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      {}sqlite3.load_extension Err db'/nonexistent/ext' ''
+      m0←mem
+      p←alloc 4096 ⋄ m1←mem ⋄ free p
+      :For i :In ⍳50
+          {}sqlite3.load_extension Err db'/nonexistent/ext' ''
+      :EndFor
+      m2←mem
+      sqlite3.close db
+      T.Ok 'sqlite3_memory_used counts an allocation (memory statistics on)'(m1>m0)
+      T.Eq m0 m2
+    ∇
+
+    ∇ Test_a_reason_cut_inside_a_character_is_still_the_reason;db;got;n
+      ⍝ sqlite3 cuts the loader's text at a byte count. Over this run of
+      ⍝ path lengths the cut falls inside a two-byte character for some.
+      db←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      got←⍬
+      :For n :In 28+⍳10
+          got,←⊂sqlite3.load_extension Err db('/nonexistent/',n⍴'é')''
+      :EndFor
+      sqlite3.close db
+      T.Eq(10⍴11)(⊃¨got)
+      T.Ok 'each is sqlite3''s reason'(∧/{∨/'Sqlite3 error: SQLITE_ERROR: dlopen('⍷1⊃⍵}¨got)
+      ⍝ Decoded, not passed through byte for byte: the path's own
+      ⍝ character is there and the lead byte of its encoding is not.
+      T.Ok 'the path is in each'(∧/{'é'∊1⊃⍵}¨got)
+      T.Eq(10⍴0)({(⎕UCS 195)∊1⊃⍵}¨got)
+    ∇
+
+    ∇ Test_every_way_of_opening_starts_with_loading_off;db;got;v2
+      ⍝ No extension is built: the refusal comes before any file is
+      ⍝ looked for. The control is the same load once enabled, which then
+      ⍝ gets as far as the missing file.
+      db←sqlite3.open':memory:'
+      v2←sqlite3.open_v2':memory:'(sqlite3.SQLITE_OPEN_READWRITE+sqlite3.SQLITE_OPEN_CREATE)''
+      got←⊂sqlite3.load_extension Err db'/nonexistent/ext' ''
+      got,←⊂sqlite3.load_extension Err v2'/nonexistent/ext' ''
+      {}sqlite3.enable_load_extension v2 1
+      got,←⊂sqlite3.load_extension Err v2'/nonexistent/ext' ''
+      sqlite3.close db
+      sqlite3.close v2
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 0⊃got
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 1⊃got
+      T.Ok 'enabled, the file is looked for'(∨/'/nonexistent/ext'⍷1⊃2⊃got)
+    ∇
+
+    ∇ Test_noloadext_turns_loading_off;db;got
+      ⍝ What open and open_v2 call on a new connection, here on one that
+      ⍝ has loading on, as a library built with it on would hand over.
+      db←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      got←⊂sqlite3.load_extension Err db'/nonexistent/ext' ''
+      sqlite3.noloadext db
+      got,←⊂sqlite3.load_extension Err db'/nonexistent/ext' ''
+      sqlite3.close db
+      T.Ok 'on: the file is looked for'(∨/'/nonexistent/ext'⍷1⊃0⊃got)
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 1⊃got
+    ∇
+
+    ∇ Test_before_init_the_library_is_not_blamed;a;got;ns
+      ⍝ As any other wrapper before init: the binding is not there yet.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      got←⊂{0::⎕DMX.EN ⋄ 0⊣a.enable_load_extension ⍵}1 1
+      got,←⊂{0::⎕DMX.EN ⋄ 0⊣a.load_extension ⍵}1 'x' ''
+      T.Eq(6 6)got
+    ∇
+
+    ∇ Test_cutstr_drops_only_an_incomplete_last_character;all;got;k;s;want
+      ⍝ One, two, three and four byte characters, cut at every byte.
+      s←'a',(⎕UCS 233 8364 128512),'b'
+      all←'UTF-8'⎕UCS s
+      T.Eq 11(≢all)
+      got←want←⍬
+      :For k :In ⍳1+≢all
+          got,←⊂sqlite3.cutstr k↑all
+          want,←⊂s↑⍨+/k≥+\≢¨'UTF-8'∘⎕UCS¨s
+      :EndFor
+      T.Eq want got
+      ⍝ Not UTF-8 at all: every byte is kept, one character each.
+      T.Eq(⎕UCS 97 255 98)(sqlite3.cutstr 97 255 98)
+    ∇
+
+    ∇ Test_enable_load_extension_refuses_bad_arguments;db;got
+      db←sqlite3.open':memory:'
+      got←⊂sqlite3.enable_load_extension Err db
+      got,←⊂sqlite3.enable_load_extension Err'ab'
+      got,←⊂sqlite3.enable_load_extension Err 2 1⍴db 1
+      got,←⊂sqlite3.enable_load_extension Err db 1 1
+      got,←⊂sqlite3.enable_load_extension Err(,db)1
+      got,←⊂sqlite3.enable_load_extension Err'd' 1
+      got,←⊂sqlite3.enable_load_extension Err db 2
+      got,←⊂sqlite3.enable_load_extension Err db(1+1E¯15)
+      got,←⊂sqlite3.enable_load_extension Err db(DecNear 1)
+      got,←⊂sqlite3.enable_load_extension Err db'y'
+      got,←⊂sqlite3.enable_load_extension Err 0 1
+      sqlite3.close db
+      8 'enable_load_extension takes (db onoff)'Says 0⊃got
+      8 'enable_load_extension takes (db onoff)'Says 1⊃got
+      8 'enable_load_extension takes (db onoff)'Says 2⊃got
+      8 'enable_load_extension takes (db onoff)'Says 3⊃got
+      8 'enable_load_extension: db must be a connection handle'Says 4⊃got
+      8 'enable_load_extension: db must be a connection handle'Says 5⊃got
+      8 'enable_load_extension: onoff must be 0 or 1'Says 6⊃got
+      8 'enable_load_extension: onoff must be 0 or 1'Says 7⊃got
+      8 'enable_load_extension: onoff must be 0 or 1'Says 8⊃got
+      8 'enable_load_extension: onoff must be 0 or 1'Says 9⊃got
+      T.Eq(11 'Sqlite3 error: SQLITE_MISUSE')(10⊃got)
+    ∇
+
+    ∇ Test_load_extension_refuses_bad_arguments;db;ext;got
+      ext←Built ⍬
+      db←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      got←⊂sqlite3.load_extension Err db ext
+      got,←⊂sqlite3.load_extension Err'abc'
+      got,←⊂sqlite3.load_extension Err 3 1⍴db ext''
+      got,←⊂sqlite3.load_extension Err(,db)ext''
+      got,←⊂sqlite3.load_extension Err'd'ext''
+      got,←⊂sqlite3.load_extension Err db 5''
+      got,←⊂sqlite3.load_extension Err db ext 5
+      got,←⊂sqlite3.load_extension Err db(ext,(⎕UCS 0),'x')''
+      got,←⊂sqlite3.load_extension Err db ext('a',(⎕UCS 0),'b')
+      got,←⊂sqlite3.load_extension Err 0 ext''
+      got,←⊂Ask db'SELECT hello()'
+      sqlite3.close db
+      {}⎕NDELETE ext
+      8 'load_extension takes (db file entry)'Says 0⊃got
+      8 'load_extension takes (db file entry)'Says 1⊃got
+      8 'load_extension takes (db file entry)'Says 2⊃got
+      8 'load_extension: db must be a connection handle'Says 3⊃got
+      8 'load_extension: db must be a connection handle'Says 4⊃got
+      8 'file name must be a character vector'Says 5⊃got
+      8 'entry point must be a character vector'Says 6⊃got
+      T.Eq 8(⊃7⊃got)
+      T.Eq 8(⊃8⊃got)
+      T.Eq(11 'Sqlite3 error: SQLITE_MISUSE')(9⊃got)
+      ⍝ Nothing was loaded along the way.
+      T.Ok 'nothing loaded'(∨/'no such function: hello'⍷1⊃10⊃got)
+    ∇
+
+    ∇ Test_a_library_without_extension_loading_says_so;a;db;got;had;ns;omits
+      ⍝ The macOS system library, in a namespace of its own, bound after
+      ⍝ a library that does load extensions. init must succeed on it, the
+      ⍝ names the first init declared must be gone, and the two functions
+      ⍝ must refuse and not reach for a symbol that is not there.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib
+      had←a.⎕NC'sqlite3_load_extension' 'sqlite3_enable_load_extension' 'sqlite3_load_extension_proc'
+      a.init'libsqlite3.dylib'
+      omits←a.compileoption_used'OMIT_LOAD_EXTENSION'
+      :If ~omits
+          ⍝ A system library that can load extensions: nothing to test.
+          :Return
+      :EndIf
+      db←a.open':memory:'
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣a.enable_load_extension ⍵}db 1
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣a.load_extension ⍵}db'x' ''
+      got,←⊂a.⎕NC'sqlite3_load_extension' 'sqlite3_enable_load_extension' 'sqlite3_load_extension_proc'
+      a.close db
+      ⍝ And back: the next init on a library that has them finds them.
+      a.init T.Lib
+      db←a.open':memory:'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣a.load_extension ⍵}db'x' ''
+      a.close db
+      T.Ok 'the first library declared them'(∧/3=⌊had)
+      11 'enable_load_extension: this sqlite3 library was built without extension loading'Says 0⊃got
+      11 'load_extension: this sqlite3 library was built without extension loading'Says 1⊃got
+      T.Eq(0 0 0)(2⊃got)
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 3⊃got
+    ∇
+
+:EndNamespace

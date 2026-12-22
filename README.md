@@ -864,6 +864,35 @@ code alone, `SQLITE_MISUSE` and `SQLITE_ERROR` respectively.
 `stmt_status` refuses one itself, with `⎕EN` 8, as sqlite3 does not
 check it. A NULL connection or statement signals `SQLITE_MISUSE`.
 
+## Loading extensions
+
+A compiled sqlite3 extension is loaded into one connection, after that
+connection has been told to allow it:
+
+```apl
+      sqlite3.enable_load_extension db 1
+      sqlite3.load_extension db '/path/to/extension.dylib' ''
+      sqlite3.enable_load_extension db 0
+```
+
+- `enable_load_extension (db onoff)` turns loading on (1) or off (0)
+  for this connection. It is off when a connection is opened, also on
+  a library built to open connections with it on: `open` and `open_v2`
+  turn it off.
+- `load_extension (db file entry)` loads `file`. `entry` names the
+  extension's entry point; `''` leaves sqlite3 to find it, as
+  `sqlite3_extension_init` or from the file's name. A failure signals
+  with sqlite3's reason, `not authorized` while loading is off.
+
+An extension is native code run inside the interpreter's process, which
+is why loading is off until asked for. While it is on, SQL run on the
+connection can load one too, through the SQL function
+`load_extension()`; turn it off again once the extension is loaded.
+
+A library built without extension loading, as the macOS system one is,
+has neither function: both signal `⎕EN` 11 saying so, and `init` works
+on it as before.
+
 ## Reusing a statement
 
 `sqlite3.reset` rewinds a statement for another run, and bindings survive.
@@ -904,11 +933,13 @@ prints nothing, and callers who want the code assign it or prefix with
 `clear_bindings`, `busy_timeout`, `extended_result_codes`,
 `busy_handler`, `delete_busy_handler`, `create_function`,
 `create_aggregate`, `delete_function`, `blob_write`, `blob_reopen`,
-`blob_close` and `backup_finish`.
+`blob_close`, `backup_finish`, `enable_load_extension` and
+`load_extension`.
 
 Shy does not mean unchecked. The `bind_*` family, `busy_timeout`,
 `extended_result_codes`, `busy_handler`, `delete_busy_handler`,
-`blob_write`, `blob_reopen` and the function registration calls route a
+`blob_write`, `blob_reopen`, `enable_load_extension`,
+`load_extension` and the function registration calls route a
 non-`SQLITE_OK` code through
 sqlite3's own error message and SIGNAL it, so their shy result is a
 confirmation rather than the error report. `finalize`, `reset` and

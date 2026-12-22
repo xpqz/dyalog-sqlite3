@@ -244,6 +244,18 @@
       T.Eq(1 1 1)got
     ∇
 
+    ∇ Test_noshim_load_extension_is_refused_until_enabled;db;got
+      ⍝ The declarations are base ones. No extension is built here: the
+      ⍝ refusal is sqlite3's own and needs no file.
+      db←Fixture
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.load_extension ⍵}db'/nonexistent/ext' ''
+      {}sqlite3.enable_load_extension db 1
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.load_extension ⍵}db'/nonexistent/ext' ''
+      sqlite3.close db
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: not authorized')(0⊃got)
+      T.Ok 'enabled, the file is looked for'(∨/'/nonexistent/ext'⍷1⊃1⊃got)
+    ∇
+
     ∇ Test_noshim_metadata_of_a_column;db
       ⍝ Both forms, because they are two declarations: a named database and
       ⍝ the empty name that searches them all.
