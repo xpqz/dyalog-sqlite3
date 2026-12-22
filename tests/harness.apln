@@ -49,6 +49,7 @@
       ⍝ both ways round, which is what catches a declaration added to init and
       ⍝ forgotten here.
       r←'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_busy_exec'
+      r,←'sqlite3apl_reset' 'sqlite3apl_finalize'
       r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
       r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'

@@ -57,6 +57,19 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_noshim_reset_and_finalize_are_the_raw_calls;db;rc;sh
+      ⍝ With a shim both go through it; without one neither may. Named to
+      ⍝ sort BEFORE Test_noshim_switch_to_shim_enables_a_udf.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db 'SELECT 1 UNION ALL SELECT 2'
+      rc←sqlite3.step sh
+      rc,←sqlite3.reset sh
+      rc,←sqlite3.step sh
+      rc,←sqlite3.finalize sh
+      sqlite3.close db
+      T.Eq sqlite3.(SQLITE_ROW SQLITE_OK SQLITE_ROW SQLITE_OK)rc
+    ∇
+
     ∇ Test_noshim_step_and_row;db;sh
       ⍝ step over the raw path returns ROW then DONE, and row reads a row.
       db←Fixture

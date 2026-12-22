@@ -685,7 +685,7 @@
       r,←'hook_register' 'hook_unregister' 'hook_call' 'busy_relay' 'busy_call' 'udf_relay' 'udf_call' 'udf_result'
       r,←'progress_handler' 'delete_progress_handler'
       r,←'trace_v2' 'delete_trace_v2'
-      r,←'timeout_forget' 'blob_note'
+      r,←'timeout_forget' 'blob_note' 'agg_release'
     ∇
 
     ∇ r←Join names

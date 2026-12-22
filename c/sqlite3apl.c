@@ -103,12 +103,34 @@ static void udf_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     udf_invoke(ctx, argc, argv, UDF_STEP);
 }
 
+/* The release relay. Non-NULL only while sqlite3apl_reset or
+ * sqlite3apl_finalize is on the stack. Those two can run an xFinal, for an
+ * aggregate still in flight on the statement, and nothing else of the
+ * caller's: a trigger program stopped by RAISE(IGNORE) leaves its aggregate
+ * unfinished, and RETURNING then hands back a row with it pending. The APL
+ * side must hear of that xFinal to release the accumulator, and must hear of
+ * nothing more, so this is a second pointer and not udf_cb: with udf_cb set,
+ * a commit completed by the reset would be offered to a commit hook, and
+ * the hook dispatchers would run under two calls that are documented not to
+ * run them. Only udf_final reads it. */
+static apl_udf_cb final_cb;
+
 /* xFinal takes no arguments: an aggregate's values were all delivered to
  * xStep. sqlite3 calls it exactly once per aggregate instance, INCLUDING for
  * an instance whose statement was abandoned before the aggregate produced a
  * value, which is what makes it the one place an APL-side accumulator can be
- * released. */
+ * released. Under exec, step and busy_exec that goes through the ordinary
+ * relay; under reset and finalize, through the release relay, cleared around
+ * the call for the reason udf_invoke clears its own. */
 static void udf_final(sqlite3_context *ctx) {
+    apl_udf_cb cb = final_cb;
+
+    if (!udf_cb && cb) {
+        final_cb = 0;
+        cb((uintptr_t)(void *)ctx, 0, 0, UDF_FINAL);
+        final_cb = cb;
+        return;
+    }
     udf_invoke(ctx, 0, 0, UDF_FINAL);
 }
 
@@ -402,6 +424,28 @@ int sqlite3apl_step(sqlite3_stmt *stmt, void *ucb) {
     udf_cb = (apl_udf_cb)ucb;
     rc = sqlite3_step(stmt);
     udf_cb = saved;
+    return rc;
+}
+
+/* sqlite3_reset and sqlite3_finalize with the release relay live. The
+ * result is sqlite3's own, unchanged. */
+int sqlite3apl_reset(sqlite3_stmt *stmt, void *rcb) {
+    apl_udf_cb saved = final_cb;
+    int rc;
+
+    final_cb = (apl_udf_cb)rcb;
+    rc = sqlite3_reset(stmt);
+    final_cb = saved;
+    return rc;
+}
+
+int sqlite3apl_finalize(sqlite3_stmt *stmt, void *rcb) {
+    apl_udf_cb saved = final_cb;
+    int rc;
+
+    final_cb = (apl_udf_cb)rcb;
+    rc = sqlite3_finalize(stmt);
+    final_cb = saved;
     return rc;
 }
 

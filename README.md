@@ -271,6 +271,12 @@ Two more things:
   **not** run: sqlite3 unwinds the aggregate, and running the final
   function then would replace the real diagnostic with whatever the
   cleanup produced.
+- `reset` and `finalize` release an aggregate that is still
+  accumulating, without running `final`. A statement can be abandoned in
+  that state when a trigger body stopped by `RAISE(IGNORE)` leaves an
+  aggregate unfinished and the statement has `RETURNING`. Stepped to
+  `SQLITE_DONE` instead, or run through `exec`, the same aggregate gets
+  its `final`, on what it had accumulated.
 - **`delete_function db name nargs` unregisters an aggregate** exactly as
   it unregisters a scalar function; there is no separate call. An
   aggregate cannot be used as a *window* function — sqlite3 refuses that

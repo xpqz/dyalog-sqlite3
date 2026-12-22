@@ -882,6 +882,162 @@
       sqlite3.close db
     ∇
 
+    ∇ db←Triggered
+      ⍝ An aggregate inside a trigger body, left unfinished by
+      ⍝ RAISE(IGNORE): the trigger program stops at the third row of u,
+      ⍝ before its aggregate is finalized, and the statement that fired it
+      ⍝ carries on. With RETURNING that statement then hands back a row
+      ⍝ while the accumulator is still claimed.
+      db←sqlite3.open ':memory:'
+      sqlite3.exec db 'CREATE TABLE u (k INTEGER, y INTEGER)'
+      sqlite3.exec db 'INSERT INTO u VALUES (0,10),(0,20),(1,30),(2,40),(2,50)'
+      sqlite3.exec db 'CREATE TABLE v (x INTEGER)'
+      sqlite3.exec db 'INSERT INTO v VALUES (0)'
+      sqlite3.create_aggregate db 'aplpeek' 1 'Peek' 'IdSeen'
+      sqlite3.exec db 'CREATE TRIGGER ti AFTER INSERT ON v BEGIN SELECT aplpeek(CASE WHEN y>=30 THEN RAISE(IGNORE) ELSE y END) FROM u; END'
+      sqlite3.exec db 'CREATE TRIGGER tu AFTER UPDATE ON v BEGIN SELECT aplpeek(CASE WHEN y>=30 THEN RAISE(IGNORE) ELSE y END) FROM u; END'
+    ∇
+
+    ∇ sql Abandoned how;after;db;held;rc;seen;sh
+      ⍝ reset and finalize run sqlite3's xFinal for an aggregate still in
+      ⍝ flight. That is the only notice the library gets, and it has to
+      ⍝ release the accumulator on it: the final function is not run,
+      ⍝ because there is nowhere for its value to go.
+      db←Triggered ⋄ Seen←⍬
+      sh←sqlite3.prepare_v2 db sql
+      rc←sqlite3.step sh
+      held←LiveAcc ⍬
+      :If how≡'reset'
+          rc,←sqlite3.reset sh
+          after←LiveAcc ⍬
+      :Else
+          after←0
+      :EndIf
+      rc,←sqlite3.finalize sh
+      after,←LiveAcc ⍬
+      sqlite3.close db
+      seen←Seen
+      ⍝ A slot left claimed would fail every later test in the run.
+      sqlite3.agg_acc←0⍴sqlite3.agg_acc
+      T.Eq(sqlite3.SQLITE_ROW,(¯1+≢rc)⍴sqlite3.SQLITE_OK)rc
+      T.Ok 'the aggregate stepped'(0<+/{0=≡⍵}¨seen)
+      ⍝ The control: the statement really was waiting on a row with an
+      ⍝ accumulator claimed.
+      T.Eq 1 held
+      T.Eq(0 0)after
+      T.Ok 'the final function was not run'(~(⊂'final')∊seen)
+    ∇
+
+    ∇ Test_finalize_releases_an_accumulator_left_in_flight
+      'INSERT INTO v VALUES (1) RETURNING x'Abandoned'finalize'
+    ∇
+
+    ∇ Test_reset_releases_an_accumulator_left_in_flight
+      'INSERT INTO v VALUES (1) RETURNING x'Abandoned'reset'
+    ∇
+
+    ∇ Test_finalize_releases_an_accumulator_left_in_flight_by_an_update
+      'UPDATE v SET x=x+1 RETURNING x'Abandoned'finalize'
+    ∇
+
+    ∇ Test_reset_releases_an_accumulator_left_in_flight_by_an_update
+      'UPDATE v SET x=x+1 RETURNING x'Abandoned'reset'
+    ∇
+
+    ∇ Test_a_statement_reset_with_an_accumulator_in_flight_runs_again;db;live;rc;seen;sh
+      ⍝ After the release the statement is as good as new: stepped to the
+      ⍝ end, its trigger's aggregate is released by the step, as ever.
+      db←Triggered ⋄ Seen←⍬
+      sh←sqlite3.prepare_v2 db 'INSERT INTO v VALUES (1) RETURNING x'
+      rc←sqlite3.step sh
+      rc,←sqlite3.reset sh
+      rc,←sqlite3.step sh
+      rc,←sqlite3.step sh
+      live←LiveAcc ⍬
+      rc,←sqlite3.finalize sh
+      live,←LiveAcc ⍬
+      sqlite3.close db
+      sqlite3.agg_acc←0⍴sqlite3.agg_acc
+      T.Eq sqlite3.(SQLITE_ROW SQLITE_OK SQLITE_ROW SQLITE_DONE SQLITE_OK)rc
+      T.Eq(0 0)live
+    ∇
+
+    ∇ Test_reset_releases_every_accumulator_left_in_flight;db;live;rc;sh
+      ⍝ Two aggregates in the abandoned trigger program, so two xFinal
+      ⍝ calls inside one reset.
+      db←Triggered ⋄ Seen←⍬
+      sqlite3.exec db 'DROP TRIGGER ti'
+      sqlite3.exec db 'CREATE TRIGGER ti AFTER INSERT ON v BEGIN SELECT aplpeek(CASE WHEN y>=30 THEN RAISE(IGNORE) ELSE y END), aplpeek(y) FROM u; END'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO v VALUES (1) RETURNING x'
+      rc←sqlite3.step sh
+      live←LiveAcc ⍬
+      rc,←sqlite3.reset sh
+      live,←LiveAcc ⍬
+      rc,←sqlite3.finalize sh
+      sqlite3.close db
+      sqlite3.agg_acc←0⍴sqlite3.agg_acc
+      T.Eq sqlite3.(SQLITE_ROW SQLITE_OK SQLITE_OK)rc
+      T.Eq(2 0)live
+    ∇
+
+    ∇ r←FinalSeen acc
+      Seen,←⊂'final'acc
+      r←acc
+    ∇
+
+    ∇ Test_finalize_releases_only_its_own_statements_accumulator;a;b;db;live;rc;seen
+      ⍝ Two statements wait on a row, each with an accumulator that has
+      ⍝ counted two rows. Finalizing one leaves the other's alone: stepped
+      ⍝ to the end, its final function is handed that count.
+      db←Triggered ⋄ Seen←⍬
+      sqlite3.create_aggregate db 'aplwatch' 1 'Watch' 'FinalSeen'
+      sqlite3.exec db 'DROP TRIGGER ti'
+      sqlite3.exec db 'CREATE TRIGGER ti AFTER INSERT ON v BEGIN SELECT aplwatch(CASE WHEN y>=30 THEN RAISE(IGNORE) ELSE y END) FROM u; END'
+      a←sqlite3.prepare_v2 db 'INSERT INTO v VALUES (1) RETURNING x'
+      b←sqlite3.prepare_v2 db 'INSERT INTO v VALUES (2) RETURNING x'
+      rc←sqlite3.step a
+      rc,←sqlite3.step b
+      live←LiveAcc ⍬
+      rc,←sqlite3.finalize a
+      live,←LiveAcc ⍬
+      Seen←⍬
+      rc,←sqlite3.step b
+      live,←LiveAcc ⍬
+      seen←Seen
+      rc,←sqlite3.finalize b
+      sqlite3.close db
+      sqlite3.agg_acc←0⍴sqlite3.agg_acc
+      T.Eq sqlite3.(SQLITE_ROW SQLITE_ROW SQLITE_OK SQLITE_DONE SQLITE_OK)rc
+      T.Eq(2 1 0)live
+      T.Eq(,⊂'final' 2)seen
+    ∇
+
+    ∇ r←OnCom db
+      r←1
+      Seen,←⊂'commit hook'
+    ∇
+
+    ∇ Test_the_release_at_finalize_is_not_a_relay_for_hooks;db;n;rc;seen;sh
+      ⍝ A commit that completes inside finalize is not offered to a
+      ⍝ commit hook, vetoing or otherwise. Releasing accumulators there
+      ⍝ must not change that: this hook would veto, and the row is stored.
+      db←Triggered ⋄ Seen←⍬
+      sqlite3.commit_hook db 'OnCom'
+      sh←sqlite3.prepare_v2 db 'INSERT INTO v VALUES (1) RETURNING x'
+      rc←sqlite3.step sh
+      rc,←sqlite3.finalize sh
+      seen←Seen
+      sqlite3.delete_commit_hook db
+      sh←sqlite3.prepare_v2 db 'SELECT count(*) FROM v'
+      n←⊃,sqlite3.table sh
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      sqlite3.agg_acc←0⍴sqlite3.agg_acc
+      T.Eq sqlite3.(SQLITE_ROW SQLITE_OK)rc
+      T.Ok 'the hook did not run'(~(⊂'commit hook')∊seen)
+      T.Eq 2 n
+    ∇
+
     ∇ Test_an_apl_aggregate_is_refused_as_a_window_function;db;got
       ⍝ A window function hands back rows while its aggregate is still
       ⍝ accumulating, which is the one arrangement that would leave an
@@ -895,15 +1051,13 @@
     ∇
 
     ∇ Test_no_accumulator_is_live_while_a_statement_waits_on_a_row;db;err;live;q;rc;sh;shapes
-      ⍝ reset and finalize are raw bindings with no relay live. An xFinal
-      ⍝ that fired inside one of them could not reach APL, and its
-      ⍝ accumulator would stay claimed for good. What keeps that from
-      ⍝ happening is sqlite3's code generator, not this library: it
-      ⍝ finishes every aggregate before it hands back the row built from
-      ⍝ it, so a statement abandoned on a row has none in flight. That is
-      ⍝ a property of the sqlite3 this was measured on, pinned here across
-      ⍝ the shapes that put an aggregate and a returned row in one
-      ⍝ statement, so that a release which changes it fails loudly.
+      ⍝ For a SELECT, sqlite3's code generator finishes every aggregate
+      ⍝ before it hands back the row built from it, so a query abandoned
+      ⍝ on a row has none in flight and reset and finalize have nothing
+      ⍝ to release. That is a property of the sqlite3 this was measured
+      ⍝ on, pinned here across the shapes that put an aggregate and a
+      ⍝ returned row in one query. The statements that DO wait on a row
+      ⍝ with an accumulator claimed are the Abandoned tests above.
       ⍝
       ⍝ Seen is the control: Peek records the live count from INSIDE each
       ⍝ step, where it must be at least 1, or the zeros below say nothing.

@@ -235,6 +235,7 @@
       ⍝ expunges it in two places: when no shim was given, and when the shim
       ⍝ turns out to be bound to a different libsqlite3 instance.
       r←'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_busy_exec'
+      r,←'sqlite3apl_reset' 'sqlite3apl_finalize'
       r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
       r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
@@ -719,6 +720,13 @@
       ⍝ int sqlite3apl_step(sqlite3_stmt *stmt, void *ucb)
       ⎕NA'I4 ',shim,'|sqlite3apl_step P ∇(P P P P)'
 
+      ⍝ int sqlite3apl_reset(sqlite3_stmt *stmt, void *rcb)
+      ⍝ int sqlite3apl_finalize(sqlite3_stmt *stmt, void *rcb)
+      ⍝ The raw calls with a relay that hears of one thing only: an xFinal
+      ⍝ for an aggregate still in flight on the statement.
+      ⎕NA'I4 ',shim,'|sqlite3apl_reset P ∇(P P P P)'
+      ⎕NA'I4 ',shim,'|sqlite3apl_finalize P ∇(P P P P)'
+
       ⍝ uintptr_t sqlite3apl_udf_addr(void)
       ⍝ uintptr_t sqlite3apl_xstep_addr(void)
       ⍝ uintptr_t sqlite3apl_xfinal_addr(void)
@@ -1150,7 +1158,13 @@
       ⍝ Rewind for reuse; bindings survive. The rc repeats the most recent
       ⍝ step's error code and the statement is reset regardless: data, like
       ⍝ step and finalize.
-      r ← sqlite3_reset sqlite3_stmt
+      ⍝ Through the shim when there is one, so that an aggregate still in
+      ⍝ flight on the statement gives up its accumulator: see agg_release.
+      :If has_shim
+          r ← sqlite3apl_reset sqlite3_stmt(⎕OR'agg_release')
+      :Else
+          r ← sqlite3_reset sqlite3_stmt
+      :EndIf
     ∇
 
     ∇ {r} ← clear_bindings sqlite3_stmt
@@ -1165,7 +1179,12 @@
       ⍝ the statement regardless, so it is a duplicate of an error the
       ⍝ caller already saw, about a handle that no longer exists. Returned as data, like
       ⍝ step; shy, because finalize is normally a statement-position call.
-      r ← sqlite3_finalize sqlite3_stmt
+      ⍝ Through the shim when there is one, for reset's reason.
+      :If has_shim
+          r ← sqlite3apl_finalize sqlite3_stmt(⎕OR'agg_release')
+      :Else
+          r ← sqlite3_finalize sqlite3_stmt
+      :EndIf
     ∇
 
     ∇ exec(db sql);cb_err;cb_kind;errmsg;msg;rc
@@ -2228,6 +2247,25 @@
       :For p :In peek_ptr argc argv(8×argc)
           r,←⊂udf_value p
       :EndFor
+    ∇
+
+    ∇ agg_release v;i
+      ⍝ Called by the shim from inside reset or finalize, when sqlite3 runs
+      ⍝ xFinal for an aggregate the statement left in flight. A statement
+      ⍝ can wait on a row with one pending: a trigger program stopped by
+      ⍝ RAISE(IGNORE) never finalizes its aggregate, and RETURNING hands a
+      ⍝ row back all the same. This xFinal is the only notice of that
+      ⍝ instance's end, so the accumulator is released here. The final
+      ⍝ function is not run: its value has nowhere to go.
+      ⍝
+      ⍝ 0⊃v is the sqlite3_context. Nothing may escape into C, and nothing
+      ⍝ is reported to sqlite3: there is no caller for an error to reach.
+      :Trap 0 1000
+          i←agg_find 0⊃v
+          :If i≥0
+              agg_acc[i]←⊂⍬
+          :EndIf
+      :EndTrap
     ∇
 
     ∇ r←agg_ctx ctx;i;p
