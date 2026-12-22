@@ -727,9 +727,11 @@ and so does `COMMIT` if the handle was opened for writing.
 
 A handle dies when its row is changed or deleted by other means, when a
 `blob_reopen` fails, or when a transaction is rolled back, if the
-handle was opened for writing or the rollback undoes a schema change. It learns of this at its next `blob_read`,
-`blob_write` or `blob_reopen`, which signals `SQLITE_ABORT`; `blob_bytes`
-answers 0 or the old size.
+handle was opened for writing or the rollback undoes a schema change.
+It learns of this at its next `blob_read` or `blob_write`, which signals
+`SQLITE_ABORT`; `blob_bytes` answers 0 or the old size. A `blob_reopen`
+revives a handle whose row changed and has not been read since; on any
+other dead handle it signals `SQLITE_ABORT` too.
 
 `close` of the connection releases a handle that has failed a reopen,
 or that has signalled `SQLITE_ABORT` because its row changed. Every
@@ -750,6 +752,10 @@ outside a transaction are not committed. Closing it commits them only
 if it has not been used since the `ROLLBACK`. Otherwise they are rolled
 back, by a `blob_reopen`, or by `blob_close` after a `blob_read` or
 `blob_write`, and the call that rolls them back signals `SQLITE_ABORT`.
+
+A `blob_reopen` on a handle that has failed a reopen, or that has
+signalled `SQLITE_ABORT` because its row changed, signals `SQLITE_ABORT`
+with no message: sqlite3 records none for it.
 
 The library knows which handles are open. `blob_bytes`, `blob_read`,
 `blob_write` and `blob_reopen` signal `SQLITE_MISUSE` for anything else,

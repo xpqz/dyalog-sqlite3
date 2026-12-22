@@ -2777,7 +2777,7 @@
       db errdb r
     ∇
 
-    ∇ {r}←blob_reopen arg;blob;db;rowid
+    ∇ {r}←blob_reopen arg;blob;db;dead;rowid
       ⍝ blob_reopen (blob rowid): point the handle at another row of the
       ⍝ same column. After a failure sqlite3 answers SQLITE_ABORT to every
       ⍝ further call on the handle.
@@ -2789,11 +2789,18 @@
           'rowid must be an integer, and a 128-bit decimal beyond 2*53'⎕SIGNAL 8
       :EndIf
       db←chkblob blob
+      dead←blob_reg[blob_find blob;3]
       r←sqlite3_blob_reopen blob rowid
       blob blob_note r
       ⍝ Any failed reopen finishes the handle, whatever its code.
       :If r≠SQLITE_OK
           blob_reg[blob_find blob;3]←1
+      :EndIf
+      ⍝ sqlite3 refuses a reopen of a handle with no statement left
+      ⍝ without setting the connection's error, so the connection's
+      ⍝ message belongs to some earlier call. The symbol stands alone.
+      :If dead
+          0 errdb r
       :EndIf
       db errdb r
     ∇

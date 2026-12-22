@@ -11,8 +11,10 @@
 ⍝
 ⍝ The library remembers which connection each handle came from. That is
 ⍝ how a read, write or reopen fault carries sqlite3's reason, which sqlite3
-⍝ records on the connection; how a handle the library does not hold is
-⍝ refused as SQLITE_MISUSE and never dereferenced; and how close releases
+⍝ records on the connection (a reopen of a handle already dead is the
+⍝ exception: sqlite3 records none, so the code stands alone); how a
+⍝ handle the library does not hold is refused as SQLITE_MISUSE and never
+⍝ dereferenced; and how close releases
 ⍝ the handles sqlite3 has already let go of, which it would otherwise
 ⍝ leave dangling.
 ⍝
@@ -471,7 +473,11 @@
           11 'SQLITE_ABORT: query aborted'Exactly sqlite3.blob_write Err b(,9)0
           ⍝ Even a write of nothing is sqlite3's to refuse.
           11 'SQLITE_ABORT: query aborted'Exactly sqlite3.blob_write Err b ⍬ 0
-          11 'SQLITE_ABORT'Faults sqlite3.blob_reopen Err b 2
+          ⍝ sqlite3 does not set the connection's message for a reopen of
+          ⍝ a handle that is already dead, so the message would be
+          ⍝ whichever one the connection last held: this one.
+          11 'no such table: nosuch'Faults TryExec db 'SELECT * FROM nosuch'
+          11 'SQLITE_ABORT'Exactly sqlite3.blob_reopen Err b 2
           rc←sqlite3.blob_close b
           Live~←b
           T.Eq sqlite3.SQLITE_OK rc
@@ -484,6 +490,131 @@
       :EndTrap
       Done db
       Rethrow err
+    ∇
+
+    ∇ r←Planted db;got
+      ⍝ Leaves a message on the connection that belongs to no blob call,
+      ⍝ and says whether it did.
+      got←TryExec db 'SELECT * FROM nosuch'
+      r←(11=⊃got)∧'no such table: nosuch'≡¯21↑1⊃got
+    ∇
+
+    ∇ ext ReopenAfterRollback told;b;db;got;planted;was
+      ⍝ A handle killed by ROLLBACK still has its statement, so sqlite3
+      ⍝ refuses the reopen by its ordinary route and gives the reason.
+      ⍝ That reason must reach the caller, whether or not the handle has
+      ⍝ already signalled SQLITE_ABORT once.
+      db←Fixture
+      {}sqlite3.extended_result_codes db ext
+      sqlite3.exec db 'BEGIN'
+      b←sqlite3.blob_open db 'main' 't' 'b' 2 RW
+      {}sqlite3.blob_write b(,9)0
+      sqlite3.exec db 'ROLLBACK'
+      was←11 'SQLITE_ABORT'
+      :If told
+          was←sqlite3.blob_read Err b 1 0
+      :EndIf
+      planted←Planted db
+      got←sqlite3.blob_reopen Err b 1
+      {}{0::0 ⋄ sqlite3.blob_close ⍵}b
+      sqlite3.close db
+      11 'SQLITE_ABORT'Faults was
+      T.Ok 'a stale message was on the connection'planted
+      11(ext⊃'SQLITE_ABORT: abort due to ROLLBACK' 'SQLITE_ABORT (516): abort due to ROLLBACK')Exactly got
+    ∇
+
+    ∇ Test_reopen_of_a_rolled_back_handle_gives_the_reason
+      0 ReopenAfterRollback 0
+    ∇
+
+    ∇ Test_reopen_of_a_rolled_back_handle_gives_the_reason_once_told
+      0 ReopenAfterRollback 1
+    ∇
+
+    ∇ Test_reopen_of_a_rolled_back_handle_gives_the_reason_extended_codes
+      1 ReopenAfterRollback 1
+    ∇
+
+    ∇ Test_a_dead_handle_does_not_cost_a_live_one_its_reason;a;b;db;first;got
+      ⍝ The dead handle was opened first and is on the same connection.
+      ⍝ The live one's failed reopen is its own, with its own message.
+      db←Fixture
+      a←sqlite3.blob_open db 'main' 't' 'b' 1 RO
+      first←sqlite3.blob_reopen Err a 99
+      b←sqlite3.blob_open db 'main' 't' 'b' 2 RO
+      got←sqlite3.blob_reopen Err b 98
+      {}sqlite3.blob_close a
+      {}sqlite3.blob_close b
+      sqlite3.close db
+      11 'SQLITE_ERROR: no such rowid: 99'Exactly first
+      11 'SQLITE_ERROR: no such rowid: 98'Exactly got
+    ∇
+
+    ∇ Test_reopen_straight_after_a_failed_reopen_has_no_message;b;db;first;got;planted
+      ⍝ The shortest route: nothing touches the handle between the reopen
+      ⍝ that killed it and the next one, so it has signalled SQLITE_ERROR
+      ⍝ and never SQLITE_ABORT.
+      db←Fixture
+      b←sqlite3.blob_open db 'main' 't' 'b' 2 RO
+      first←sqlite3.blob_reopen Err b 99
+      planted←Planted db
+      got←sqlite3.blob_reopen Err b 1
+      {}sqlite3.blob_close b
+      sqlite3.close db
+      11 'SQLITE_ERROR: no such rowid: 99'Exactly first
+      T.Ok 'a stale message was on the connection'planted
+      11 'SQLITE_ABORT'Exactly got
+    ∇
+
+    ∇ Test_reopen_after_a_refused_read_has_no_message;b;db;first;got;told
+      ⍝ The connection's last message is the handle's own, from the read
+      ⍝ just refused, with the same code. It is still not this reopen's.
+      db←Fixture
+      b←sqlite3.blob_open db 'main' 't' 'b' 2 RO
+      first←sqlite3.blob_reopen Err b 99
+      told←sqlite3.blob_read Err b 1 0
+      got←sqlite3.blob_reopen Err b 1
+      {}sqlite3.blob_close b
+      sqlite3.close db
+      11 'SQLITE_ERROR: no such rowid: 99'Exactly first
+      11 'SQLITE_ABORT: query aborted'Exactly told
+      11 'SQLITE_ABORT'Exactly got
+    ∇
+
+    ∇ Test_reopen_of_a_dead_handle_ignores_another_handles_abort;a;c;db;first;got;told
+      ⍝ The stale message is another handle's, and its code is SQLITE_ABORT
+      ⍝ too, so comparing codes cannot tell it from this reopen's own.
+      db←Fixture
+      a←sqlite3.blob_open db 'main' 't' 'b' 1 RO
+      first←sqlite3.blob_reopen Err a 99
+      sqlite3.exec db 'BEGIN'
+      c←sqlite3.blob_open db 'main' 't' 'b' 2 RW
+      {}sqlite3.blob_write c(,9)0
+      sqlite3.exec db 'ROLLBACK'
+      told←sqlite3.blob_read Err c 1 0
+      got←sqlite3.blob_reopen Err a 1
+      {}{0::0 ⋄ sqlite3.blob_close ⍵}c
+      {}sqlite3.blob_close a
+      sqlite3.close db
+      11 'SQLITE_ERROR: no such rowid: 99'Exactly first
+      11 'SQLITE_ABORT: abort due to ROLLBACK'Exactly told
+      11 'SQLITE_ABORT'Exactly got
+    ∇
+
+    ∇ Test_reopen_of_a_handle_whose_row_changed_has_no_message;c;db;got;planted;told
+      ⍝ Dead by another route than a failed reopen: the row was updated
+      ⍝ and a read was refused. Its reopen is the same no-message path.
+      db←Fixture
+      c←sqlite3.blob_open db 'main' 't' 'b' 1 RO
+      sqlite3.exec db 'UPDATE t SET x=''changed'' WHERE id=1'
+      told←sqlite3.blob_read Err c 1 0
+      planted←Planted db
+      got←sqlite3.blob_reopen Err c 2
+      {}sqlite3.blob_close c
+      sqlite3.close db
+      11 'SQLITE_ABORT: query aborted'Exactly told
+      T.Ok 'a stale message was on the connection'planted
+      11 'SQLITE_ABORT'Exactly got
     ∇
 
     ∇ Test_blob_reopen_refuses_bad_arguments;b;db;err
