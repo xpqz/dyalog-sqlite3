@@ -1376,11 +1376,8 @@
     ∇
 
     ∇ Test_busy_handler_signals_on_a_bad_handle;en;msg
-      ⍝ This build sets ENABLE_API_ARMOR, and the armor checks for a NULL
-      ⍝ handle — which is well-defined, unlike a closed one. Measured: rc 21
-      ⍝ (SQLITE_MISUSE) from sqlite3_busy_handler, from its NULL-callback
-      ⍝ form, and from sqlite3_busy_timeout. So all three rcs are reachable
-      ⍝ first-hand errors and coderules 3 has no carve-out for them.
+      ⍝ A NULL handle is well defined, unlike a closed one: the library
+      ⍝ answers SQLITE_MISUSE for it without asking sqlite3, on any build.
       ⍝
       ⍝ No fixture: a NULL handle needs none and leaves nothing behind.
       en←0 ⋄ msg←''

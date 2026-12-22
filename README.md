@@ -978,6 +978,16 @@ would display.
 
 This tracks the underlying API closely. The values returned by, for example, `prepare_v2` are essentially C pointers. No attempts have been made to protect the APL user from the sharp edges this entails: you need to free up resources you're done with (with `finalize` and `close`). If you free a resource that's already been freed, Bad Things may happen.
 
+A handle of 0 is the one bad handle that is safe, on any build of
+sqlite3. A connection of 0 signals `SQLITE_MISUSE`, except that `close`
+ignores it and a call refused for another reason first (no shim, a bad
+argument) says that. A statement of 0 reads as one with no columns and
+no parameters: `column_text`, `column_blob`, `column_name` and
+`column_decltype` answer empty, `column_type` answers `SQLITE_NULL`, the
+other `column_*` calls and the counts answer 0, and `reset` and
+`finalize` return `SQLITE_OK`. `step`, `table` and `stmt_status` signal
+`SQLITE_MISUSE`, and `clear_bindings` returns it.
+
 One sharp edge is not sqlite3's but Dyalog's. Without the shim, do not
 hold an open handle across a `⎕FIX` of `sqlite.apln`. A `⎕FIX` empties the namespace
 before re-running the script, so every `⎕NA` name is momentarily gone,

@@ -1,0 +1,226 @@
+:Namespace test_nullhandle
+⍝ A NULL handle at every entry point that takes one.
+⍝
+⍝ The answers are the library's own and the same on every sqlite3 that
+⍝ T.Run can initialise with the shim: a build
+⍝ with SQLITE_ENABLE_API_ARMOR would give most of them itself, and one
+⍝ without it dereferences the pointer. On the latter a miss here is a
+⍝ crash, not a failure, so a run with no result line is this file's RED.
+⍝
+⍝ Calls are text, run in this namespace, so that each entry point is one
+⍝ row and the list can be read against the library's.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    F←{0}
+
+    ∇ r←Outcome call
+      ⍝ (0 value) or (⎕EN message).
+      :Trap 0
+          r←0(⍎call)
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←Refused
+      ⍝ Every one of these signals SQLITE_MISUSE.
+      r←⍬
+      r,←⊂'sqlite3.prepare_v2 0 ''SELECT 1'''
+      r,←⊂'0⊣sqlite3.exec 0 ''SELECT 1'''
+      r,←⊂'sqlite3.last_insert_rowid 0'
+      r,←⊂'sqlite3.changes 0'
+      r,←⊂'sqlite3.total_changes 0'
+      r,←⊂'sqlite3.interrupt 0'
+      r,←⊂'sqlite3.table_column_metadata 0 ''main'' ''t'' ''a'''
+      r,←⊂'sqlite3.table_column_metadata 0 '''' ''t'' ''a'''
+      r,←⊂'sqlite3.busy_timeout 0 10'
+      r,←⊂'sqlite3.extended_result_codes 0 1'
+      r,←⊂'sqlite3.limit 0 0 ¯1'
+      r,←⊂'sqlite3.db_status 0 0 0'
+      r,←⊂'sqlite3.busy_handler 0 ''F'''
+      r,←⊂'sqlite3.delete_busy_handler 0'
+      r,←⊂'0⊣sqlite3.update_hook 0 ''F'''
+      r,←⊂'0⊣sqlite3.commit_hook 0 ''F'''
+      r,←⊂'0⊣sqlite3.rollback_hook 0 ''F'''
+      r,←⊂'0⊣sqlite3.progress_handler 0 1 ''F'''
+      r,←⊂'0⊣sqlite3.trace_v2 0 1 ''F'''
+      r,←⊂'0⊣sqlite3.delete_trace_v2 0'
+      r,←⊂'0⊣sqlite3.delete_progress_handler 0'
+      r,←⊂'0⊣sqlite3.delete_update_hook 0'
+      r,←⊂'0⊣sqlite3.delete_commit_hook 0'
+      r,←⊂'0⊣sqlite3.delete_rollback_hook 0'
+      r,←⊂'sqlite3.create_function 0 ''f'' 1 ''F'''
+      r,←⊂'sqlite3.create_aggregate 0 ''f'' 1 ''F'' ''F'''
+      r,←⊂'sqlite3.delete_function 0 ''f'' 1'
+      r,←⊂'sqlite3.blob_open 0 ''main'' ''t'' ''b'' 1 0'
+      r,←⊂'sqlite3.backup_init 0 ''main'' 0 ''main'''
+      r,←⊂'sqlite3.enable_load_extension 0 1'
+      r,←⊂'sqlite3.load_extension 0 ''x'' '''''
+      r,←⊂'sqlite3.step 0'
+      r,←⊂'sqlite3.table 0'
+      r,←⊂'sqlite3.stmt_status 0 1 0'
+      r,←⊂'sqlite3.blob_bytes 0'
+      r,←⊂'sqlite3.blob_read 0 1 0'
+      r,←⊂'sqlite3.blob_write 0(1 2)0'
+      r,←⊂'sqlite3.blob_reopen 0 1'
+      r,←⊂'sqlite3.backup_step 0 1'
+      r,←⊂'sqlite3.backup_remaining 0'
+      r,←⊂'sqlite3.backup_pagecount 0'
+      r,←⊂'{0}sqlite3.busy_exec 0 ''SELECT 1'''
+    ∇
+
+    ∇ r←Answered
+      ⍝ (call value): what sqlite3 itself answers for a statement that is
+      ⍝ not there, and the codes the shy-status calls hand back.
+      r←⍬
+      r,←⊂'sqlite3.column_text 0 0' ''
+      r,←⊂'sqlite3.column_blob 0 0'⍬
+      r,←⊂'sqlite3.column_name 0 0' ''
+      r,←⊂'sqlite3.column_decltype 0 0' ''
+      r,←⊂'sqlite3.column_int 0 0' 0
+      r,←⊂'sqlite3.column_int64 0 0' 0
+      r,←⊂'sqlite3.column_double 0 0' 0
+      r,←⊂'sqlite3.column_bytes 0 0' 0
+      r,←⊂'sqlite3.column_count 0' 0
+      r,←⊂'sqlite3.data_count 0' 0
+      r,←⊂'sqlite3.column_type 0 0'sqlite3.SQLITE_NULL
+      r,←⊂'sqlite3.bind_parameter_count 0' 0
+      r,←⊂'sqlite3.bind_parameter_name 0 1' ''
+      r,←⊂'sqlite3.bind_parameter_index 0 ''a''' 0
+      r,←⊂'sqlite3.reset 0'sqlite3.SQLITE_OK
+      r,←⊂'sqlite3.finalize 0'sqlite3.SQLITE_OK
+      r,←⊂'sqlite3.clear_bindings 0'sqlite3.SQLITE_MISUSE
+      r,←⊂'sqlite3.blob_close 0'sqlite3.SQLITE_OK
+      r,←⊂'sqlite3.backup_finish 0'sqlite3.SQLITE_MISUSE
+      r,←⊂'sqlite3.stmt_readonly 0' 1
+      r,←⊂'≢sqlite3.row 0' 0
+    ∇
+
+    ∇ r←Caller
+      ⍝ (call message): refused as the caller's mistake, ⎕EN 8, before
+      ⍝ sqlite3 is asked: a statement that is not there has no parameters.
+      r←⍬
+      r,←⊂'sqlite3.bind_text 0 1 ''a''' 'SQL parameter index 1 outside 1…0'
+      r,←⊂'sqlite3.bind_int 0 1 1' 'SQL parameter index 1 outside 1…0'
+      r,←⊂'sqlite3.bind_int64 0 1 1' 'SQL parameter index 1 outside 1…0'
+      r,←⊂'sqlite3.bind_double 0 1 1.5' 'SQL parameter index 1 outside 1…0'
+      r,←⊂'sqlite3.bind_null 0 1' 'SQL parameter index 1 outside 1…0'
+      r,←⊂'sqlite3.bind_blob 0 1(1 2 3)' 'SQL parameter index 1 outside 1…0'
+      r,←⊂'sqlite3.bind_zeroblob 0 1 4' 'SQL parameter index 1 outside 1…0'
+      r,←⊂'sqlite3.bind 0(1 2)' 'statement has 0 parameters, got 2 values'
+    ∇
+
+    ∇ Test_a_null_handle_is_refused_as_misuse;call;got;want
+      T.Eq 42(≢Refused)
+      :For call :In Refused
+          T.Eq(call(11 'Sqlite3 error: SQLITE_MISUSE'))(call(Outcome call))
+      :EndFor
+    ∇
+
+    ∇ Test_a_null_statement_reads_as_an_empty_one;call;got;val;want
+      T.Eq 21(≢Answered)
+      :For (call val) :In Answered
+          T.Eq(call(0 val))(call(Outcome call))
+      :EndFor
+    ∇
+
+    ∇ Test_closing_a_null_connection_does_nothing;en
+      ⍝ As sqlite3_close(NULL): no result, no signal.
+      en←0
+      :Trap 0
+          sqlite3.close 0
+      :Else
+          en←⎕EN
+      :EndTrap
+      T.Eq 0 en
+    ∇
+
+    ∇ Test_a_null_statement_has_no_parameters_to_bind;call;got;msg;want
+      T.Eq 8(≢Caller)
+      :For (call msg) :In Caller
+          T.Eq(call(8 msg))(call(Outcome call))
+      :EndFor
+    ∇
+
+    ∇ r←SlotsOn db;e;reg
+      ⍝ Slots, across the three callback registries, that name this
+      ⍝ connection. Absolute, so that nothing an earlier test left can
+      ⍝ stand in for what this one looks for.
+      r←0
+      :For reg :In sqlite3.(udf_reg busy_reg hook_reg)
+          :For e :In reg
+              :If 0≠≢e
+                  r+←db≡0⊃e
+              :EndIf
+          :EndFor
+      :EndFor
+    ∇
+
+    ∇ Test_a_refused_registration_leaves_no_slot;db;got
+      ⍝ The control is a live registration, which does take one.
+      {}Outcome'sqlite3.create_function 0 ''f'' 1 ''F'''
+      {}Outcome'sqlite3.create_aggregate 0 ''f'' 1 ''F'' ''F'''
+      {}Outcome'sqlite3.busy_handler 0 ''F'''
+      {}Outcome'0⊣sqlite3.update_hook 0 ''F'''
+      got←SlotsOn 0
+      db←sqlite3.open':memory:'
+      {}sqlite3.create_function db'f' 1 'F'
+      got,←SlotsOn db
+      {}sqlite3.delete_function db'f' 1
+      sqlite3.close db
+      T.Eq(0 1)got
+    ∇
+
+    ∇ r←Spied
+      ⍝ (C function, call): the calls whose NULL answer an armoured
+      ⍝ sqlite3 would give by itself. H is the handle.
+      r←⍬
+      r,←⊂'sqlite3_busy_timeout' 'busy_timeout H 10'
+      r,←⊂'sqlite3_extended_result_codes' 'extended_result_codes H 1'
+      r,←⊂'sqlite3_busy_handler' 'busy_handler H ''F'''
+      r,←⊂'sqlite3_busy_handler' 'delete_busy_handler H'
+      r,←⊂'sqlite3_create_function' 'create_function H ''f'' 1 ''F'''
+      r,←⊂'sqlite3_create_function' 'create_aggregate H ''f'' 1 ''F'' ''F'''
+      r,←⊂'sqlite3_create_function' 'delete_function H ''f'' 1'
+      r,←⊂'sqlite3_last_insert_rowid' 'last_insert_rowid H'
+      r,←⊂'sqlite3_changes' 'changes H'
+      r,←⊂'sqlite3_total_changes' 'total_changes H'
+      r,←⊂'sqlite3_limit' 'limit H 0 ¯1'
+      r,←⊂'sqlite3_table_column_metadata' 'table_column_metadata H ''main'' ''t'' ''a'''
+      r,←⊂'sqlite3_table_column_metadata_all' 'table_column_metadata H '''' ''t'' ''a'''
+      r,←⊂'sqlite3_blob_open' 'blob_open H ''main'' ''t'' ''b'' 1 0'
+      r,←⊂'sqlite3_column_name' 'column_name H 0'
+      r,←⊂'sqlite3_column_decltype' 'column_decltype H 0'
+      r,←⊂'sqlite3_clear_bindings' 'clear_bindings H'
+    ∇
+
+    ∇ Test_a_null_handle_never_reaches_sqlite3;a;call;cfn;en;ns
+      ⍝ An armoured sqlite3 answers these itself, so on one the answer
+      ⍝ alone cannot show that the library did. Here each C function is
+      ⍝ replaced, in a copy of the library of its own, by one that signals
+      ⍝ 99. The control is the same call with a live handle, which must
+      ⍝ reach it.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      a.F←{0}
+      a.DB←a.open':memory:'
+      T.Eq 17(≢Spied)
+      :For (cfn call) :In Spied
+          T.Eq(cfn 3)(cfn(⌊⊃a.⎕NC⊂cfn))
+          a.⍎cfn,'←{''reached''⎕SIGNAL 99}'
+          a.H←a.DB
+          en←{0::⎕DMX.EN ⋄ 0⊣a.⍎⍵}call
+          T.Eq(call 99)(call en)
+          a.H←0
+          en←{0::⎕DMX.EN ⋄ 0⊣a.⍎⍵}call
+          T.Ok(call,': a NULL handle reached ',cfn)(en≠99)
+      :EndFor
+      a.init T.Lib T.Shim
+      a.close a.DB
+    ∇
+
+:EndNamespace

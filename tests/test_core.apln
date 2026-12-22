@@ -878,15 +878,8 @@
       ⍝ before the fix: rc 21 from both raw calls, no signal from either
       ⍝ wrapper.
       ⍝
-      ⍝ Rejecting a NULL handle is well defined only where
-      ⍝ SQLITE_ENABLE_API_ARMOR is compiled in; without it NULL is undefined
-      ⍝ behaviour and this probe would take the interpreter down rather than
-      ⍝ fail. The build is therefore checked BEFORE the probe rather than
-      ⍝ around it, so an unarmoured build gets a red test naming the reason
-      ⍝ and never reaches the call. Both libraries this repo can bind report
-      ⍝ the option: Homebrew 3.53.4 and the macOS system library T.Lib falls
-      ⍝ back to.
-      T.Ok 'this probe needs SQLITE_ENABLE_API_ARMOR' (1=sqlite3.compileoption_used 'ENABLE_API_ARMOR')
+      ⍝ The library refuses NULL itself, so this holds whether or not
+      ⍝ sqlite3 was built with SQLITE_ENABLE_API_ARMOR.
       ⍝ Live handle first. A wrapper that signalled unconditionally would
       ⍝ satisfy the bad-handle assertions below, and this is the path every
       ⍝ caller takes. Other tests in this file would also catch that mutant,
@@ -1045,11 +1038,6 @@
       ⍝ open, close, prepare_v2, step and the whole bind_* family, and pinning
       ⍝ one caller of a shared guard is how a sibling gets left behind.
       ⍝
-      ⍝ Rejecting a NULL handle is well defined only where
-      ⍝ SQLITE_ENABLE_API_ARMOR is compiled in; without it NULL is undefined
-      ⍝ behaviour and this probe would take the interpreter down rather than
-      ⍝ fail, so the build is checked BEFORE the probe rather than around it.
-      T.Ok 'this probe needs SQLITE_ENABLE_API_ARMOR' (1=sqlite3.compileoption_used 'ENABLE_API_ARMOR')
       ⍝ ⍎ against the library namespace carries literals only, since a name
       ⍝ from this one would not resolve there.
       :For call :In 'prepare_v2 0 ''SELECT 1''' 'busy_timeout 0 5000' 'extended_result_codes 0 1'

@@ -203,9 +203,6 @@
     ∇
 
     ∇ Test_metadata_null_handle_is_refused;em;en
-      ⍝ Only API armor makes a NULL handle an answer and not a crash, so an
-      ⍝ unarmoured build must fail here before the call is made.
-      T.Eq 1 (sqlite3.compileoption_used 'ENABLE_API_ARMOR')
       (en em)←Refused 0 'main' 't' 'id'
       T.Eq 11 en
       T.Ok 'message names the sqlite3 fault' (∨/'SQLITE_MISUSE'⍷em)

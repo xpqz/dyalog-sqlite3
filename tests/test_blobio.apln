@@ -1056,7 +1056,6 @@
     ∇
 
     ∇ Test_blob_open_on_a_null_connection_is_misuse
-      T.Eq 1(sqlite3.compileoption_used'ENABLE_API_ARMOR')
       11 'SQLITE_MISUSE'Faults sqlite3.blob_open Err 0 'main' 't' 'b' 2 RO
     ∇
 

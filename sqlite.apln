@@ -1231,11 +1231,21 @@
     ∇
 
     ∇ r ← column_name(sqlite3_stmt iCol)
-      r ← cstr sqlite3_column_name sqlite3_stmt iCol
+      ⍝ sqlite3 answers NULL for a column that is not there, and does
+      ⍝ not look whether the statement is.
+      :If sqlite3_stmt=0
+          r←''
+      :Else
+          r ← cstr sqlite3_column_name sqlite3_stmt iCol
+      :EndIf
     ∇
 
     ∇ r←column_decltype(sqlite3_stmt iCol)
-      r←cstr sqlite3_column_decltype sqlite3_stmt iCol
+      :If sqlite3_stmt=0
+          r←''
+      :Else
+          r←cstr sqlite3_column_decltype sqlite3_stmt iCol
+      :EndIf
     ∇
 
     ∇ r ← column_type(sqlite3_stmt iCol)
@@ -1258,9 +1268,14 @@
 
     ∇ {r} ← clear_bindings sqlite3_stmt
       ⍝ Parameters only, and does NOT rewind execution; reset is still
-      ⍝ required before rebinding. The rc follows finalize's data-not-fault shape by
-      ⍝ convention: sqlite initialises it to OK and never assigns it.
-      r ← sqlite3_clear_bindings sqlite3_stmt
+      ⍝ required before rebinding. The rc is returned and not signalled:
+      ⍝ for a statement it is always OK, and for NULL it is the
+      ⍝ SQLITE_MISUSE an armoured sqlite3 answers.
+      :If sqlite3_stmt=0
+          r←SQLITE_MISUSE
+      :Else
+          r ← sqlite3_clear_bindings sqlite3_stmt
+      :EndIf
     ∇
 
     ∇ {r} ← finalize sqlite3_stmt
@@ -1309,14 +1324,17 @@
     ∇
 
     ∇ r←last_insert_rowid db
+      chkdb db
       r←sqlite3_last_insert_rowid db
     ∇
 
     ∇ r←changes db
+      chkdb db
       r←sqlite3_changes db
     ∇
 
     ∇ r←total_changes db
+      chkdb db
       r←sqlite3_total_changes db
     ∇
 
@@ -1361,6 +1379,7 @@
       'database name' chknul dbname
       'table name' chknul table
       'column name' chknul column
+      chkdb db
       :If 0=≢dbname
           (rc type coll nn pk ai)←sqlite3_table_column_metadata_all db 0 table column 0 0 0 0 0
       :Else
@@ -1379,12 +1398,15 @@
       ⍝ sqlite3 no longer holds, and it is what makes busy_exec restore the
       ⍝ caller's most recent choice rather than an overridden one.
       ⍝
-      ⍝ The rc is checked, not merely returned shy: this build sets
-      ⍝ ENABLE_API_ARMOR, under which a NULL handle answers SQLITE_MISUSE, so
-      ⍝ the code is a reachable first-hand error and coderules 3 has no
-      ⍝ carve-out for it. Checked BEFORE the blanking, because on a refusal
-      ⍝ sqlite3's handler is unchanged and the registry must stay as it was.
-      r←sqlite3_busy_timeout db ms
+      ⍝ The rc is checked, not merely returned shy. A NULL handle is
+      ⍝ answered SQLITE_MISUSE here and not passed on: see chkdb. Checked
+      ⍝ BEFORE the blanking, because on a refusal sqlite3's handler is
+      ⍝ unchanged and the registry must stay as it was.
+      :If db=0
+          r←SQLITE_MISUSE
+      :Else
+          r←sqlite3_busy_timeout db ms
+      :EndIf
       db errdb r
       slot←busy_find db
       :If slot≥0
@@ -1400,7 +1422,11 @@
     ∇ {r}←extended_result_codes(db onoff)
       ⍝ Same contract as busy_timeout: shy on a live handle, and the
       ⍝ SQLITE_MISUSE from a rejected handle is not swallowed.
-      r←sqlite3_extended_result_codes db onoff
+      :If db=0
+          r←SQLITE_MISUSE
+      :Else
+          r←sqlite3_extended_result_codes db onoff
+      :EndIf
       db errdb r
     ∇
 
@@ -1439,8 +1465,8 @@
       :If ~(onoff≡0)∨onoff≡1
           'enable_load_extension: onoff must be 0 or 1'⎕SIGNAL 8
       :EndIf
-      chkloadext'enable_load_extension'
       chkdb db
+      chkloadext'enable_load_extension'
       r←sqlite3_enable_load_extension db onoff
       db errdb r
     ∇
@@ -1465,8 +1491,8 @@
       :EndIf
       'file name'chknul file
       'entry point'chknul entry
-      chkloadext'load_extension'
       chkdb db
+      chkloadext'load_extension'
       :If 0=≢entry
           (r p)←sqlite3_load_extension db file 0 0
       :Else
@@ -1489,6 +1515,7 @@
     ∇
 
     ∇ r←limit(db id newVal)
+      chkdb db
       r←sqlite3_limit db id newVal
     ∇
 
@@ -1613,9 +1640,8 @@
       ⍝
       ⍝ Restored BEFORE every signal below so no failure path skips it, and
       ⍝ its rc reported AFTER them so it cannot displace the statement's own
-      ⍝ diagnostic. The rc is not dropped: this build sets ENABLE_API_ARMOR,
-      ⍝ under which sqlite3_busy_handler answers SQLITE_MISUSE on a handle
-      ⍝ that is no longer valid.
+      ⍝ diagnostic. The rc is not dropped: sqlite3_busy_handler can refuse
+      ⍝ a handle that is no longer valid.
       brc←SQLITE_OK
       slot←busy_find db
       :If slot≥0
@@ -1727,7 +1753,11 @@
       space←⊃⎕RSI
       'handler' chkfn space fn
       slot←busy_slot db
-      r←sqlite3_busy_handler db(sqlite3apl_busy_addr)(tag slot)
+      :If db=0
+          r←SQLITE_MISUSE
+      :Else
+          r←sqlite3_busy_handler db(sqlite3apl_busy_addr)(tag slot)
+      :EndIf
       ⍝ Past the signal, as create_function's entry is: busy_slot returns the
       ⍝ EXISTING slot for a connection that already has a handler, so writing
       ⍝ first and undoing on failure would destroy a live registration.
@@ -1743,7 +1773,11 @@
       ⍝ Unregister. sqlite3's own idiom is busy_handler with a NULL callback,
       ⍝ so this is the same C call — which also clears any busy_timeout, that
       ⍝ being a busy handler too.
-      r←sqlite3_busy_handler db 0 0
+      :If db=0
+          r←SQLITE_MISUSE
+      :Else
+          r←sqlite3_busy_handler db 0 0
+      :EndIf
       db errdb r
       slot←busy_find db
       :If slot≥0
@@ -2014,14 +2048,11 @@
     ∇
 
     ∇ chkdb db
-      ⍝ For C functions that return no result code: the hook registrations
-      ⍝ hand back the previous pArg and sqlite3_interrupt is void. A call on
-      ⍝ a handle sqlite3 rejects is silently ignored, so the caller is told
-      ⍝ nothing and the hook never fires or the statement never stops. Refused here
-      ⍝ instead, and reported as the code the same mistake gets from
-      ⍝ busy_handler and the rest of the surface, so a NULL handle answers in
-      ⍝ one voice. Only NULL is reachable: sqlite3's own armor reads a magic
-      ⍝ word no APL caller can present without undefined behaviour.
+      ⍝ A NULL connection is refused here, in one voice, and never reaches
+      ⍝ sqlite3: a library built with SQLITE_ENABLE_API_ARMOR answers
+      ⍝ SQLITE_MISUSE or a quiet default, and one built without it
+      ⍝ dereferences the pointer. Only NULL is caught: any other dead
+      ⍝ handle is a magic word no APL caller can check.
       :If db=0
           db errdb SQLITE_MISUSE
       :EndIf
@@ -2173,7 +2204,11 @@
       space←⊃⎕RSI
       'function' chkfn space fn
       slot←udf_slot db name nargs
-      r←sqlite3_create_function db name nargs SQLITE_UTF8(tag slot)(sqlite3apl_udf_addr)0 0
+      :If db=0
+          r←SQLITE_MISUSE
+      :Else
+          r←sqlite3_create_function db name nargs SQLITE_UTF8(tag slot)(sqlite3apl_udf_addr)0 0
+      :EndIf
       ⍝ The entry goes in only past the signal, as delete_function's does.
       ⍝ udf_slot returns the EXISTING slot when this name is already
       ⍝ registered, and sqlite3 refuses with SQLITE_BUSY when it would
@@ -2212,7 +2247,11 @@
       'step function' chkfn space step
       'final function' chkfn space final
       slot←udf_slot db name nargs
-      r←sqlite3_create_function db name nargs SQLITE_UTF8(tag slot)0(sqlite3apl_xstep_addr)(sqlite3apl_xfinal_addr)
+      :If db=0
+          r←SQLITE_MISUSE
+      :Else
+          r←sqlite3_create_function db name nargs SQLITE_UTF8(tag slot)0(sqlite3apl_xstep_addr)(sqlite3apl_xfinal_addr)
+      :EndIf
       db errdb r
       udf_reg[slot]←⊂db name nargs space step final
     ∇
@@ -2225,7 +2264,11 @@
       ⍝ so deleting a built-in name succeeds and the diagnostic surfaces
       ⍝ later as whatever SQL says about the missing function.
       'function name' chknul name
-      r←sqlite3_create_function db name nargs SQLITE_UTF8 0 0 0 0
+      :If db=0
+          r←SQLITE_MISUSE
+      :Else
+          r←sqlite3_create_function db name nargs SQLITE_UTF8 0 0 0 0
+      :EndIf
       db errdb r
       slot←udf_find db name nargs
       :If slot≥0
@@ -2953,6 +2996,7 @@
       :If ~1 31 isint flags
           'flags must be an integer'⎕SIGNAL 8
       :EndIf
+      chkdb db
       ⍝ On failure sqlite3 leaves *ppBlob NULL, so there is nothing to
       ⍝ release before the signal.
       (rc r)←sqlite3_blob_open db dbname table column rowid flags 0

@@ -123,8 +123,8 @@
     ∇
 
     ∇ Test_interrupt_null_handle_is_refused;en;msg
-      ⍝ sqlite3 itself returns silently here, and only because this build has
-      ⍝ API armor. The rest of the surface answers a NULL handle with
+      ⍝ sqlite3_interrupt is void: it could only return silently or
+      ⍝ crash. The rest of the surface answers a NULL handle with
       ⍝ SQLITE_MISUSE, so this does too.
       en←0 ⋄ msg←''
       :Trap 0
