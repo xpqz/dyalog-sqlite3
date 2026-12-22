@@ -689,6 +689,11 @@
           ⍝ from an earlier shim-mode init, so it never describes a mode this
           ⍝ namespace is not in.
           generation←0
+          ⍝ Unreachable from here on, as after the shim-mode claim below.
+          udf_reg←⍬
+          agg_acc←⍬
+          busy_reg←⍬
+          hook_reg←⍬
           :Return
       :EndIf
 
@@ -762,9 +767,11 @@
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
 
       ⍝ uintptr_t sqlite3apl_generation(void)
-      ⍝ A fresh number per init, counted in the shim because a C static
-      ⍝ survives the ⎕FIX that empties this namespace and an APL variable
-      ⍝ does not. See tag.
+      ⍝ A fresh number per init, counted in the shim because an APL
+      ⍝ variable does not survive the ⎕FIX that empties this namespace. The
+      ⍝ first call also pins the shim's image for the life of the process:
+      ⍝ the ⎕FIX drops every name bound to it, and an unmapped shim would
+      ⍝ start the count again. See tag.
       ⎕NA'P ',shim,'|sqlite3apl_generation'
 
       ⍝ The shim links libsqlite3 by path; these bindings bind it by name.
@@ -786,6 +793,14 @@
       ⍝ Claimed only once the shim is verified, and AFTER the identity check
       ⍝ signals, so a refused init does not burn a generation.
       generation←sqlite3apl_generation
+      ⍝ A new generation refuses every pArg issued before it, so nothing
+      ⍝ can reach these entries again. Emptied here and not only by the
+      ⍝ ⎕FIX: an init with no ⎕FIX would otherwise keep an accumulator
+      ⍝ that its statement is no longer allowed to release.
+      udf_reg←⍬
+      agg_acc←⍬
+      busy_reg←⍬
+      hook_reg←⍬
       has_shim←1
     ∇
 
@@ -2134,7 +2149,7 @@
           ⍝ function was registered, so udf_reg no longer describes it and the
           ⍝ slot may now hold somebody else's registration. Abort the
           ⍝ statement rather than call whatever is there.
-          sqlite3_result_error ctx'stale SQL function registration: the library was re-⎕FIXed after this function was registered'¯1
+          sqlite3_result_error ctx'stale SQL function registration: the library was initialised again after this function was registered'¯1
           :Return
       :EndIf
       e←slot⊃udf_reg
@@ -2260,10 +2275,15 @@
       ⍝
       ⍝ 0⊃v is the sqlite3_context. Nothing may escape into C, and nothing
       ⍝ is reported to sqlite3: there is no caller for an error to reach.
+      ⍝
+      ⍝ A statement from a dead generation is left alone, as in udf_call:
+      ⍝ its index would name some other instance's accumulator.
       :Trap 0 1000
-          i←agg_find 0⊃v
-          :If i≥0
-              agg_acc[i]←⊂⍬
+          :If 0≤untag sqlite3_user_data 0⊃v
+              i←agg_find 0⊃v
+              :If i≥0
+                  agg_acc[i]←⊂⍬
+              :EndIf
           :EndIf
       :EndTrap
     ∇

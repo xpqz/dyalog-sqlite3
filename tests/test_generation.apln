@@ -9,13 +9,17 @@
 ⍝ answer, which is why this is enforced rather than documented.
 ⍝
 ⍝ Every pArg therefore carries the init's generation in its high half, counted
-⍝ in the C shim because a C static survives a ⎕FIX and an APL variable is
-⍝ exactly what the ⎕FIX destroys.
+⍝ in the C shim because an APL variable is exactly what the ⎕FIX destroys.
+⍝ The shim pins its own image so that the count survives too.
 ⍝
-⍝ These tests simulate a dead generation by BUMPING sqlite3.generation rather
-⍝ than by re-⎕FIXing. A re-⎕FIX mid-suite would reset the library under every
-⍝ test that follows, and the harness owns that ⎕FIX. Bumping reaches the same
-⍝ validation with none of the blast radius, and every test restores it.
+⍝ The stale tests simulate a dead generation by BUMPING sqlite3.generation
+⍝ rather than by re-⎕FIXing. A re-⎕FIX mid-suite would reset the library
+⍝ under every test that follows, and the harness owns that ⎕FIX. Bumping
+⍝ reaches the same validation with none of the blast radius, and every
+⍝ test restores it. Two tests do the real thing instead: one fixes a
+⍝ second copy of the library in a namespace of its own, and one calls
+⍝ init again, which is safe between tests because the registries are
+⍝ empty there.
 ⍝
 ⍝ sqlite3 and T are injected by T.Run.
 
@@ -78,6 +82,59 @@
       sh←sqlite3.prepare_v2 db'SELECT a FROM t ORDER BY a'
       r←sqlite3.table sh
       {}sqlite3.finalize sh
+    ∇
+
+    ∇ r←ShimCopy dummy;dir
+      ⍝ The shim under a path of its own. dlopen keeps one image per path,
+      ⍝ so this one is held by nothing but the namespace that loads it, and
+      ⍝ a ⎕FIX of that namespace is free to unmap it. The suite's own shim
+      ⍝ is not: the library under test holds it throughout.
+      dir←2 ⎕NQ'.' 'GetEnvironment' 'TMPDIR'
+      :If 0=≢dir
+          dir←'/tmp/'
+      :EndIf
+      :If '/'≠⊃⌽dir
+          dir,←'/'
+      :EndIf
+      r←dir,'dyalog-sqlite3-shim-',(⍕?1000000),'.dylib'
+      r ⎕NCOPY T.Root,'/c/libsqlite3apl.dylib'
+    ∇
+
+    ∇ Test_a_refix_starts_a_new_generation;a;b;copy;first;ns;second
+      ⍝ The real thing, not a bumped counter: a second copy of the library
+      ⍝ in a namespace of its own, fixed twice. The ⎕FIX drops every name
+      ⍝ bound to the shim, and the count has to come through that.
+      copy←ShimCopy ⍬
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib copy
+      first←a.generation
+      b←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      b.init T.Lib copy
+      second←b.generation
+      {}⎕NDELETE copy
+      T.Ok 'the second fix landed on the first namespace'(a≡b)
+      T.Ok 'a generation was in force'(0<first)
+      T.Ok 'the generation moved on'(second>first)
+    ∇
+
+    ∇ r←Busy retries
+      r←0
+    ∇
+
+    ∇ Test_init_empties_the_registries_it_has_made_unreachable;db;full;left
+      ⍝ Every entry made before an init is refused after it, so keeping
+      ⍝ one only grows the registry.
+      db←Fixture
+      sqlite3.create_function db'aplrev'1'Rev'
+      sqlite3.update_hook db'Record'
+      {}sqlite3.busy_handler db'Busy'
+      full←≢¨sqlite3.(udf_reg hook_reg busy_reg)
+      sqlite3.init T.Lib T.Shim
+      left←≢¨sqlite3.(udf_reg hook_reg busy_reg)
+      sqlite3.close db
+      T.Ok 'each registry held an entry'(∧/0<full)
+      T.Eq(0 0 0)left
     ∇
 
     ∇ Test_tag_round_trips_within_a_generation;g;slot

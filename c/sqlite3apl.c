@@ -29,6 +29,7 @@
  * while that frame is still alive.
  */
 
+#include <dlfcn.h>
 #include <sqlite3.h>
 #include <stdint.h>
 
@@ -366,12 +367,28 @@ static int busy_relay(void *p, int retries) {
  * this number in the high half of every pArg and refuses a slot whose
  * generation is not the current one.
  *
- * It has to live HERE rather than in APL, and that is the whole reason this
- * function exists: a C static survives a ⎕FIX because the dylib stays loaded,
- * whereas an APL variable is precisely what the ⎕FIX destroys. Monotonic, so
- * a generation is never reused within a process. */
+ * It has to live HERE rather than in APL: an APL variable is precisely what
+ * the ⎕FIX destroys. A C static survives only while this image stays mapped,
+ * and the ⎕FIX drops every ⎕NA name that holds it, so the first call pins
+ * the image for the life of the process. Without the pin the image is
+ * unmapped and loaded afresh, the count starts again at 1, and every older
+ * connection is left holding the addresses of dispatchers that are gone.
+ * Monotonic within one image. A copy of this library at another path is a
+ * second image with a count of its own, and may repeat a number: a callback
+ * registered through the first still enters the first's dispatchers, whose
+ * relay is NULL while the second is in use, so it is refused before any
+ * generation is read.
+ *
+ * A failed pin is not reported: the count is still right until a ⎕FIX. */
 uintptr_t sqlite3apl_generation(void) {
     static uintptr_t n = 0;
+    static int pinned = 0;
+    if (!pinned) {
+        Dl_info info;
+        if (dladdr((void *)sqlite3apl_generation, &info) && info.dli_fname)
+            dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
+        pinned = 1;
+    }
     return ++n;
 }
 

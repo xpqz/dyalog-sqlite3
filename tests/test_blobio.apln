@@ -617,6 +617,18 @@
       11 'SQLITE_ABORT'Exactly got
     ∇
 
+    ∇ Test_a_blob_handle_outlives_a_second_init;b;db;got
+      ⍝ init empties the callback registries. A blob handle is not a
+      ⍝ callback: it is still sqlite3's and still the library's to know.
+      db←Fixture
+      b←sqlite3.blob_open db 'main' 't' 'b' 2 RO
+      sqlite3.init T.Lib T.Shim
+      got←{0::⎕DMX.EM ⋄ sqlite3.blob_read ⍵}b 5 0
+      {}{0::0 ⋄ sqlite3.blob_close ⍵}b
+      {}{0::0 ⋄ 0⊣sqlite3.close ⍵}db
+      T.Eq(1 2 3 4 5)got
+    ∇
+
     ∇ Test_blob_reopen_refuses_bad_arguments;b;db;err
       db←Fixture ⋄ err←⍬
       :Trap 0

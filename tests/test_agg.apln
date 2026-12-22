@@ -928,6 +928,85 @@
       T.Ok 'the final function was not run'(~(⊂'final')∊seen)
     ∇
 
+    ∇ Stale how;after;db;g;held;rc;sh;want
+      ⍝ A statement prepared before a ⎕FIX and let go after it. Its
+      ⍝ aggregate's slot number means nothing in the new registry, where
+      ⍝ the same number may be another statement's accumulator, so the
+      ⍝ release must leave the registry alone.
+      db←Triggered ⋄ Seen←⍬
+      sh←sqlite3.prepare_v2 db'INSERT INTO v VALUES (1) RETURNING x'
+      rc←sqlite3.step sh
+      held←LiveAcc ⍬
+      g←sqlite3.generation
+      sqlite3.generation←g+1
+      :If how≡'reset'
+          rc,←{0::⎕DMX.EN ⋄ sqlite3.reset ⍵}sh
+      :ElseIf how≡'step'
+          rc,←{0::⎕DMX.EN ⋄ sqlite3.step ⍵}sh
+      :EndIf
+      rc,←{0::⎕DMX.EN ⋄ sqlite3.finalize ⍵}sh
+      after←LiveAcc ⍬
+      sqlite3.generation←g
+      sqlite3.close db
+      sqlite3.agg_acc←0⍴sqlite3.agg_acc
+      ⍝ The step ends quietly: sqlite3 drops the error a final reports
+      ⍝ while a statement is being cleaned up.
+      want←sqlite3.SQLITE_ROW,((how≡'step')/sqlite3.SQLITE_DONE),(1+how≡'reset')⍴sqlite3.SQLITE_OK
+      T.Eq want rc
+      T.Eq 1 held
+      T.Eq 1 after
+    ∇
+
+    ∇ Test_a_second_init_strands_no_accumulator;after;db;g;held;rc;sh
+      ⍝ init again, with no ⎕FIX between: the generation moves on while
+      ⍝ this namespace's registries would stay as they were, and a
+      ⍝ statement from before could then never give its accumulator up.
+      db←Triggered ⋄ Seen←⍬
+      sh←sqlite3.prepare_v2 db'INSERT INTO v VALUES (1) RETURNING x'
+      rc←sqlite3.step sh
+      held←LiveAcc ⍬
+      g←sqlite3.generation
+      sqlite3.init T.Lib T.Shim
+      after←(sqlite3.generation>g),LiveAcc ⍬
+      rc,←{0::⎕DMX.EN ⋄ sqlite3.finalize ⍵}sh
+      after,←LiveAcc ⍬
+      sqlite3.close db
+      after,←LiveAcc ⍬
+      sqlite3.agg_acc←0⍴sqlite3.agg_acc
+      T.Eq(sqlite3.SQLITE_ROW sqlite3.SQLITE_OK)rc
+      T.Eq 1 held
+      T.Eq(1 0 0 0)after
+    ∇
+
+    ∇ Test_an_init_without_the_shim_strands_no_accumulator;after;db;held;rc;sh
+      ⍝ The same, into the mode that has no callbacks at all. The shim is
+      ⍝ put back whatever happens: every later test assumes it.
+      db←Triggered ⋄ Seen←⍬
+      sh←sqlite3.prepare_v2 db'INSERT INTO v VALUES (1) RETURNING x'
+      rc←sqlite3.step sh
+      held←LiveAcc ⍬
+      sqlite3.init T.Lib
+      after←LiveAcc ⍬
+      rc,←{0::⎕DMX.EN ⋄ sqlite3.finalize ⍵}sh
+      {}{0::0 ⋄ 0⊣sqlite3.close ⍵}db
+      sqlite3.init T.Lib T.Shim
+      T.Eq(sqlite3.SQLITE_ROW sqlite3.SQLITE_OK)rc
+      T.Eq 1 held
+      T.Eq 0 after
+    ∇
+
+    ∇ Test_finalize_of_a_stale_statement_leaves_the_accumulators_alone
+      Stale'finalize'
+    ∇
+
+    ∇ Test_reset_of_a_stale_statement_leaves_the_accumulators_alone
+      Stale'reset'
+    ∇
+
+    ∇ Test_a_step_of_a_stale_statement_leaves_the_accumulators_alone
+      Stale'step'
+    ∇
+
     ∇ Test_finalize_releases_an_accumulator_left_in_flight
       'INSERT INTO v VALUES (1) RETURNING x'Abandoned'finalize'
     ∇

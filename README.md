@@ -849,8 +849,8 @@ would display.
 
 This tracks the underlying API closely. The values returned by, for example, `prepare_v2` are essentially C pointers. No attempts have been made to protect the APL user from the sharp edges this entails: you need to free up resources you're done with (with `finalize` and `close`). If you free a resource that's already been freed, Bad Things may happen.
 
-One sharp edge is not sqlite3's but Dyalog's. **Do not hold an open
-handle across a `⎕FIX` of `sqlite.apln`.** A `⎕FIX` empties the namespace
+One sharp edge is not sqlite3's but Dyalog's. Without the shim, do not
+hold an open handle across a `⎕FIX` of `sqlite.apln`. A `⎕FIX` empties the namespace
 before re-running the script, so every `⎕NA` name is momentarily gone,
 which releases libsqlite3 and unmaps it. Any handle you were holding is
 then a pointer into unmapped memory, and using it is `syserror 999`: no
@@ -866,3 +866,10 @@ mapped:
 ```apl
       'pin'⎕NA'P ',lib,'|sqlite3_libversion'
 ```
+
+With the shim, `init` pins the shim and with it libsqlite3 for the life of
+the process, so a handle stays usable across a `⎕FIX`. Everything
+registered through it before the `⎕FIX` is gone all the same: an SQL
+function registered earlier aborts its statement as stale, and an earlier
+hook is not called. A second `init` has the same effect. A rebuilt shim at the same path is not
+loaded until the process restarts.
