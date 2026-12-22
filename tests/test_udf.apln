@@ -380,6 +380,23 @@
       sqlite3.close db
     ∇
 
+    ∇ r←BigFloat args
+      r←(2*62)+1024
+    ∇
+
+    ∇ Test_udf_result_carries_a_large_float_integer_exactly;db;got;sh
+      ⍝ The same conversion bind makes, on the way out of a function.
+      T.Eq 645(⎕DR BigFloat ⍬)
+      db←sqlite3.open ':memory:'
+      sqlite3.create_function db 'bigfloat' 0 'BigFloat'
+      sh←sqlite3.prepare_v2 db 'SELECT CAST(bigfloat() AS TEXT), typeof(bigfloat())'
+      T.Eq sqlite3.SQLITE_ROW(sqlite3.step sh)
+      got←(sqlite3.column_text sh 0)(sqlite3.column_text sh 1)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Eq('4611686018427388928' 'integer')got
+    ∇
+
     ∇ r←NearInt args;⎕FR
       ⍝ ⎕FR is namespace-scoped and does not reach here from the test.
       ⎕FR←1287

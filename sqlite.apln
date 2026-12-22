@@ -2386,7 +2386,7 @@
           'result: text' chknul val
           sqlite3_result_text ctx val ¯1 SQLITE_TRANSIENT
       :Case 2
-          sqlite3_result_int64 ctx val
+          sqlite3_result_int64 ctx(exact64 val)
       :Case 3
           sqlite3_result_double ctx val
       :Case 4
@@ -2448,7 +2448,7 @@
       ⍝ gives.
       ⍝
       ⍝ An F8 beyond 2*53 is refused although it holds an integer: ⎕NA
-      ⍝ rounds it to 17 digits on the way to an int64, so 2*62 arrives as
+      ⍝ rounds it on the way to an int64, so 2*62 arrives as
       ⍝ 4611686018427388000. Only a 128-bit decimal carries such a value.
       ⎕DCT←0
       ⎕FR←1287
@@ -2469,6 +2469,28 @@
       r←(0=10|⎕DR val)∧1≥≢⍴val
     ∇
 
+
+    ∇ r←exact64 val;hi;lo;⎕CT;⎕FR
+      ⍝ A scalar 64-bit float beyond 2*53, up to 2*63 in magnitude, as the
+      ⍝ 128-bit decimal of exactly the same value; anything else unchanged.
+      ⍝ Every float that large is an integer, and Dyalog's own conversion
+      ⍝ of one, to a decimal or to ⎕NA's I8, does not keep them all: 2*62
+      ⍝ would arrive as 4611686018427388000. Split under float
+      ⍝ arithmetic, where dividing by 2*32 and the remainder are exact, and
+      ⍝ put back together under decimal, which holds 34 digits. Both halves
+      ⍝ are below 2*53 and convert exactly.
+      r←val
+      :If (0=≢⍴val)∧645=⎕DR val
+          ⎕FR←645
+          ⎕CT←0
+          :If (9007199254740992<|val)∧9223372036854775808≥|val
+              hi←⌊val÷4294967296
+              lo←val-hi×4294967296
+              ⎕FR←1287
+              r←lo+hi×4294967296
+          :EndIf
+      :EndIf
+    ∇
 
     ∇ r←valclass val;⎕DCT;⎕FR
       ⍝ THE classification of an APL value for sqlite3: 0 NULL, 1 text,
@@ -2498,6 +2520,7 @@
       :elseif 0≠≢⍴val
           r←¯2
       :elseif (⎕DR val)∊83 163 323 645 1287    ⍝ 1287 is DECF — decimal float
+          val←exact64 val
           ⍝ int64 range is asymmetric: ¯2*63 is legal, 2*63 is not.
           :if (val=⌊val)∧(val≥-2*63)∧val<2*63
               r←2
@@ -2869,7 +2892,9 @@
           :case 1
               r,←bind_text sqlite3_stmt col val
           :case 2
-              r,←bind_int64 sqlite3_stmt col val
+              ⍝ Converted before it is stranded beside the handle, which
+              ⍝ is itself a 128-bit decimal and would round it.
+              r,←bind_int64 sqlite3_stmt col(exact64 val)
           :case 3
               r,←bind_double sqlite3_stmt col val
           :case 4

@@ -646,7 +646,7 @@
       r,←'column_count' 'data_count' 'stmt_readonly' 'column_text' 'column_int' 'column_int64' 'column_bytes' 'column_double' 'column_blob' 'column_name' 'column_decltype' 'column_type'
       r,←'last_insert_rowid' 'changes' 'total_changes' 'limit'
       r,←⊂'table_column_metadata'
-      r,←'blob_open' 'blob_bytes' 'blob_read' 'chkblob' 'blob_find'
+      r,←'blob_open' 'blob_bytes' 'blob_read' 'chkblob' 'blob_find' 'exact64'
       r,←'bind_parameter_count' 'bind_parameter_name' 'bind_parameter_index'
       r,←'rcsym' 'sqlmsg' 'cstr' 'isblob' 'isbytes' 'istext' 'dylibext' 'nonfinite' 'valclass'
       r,←'busy_find' 'busy_slot' 'hook_noun' 'hook_addr' 'hook_find' 'hook_slot'

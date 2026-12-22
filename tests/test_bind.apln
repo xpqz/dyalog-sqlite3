@@ -32,6 +32,40 @@
       sqlite3.close db
     ∇
 
+    ∇ r←AsStored val;db;sh
+      ⍝ What sqlite3 holds for one value given to bind: its decimal text
+      ⍝ and its storage class.
+      db←sqlite3.open ':memory:'
+      sh←sqlite3.prepare_v2 db 'SELECT CAST(?1 AS TEXT), typeof(?1)'
+      {}sqlite3.bind sh(,val)
+      T.Eq sqlite3.SQLITE_ROW(sqlite3.step sh)
+      r←(sqlite3.column_text sh 0)(sqlite3.column_text sh 1)
+      {}sqlite3.finalize sh
+      sqlite3.close db
+    ∇
+
+    ∇ Test_bind_carries_a_large_float_integer_exactly
+      ⍝ A 64-bit float holds these integers exactly. Dyalog's conversion
+      ⍝ of a float to a 128-bit decimal, and to a 64-bit integer for ⎕NA,
+      ⍝ drops low digits, which stored 4611686018427388000 for
+      ⍝ 2*62. The control: every value here is a float, not a decimal.
+      T.Eq(7⍴645)(⎕DR¨(2*62)((2*62)+1024)(-2*62)(24+2*55)(16+1E17)(-2*63)((2*63)-1024))
+      T.Eq('4611686018427387904' 'integer')(AsStored 2*62)
+      T.Eq('4611686018427388928' 'integer')(AsStored(2*62)+1024)
+      T.Eq('-4611686018427387904' 'integer')(AsStored-2*62)
+      T.Eq('36028797018963992' 'integer')(AsStored 24+2*55)
+      T.Eq('9223372036854774784' 'integer')(AsStored(2*63)-1024)
+      T.Eq('100000000000000016' 'integer')(AsStored 16+1E17)
+    ∇
+
+    ∇ Test_bind_float_at_the_int64_limits
+      ⍝ ¯2*63 is an int64 and a float holds it exactly; 2*63 is not an
+      ⍝ int64 and binds as a double.
+      T.Eq(645 645)(⎕DR¨(-2*63)(2*63))
+      T.Eq('-9223372036854775808' 'integer')(AsStored-2*63)
+      T.Eq'real'(1⊃AsStored 2*63)
+    ∇
+
     ⍝ ─── typed entry points ──────────────────────────────────────────────────
 
     ∇ Test_bind_text;db;sh

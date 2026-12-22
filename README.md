@@ -659,6 +659,15 @@ refusal. The typed functions `bind_text`, `bind_int`, `bind_int64`,
 `bind_double`, `bind_blob` and `bind_null` take an explicit 1-based
 parameter index.
 
+`bind` stores an integer held in a 64-bit float exactly, up to the
+int64 range, and so does the result of a user function. `bind_int64`
+cannot for a float beyond 2*53: in `bind_int64 sh 1 x` the statement
+handle is a 128-bit decimal, so APL converts `x` to one before the call
+and drops low digits. The same happens to `bind` when its value vector
+is all numbers and one of them is a 128-bit decimal, a handle or a large
+rowid included. Give such a value as a 128-bit decimal (`⎕FR←1287`)
+itself.
+
 ## Incremental BLOB I/O
 
 `column_blob` and `bind_blob` move a whole value. These read and write
@@ -751,7 +760,7 @@ recognised until sqlite3 gives its address to a new one.
 
 A rowid beyond 2*53 must be a 128-bit decimal (`⎕FR←1287`), which is how
 `last_insert_rowid` returns one. An F8 of that size reaches sqlite3
-rounded to 17 digits, as a different rowid. `blob_open` refuses it.
+rounded, as a different rowid. `blob_open` refuses it.
 `blob_reopen` cannot: a handle is itself a 128-bit decimal, so
 `blob (2*62)` is converted, and rounded, before the call.
 
