@@ -2,8 +2,9 @@
 
 This repository contains a Dyalog namespace providing bindings to the [sqlite3](https://www.sqlite.org/) embedded database. 
 
-To use it, you need a sqlite3 library. On macOS the bare name works,
-because the system ships libsqlite3 in the dyld shared cache:
+To use it, you need a sqlite3 library, version 3.34.0 or later: `init`
+binds `sqlite3_txn_state`, which older libraries lack. On macOS the bare
+name works, because the system ships libsqlite3 in the dyld shared cache:
 
 ```apl
 lib ← 'libsqlite3.dylib'
