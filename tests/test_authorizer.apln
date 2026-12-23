@@ -1,0 +1,546 @@
+:Namespace test_authorizer
+⍝ sqlite3_set_authorizer: an APL function asked, while a statement is
+⍝ compiled, whether it may do each thing it does.
+⍝
+⍝ It is one more kind in hook_reg. Unlike a commit hook or a progress
+⍝ handler, every path on which it cannot be asked DENIES: no live relay,
+⍝ a registration from before the last init, a fault in the function, an
+⍝ answer that is not one of the three.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Log←⍬
+    Answer←0
+    Ticks←0
+    Inner←⍬
+    Conn←0
+
+    ∇ r←Allow a
+      Log,←⊂a
+      r←0
+    ∇
+
+    ∇ r←Deny a
+      Log,←⊂a
+      r←1
+    ∇
+
+    ∇ r←NoSecret a
+      r←sqlite3.SQLITE_OK
+      :If (sqlite3.SQLITE_READ'tab' 'secret')≡3↑a
+          r←sqlite3.SQLITE_DENY
+      :EndIf
+    ∇
+
+    ∇ r←HideSecret a
+      r←sqlite3.SQLITE_OK
+      :If (sqlite3.SQLITE_READ'tab' 'secret')≡3↑a
+          r←sqlite3.SQLITE_IGNORE
+      :EndIf
+    ∇
+
+    ∇ r←Boom a
+      Log,←⊂a
+      'boom'⎕SIGNAL 99
+    ∇
+
+    ∇ r←BoomOnSecret a
+      r←0
+      :If (sqlite3.SQLITE_READ'tab' 'secret')≡3↑a
+          'boom'⎕SIGNAL 99
+      :EndIf
+    ∇
+
+    ∇ r←Stop db
+      Ticks+←1
+      r←1
+    ∇
+
+    ∇ r←RawInside a;rc;sh
+      ⍝ Compiles on its own connection through the raw C call, once.
+      r←0
+      :If 0=≢Inner
+          Inner←2↑sqlite3.sqlite3_prepare_v2 Conn'SELECT 1' ¯1 1 1
+      :EndIf
+    ∇
+
+    ∇ r←Says a
+      Log,←⊂a
+      r←Answer
+    ∇
+
+    Twice←{2×⊃⍵}
+
+    ∇ db←Fixture
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE tab (aa, secret)'
+      sqlite3.exec db'INSERT INTO tab VALUES (1, ''x'')'
+    ∇
+
+    ∇ r←Ask(db sql);sh
+      ⍝ The first row sql answers, or the fault as (⎕EN message).
+      sh←0
+      :Trap 0
+          sh←sqlite3.prepare_v2 db sql
+          r←,sqlite3.table sh
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+      {}{0::0 ⋄ sqlite3.finalize ⍵}sh
+    ∇
+
+    ∇ r←Run(db sql)
+      ⍝ 0, or the fault as (⎕EN message).
+      r←0
+      :Trap 0
+          sqlite3.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←Closes db
+      ⍝ 0, or the fault: a connection with a statement left unfinalized
+      ⍝ does not close.
+      r←0
+      :Trap 0
+          sqlite3.close db
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←Deletes db
+      ⍝ 0, or the ⎕EN of deleting this connection's authorizer.
+      r←0
+      :Trap 0
+          sqlite3.delete_authorizer db
+      :Else
+          r←⎕EN
+      :EndTrap
+    ∇
+
+    ∇ r←SlotsOn db;e
+      ⍝ Authorizer registrations naming this connection.
+      r←0
+      :For e :In sqlite3.hook_reg
+          :If 0≠≢e
+              r+←(db sqlite3.UDF_AUTH)≡2↑e
+          :EndIf
+      :EndFor
+    ∇
+
+    DENIED←11 'Sqlite3 error: SQLITE_AUTH: not authorized'
+    BAD←8 'authorizer must return SQLITE_OK, SQLITE_DENY or SQLITE_IGNORE'
+
+    ∇ r←Actions
+      ⍝ Every action code, in sqlite3.h's order: the first is 1.
+      r←'CREATE_INDEX' 'CREATE_TABLE' 'CREATE_TEMP_INDEX' 'CREATE_TEMP_TABLE'
+      r,←'CREATE_TEMP_TRIGGER' 'CREATE_TEMP_VIEW' 'CREATE_TRIGGER' 'CREATE_VIEW'
+      r,←'DELETE' 'DROP_INDEX' 'DROP_TABLE' 'DROP_TEMP_INDEX' 'DROP_TEMP_TABLE'
+      r,←'DROP_TEMP_TRIGGER' 'DROP_TEMP_VIEW' 'DROP_TRIGGER' 'DROP_VIEW' 'INSERT'
+      r,←'PRAGMA' 'READ' 'SELECT' 'TRANSACTION' 'UPDATE' 'ATTACH' 'DETACH'
+      r,←'ALTER_TABLE' 'REINDEX' 'ANALYZE' 'CREATE_VTABLE' 'DROP_VTABLE'
+      r,←'FUNCTION' 'SAVEPOINT' 'RECURSIVE'
+    ∇
+
+    ∇ Test_the_constants_are_sqlite3s;i;name
+      T.Eq 33(≢Actions)
+      i←1
+      :For name :In Actions
+          T.Eq(name i)(name(sqlite3⍎'SQLITE_',name))
+          i+←1
+      :EndFor
+      T.Eq(1 2)sqlite3.(SQLITE_DENY SQLITE_IGNORE)
+    ∇
+
+    ∇ Test_the_authorizer_is_asked_what_a_statement_does;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Allow'
+      Log←⍬
+      got←Ask db'SELECT aa FROM tab'
+      sqlite3.close db
+      T.Eq(,1)got
+      T.Eq((sqlite3.SQLITE_SELECT'' '' '' '')(sqlite3.SQLITE_READ'tab' 'aa' 'main' ''))Log
+    ∇
+
+    ∇ Test_names_outside_ascii_arrive_as_text;db;got;want
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE "tåb€" ("日本")'
+      sqlite3.set_authorizer db'Allow'
+      Log←⍬
+      got←Ask db'SELECT "日本" FROM "tåb€"'
+      sqlite3.close db
+      T.Eq 0(≢got)
+      T.Ok 'the names are the characters typed'((⊂sqlite3.SQLITE_READ'tåb€' '日本' 'main' '')∊Log)
+    ∇
+
+    ∇ Test_the_fourth_string_names_the_view_asking;db;got
+      db←Fixture
+      sqlite3.exec db'CREATE VIEW vw AS SELECT aa FROM tab'
+      sqlite3.set_authorizer db'Allow'
+      Log←⍬
+      got←Ask db'SELECT aa FROM vw'
+      sqlite3.close db
+      T.Eq(,1)got
+      T.Ok 'the read is asked on behalf of the view'((⊂sqlite3.SQLITE_READ'tab' 'aa' 'main' 'vw')∊Log)
+    ∇
+
+    ∇ Test_a_denial_fails_the_statement;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Deny'
+      Log←⍬
+      got←⊂Ask db'SELECT aa FROM tab'
+      got,←⊂Run db'DELETE FROM tab'
+      got,←≢Log
+      sqlite3.delete_authorizer db
+      got,←⊂Ask db'SELECT count(*) FROM tab'
+      got,←Closes db
+      T.Eq DENIED(0⊃got)
+      T.Eq DENIED(1⊃got)
+      T.Eq 2(2⊃got)
+      ⍝ The control: nothing was deleted, and without it SQL runs.
+      T.Eq(,1)(3⊃got)
+      T.Eq 0(4⊃got)
+    ∇
+
+    ∇ Test_one_column_can_be_denied;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'NoSecret'
+      got←⊂Ask db'SELECT secret FROM tab'
+      got,←⊂Ask db'SELECT aa FROM tab'
+      sqlite3.close db
+      T.Eq(11 'Sqlite3 error: SQLITE_AUTH: access to tab.secret is prohibited')(0⊃got)
+      T.Eq(,1)(1⊃got)
+    ∇
+
+    ∇ Test_one_column_can_be_read_as_null;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'HideSecret'
+      got←Ask db'SELECT aa, secret FROM tab'
+      sqlite3.delete_authorizer db
+      got,←Ask db'SELECT aa, secret FROM tab'
+      sqlite3.close db
+      T.Eq(1 ⎕NULL 1(,'x'))got
+    ∇
+
+    ∇ Test_a_second_authorizer_replaces_the_first;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Deny'
+      sqlite3.set_authorizer db'Allow'
+      got←⊂Ask db'SELECT aa FROM tab'
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq(,1)(0⊃got)
+      T.Eq 1(1⊃got)
+    ∇
+
+    ∇ Test_an_authorizer_belongs_to_its_connection;db;got;other
+      db←Fixture ⋄ other←Fixture
+      sqlite3.set_authorizer db'Deny'
+      got←⊂Ask db'SELECT aa FROM tab'
+      got,←⊂Ask other'SELECT aa FROM tab'
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq DENIED(0⊃got)
+      T.Eq(,1)(1⊃got)
+    ∇
+
+    ∇ Test_exec_asks_for_every_statement;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Allow'
+      Log←⍬
+      got←Run db'INSERT INTO tab VALUES (2, ''y''); DELETE FROM tab WHERE aa=1'
+      sqlite3.close db
+      T.Eq 0 got
+      T.Ok 'the insert was asked about'((⊂sqlite3.SQLITE_INSERT'tab' '' 'main' '')∊Log)
+      T.Ok 'the delete was asked about'((⊂sqlite3.SQLITE_DELETE'tab' '' 'main' '')∊Log)
+    ∇
+
+    ∇ Test_a_user_function_is_asked_about_and_still_runs;db;got
+      db←Fixture
+      {}sqlite3.create_function db'twice' 1 'Twice'
+      sqlite3.set_authorizer db'Allow'
+      Log←⍬
+      got←Ask db'SELECT twice(aa) FROM tab'
+      sqlite3.close db
+      T.Eq(,2)got
+      T.Ok 'the function call was asked about'((⊂sqlite3.SQLITE_FUNCTION'' 'twice' '' '')∊Log)
+    ∇
+
+    ∇ Test_step_asks_again_when_the_statement_is_recompiled;db;got;sh
+      ⍝ A schema change after prepare makes step compile the statement
+      ⍝ again, and so does the change of authorizer by itself. The
+      ⍝ authorizer registered by then is the one asked.
+      db←Fixture
+      sh←sqlite3.prepare_v2 db'SELECT aa FROM tab'
+      sqlite3.exec db'CREATE TABLE U (x)'
+      sqlite3.set_authorizer db'Allow'
+      Log←⍬
+      got←sqlite3.step sh
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Eq sqlite3.SQLITE_ROW got
+      T.Ok 'asked under step'((⊂sqlite3.SQLITE_READ'tab' 'aa' 'main' '')∊Log)
+    ∇
+
+    ∇ Test_a_fault_in_the_authorizer_reaches_the_caller;db;got
+      ⍝ As the fault itself, with nothing compiled and nothing left open.
+      db←Fixture
+      sqlite3.set_authorizer db'Boom'
+      Log←⍬
+      got←⊂Ask db'SELECT aa FROM tab'
+      got,←⊂Run db'DELETE FROM tab'
+      got,←0<≢Log
+      sqlite3.delete_authorizer db
+      got,←⊂Ask db'SELECT count(*) FROM tab'
+      got,←Closes db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq(99 'boom')(1⊃got)
+      T.Eq 1(2⊃got)
+      T.Eq(,1)(3⊃got)
+      T.Eq 0(4⊃got)
+    ∇
+
+    ∇ Test_step_is_denied_and_faulted_as_prepare_is;db;got;sh
+      db←Fixture
+      sh←sqlite3.prepare_v2 db'SELECT aa FROM tab'
+      sqlite3.set_authorizer db'Deny'
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.step ⍵}sh
+      sqlite3.set_authorizer db'Boom'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.step ⍵}sh
+      sqlite3.set_authorizer db'Allow'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.step ⍵}sh
+      {}sqlite3.finalize sh
+      got,←Closes db
+      T.Eq 11(⊃0⊃got)
+      T.Ok 'denied under step'(∨/'SQLITE_AUTH'⍷1⊃0⊃got)
+      T.Eq(99 'boom')(1⊃got)
+      T.Eq sqlite3.SQLITE_ROW(2⊃got)
+      T.Eq 0(3⊃got)
+    ∇
+
+    ∇ Test_busy_exec_is_denied_and_faulted_as_exec_is;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Deny'
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ {0}sqlite3.busy_exec ⍵}db'DELETE FROM tab'
+      sqlite3.set_authorizer db'Boom'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ {0}sqlite3.busy_exec ⍵}db'DELETE FROM tab'
+      sqlite3.set_authorizer db'Allow'
+      got,←⊂Ask db'SELECT count(*) FROM tab'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ {0}sqlite3.busy_exec ⍵}db'DELETE FROM tab'
+      got,←⊂Ask db'SELECT count(*) FROM tab'
+      got,←Closes db
+      T.Eq DENIED(0⊃got)
+      T.Eq(99 'boom')(1⊃got)
+      T.Eq(,1)(2⊃got)
+      T.Eq(sqlite3.SQLITE_OK 0)(3⊃got)
+      T.Eq(,0)(4⊃got)
+      T.Eq 0(5⊃got)
+    ∇
+
+    ∇ Test_compiling_runs_the_authorizer_and_no_other_callback;db;got;sh;sql
+      ⍝ sqlite3 calls a progress handler while it compiles a statement
+      ⍝ as involved as this one. Here the handler stops whatever asks
+      ⍝ it, and the compile is not stopped: it is not reached there,
+      ⍝ although the authorizer is. The control is the step, where it is.
+      db←Fixture
+      sql←'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5) '
+      sql,←'SELECT a.aa FROM tab a, tab b, tab c2, tab d, c '
+      sql,←'WHERE a.aa IN (SELECT aa FROM tab WHERE aa IN (SELECT aa FROM tab))'
+      sqlite3.progress_handler db 1 'Stop'
+      sqlite3.set_authorizer db'Allow'
+      Ticks←0 ⋄ Log←⍬
+      sh←0
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣sh∘←sqlite3.prepare_v2 ⍵}db sql
+      got,←Ticks(0<≢Log)
+      got,←⊂{0::⎕DMX.EN ⋄ sqlite3.step ⍵}sh
+      got,←0<Ticks
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Eq 0(0⊃got)
+      T.Eq(0 1)(got[1 2])
+      T.Eq 11(3⊃got)
+      T.Eq 1(4⊃got)
+    ∇
+
+    ∇ Test_sql_compiled_raw_inside_the_authorizer_is_denied;db;got
+      ⍝ Inside the authorizer no relay is live, whichever call it is asked
+      ⍝ under, so a raw compile there is denied and does not reach for a
+      ⍝ trampoline that is not the innermost one.
+      db←Fixture
+      Conn←db
+      sqlite3.set_authorizer db'RawInside'
+      Inner←⍬
+      got←⊂Ask db'SELECT aa FROM tab'
+      got,←⊂Inner
+      Inner←⍬
+      got,←Run db'DELETE FROM tab WHERE aa=99'
+      got,←⊂Inner
+      got,←Closes db
+      T.Eq(,1)(0⊃got)
+      T.Eq(sqlite3.SQLITE_AUTH 0)(1⊃got)
+      T.Eq 0(2⊃got)
+      T.Eq(sqlite3.SQLITE_AUTH 0)(3⊃got)
+      T.Eq 0(4⊃got)
+    ∇
+
+    ∇ Test_an_ignored_delete_still_deletes;db;got
+      ⍝ sqlite3's rule, not a choice made here: SQLITE_IGNORE is not a
+      ⍝ way to refuse a DELETE. The control is the same answer to an
+      ⍝ INSERT, which is skipped.
+      db←Fixture
+      sqlite3.set_authorizer db'Says'
+      Answer←sqlite3.SQLITE_IGNORE
+      got←Run db'INSERT INTO tab VALUES (2, ''y'')'
+      Answer←sqlite3.SQLITE_OK
+      got,←Ask db'SELECT count(*) FROM tab'
+      Answer←sqlite3.SQLITE_IGNORE
+      got,←Run db'DELETE FROM tab'
+      Answer←sqlite3.SQLITE_OK
+      got,←Ask db'SELECT count(*) FROM tab'
+      sqlite3.close db
+      ⍝ One row before, still one after the ignored INSERT, none after
+      ⍝ the ignored DELETE.
+      T.Eq(0 1 0 0)got
+    ∇
+
+    ∇ Test_a_denied_second_statement_is_reported_as_denied;db;got
+      ⍝ What follows the first statement is compiled in order to refuse
+      ⍝ it, so the authorizer is asked about it and its denial is what
+      ⍝ the caller is told. Nothing is left open.
+      db←Fixture
+      sqlite3.set_authorizer db'NoSecret'
+      got←⊂Ask db'SELECT aa FROM tab; SELECT secret FROM tab'
+      got,←Closes db
+      T.Eq(11 'Sqlite3 error: SQLITE_AUTH: access to tab.secret is prohibited')(0⊃got)
+      T.Eq 0(1⊃got)
+    ∇
+
+    ∇ Test_a_fault_while_looking_for_a_second_statement_leaves_none_open;db;got
+      ⍝ prepare_v2 compiles what follows the first statement to refuse it.
+      ⍝ The fault is raised there, with the first statement compiled.
+      db←Fixture
+      sqlite3.set_authorizer db'BoomOnSecret'
+      got←⊂Ask db'SELECT aa FROM tab; SELECT secret FROM tab'
+      got,←Closes db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq 0(1⊃got)
+    ∇
+
+    ∇ Test_two_statements_are_still_refused;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Allow'
+      got←⊂Ask db'SELECT aa FROM tab; SELECT aa FROM tab'
+      got,←Closes db
+      T.Eq(8 'SQL contains more than one statement')(0⊃got)
+      T.Eq 0(1⊃got)
+    ∇
+
+    ∇ Test_an_answer_that_is_not_one_of_the_three_is_refused;bad;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Says'
+      got←⍬
+      :For bad :In 3 ¯1 0.5 'x'(0 0)⍬(⊂0 0)
+          Answer←bad
+          got,←⊂Ask db'SELECT aa FROM tab'
+      :EndFor
+      ⍝ The controls: each of the three is taken.
+      Answer←sqlite3.SQLITE_OK
+      got,←⊂Ask db'SELECT aa FROM tab'
+      Answer←sqlite3.SQLITE_DENY
+      got,←⊂Ask db'SELECT aa FROM tab'
+      Answer←sqlite3.SQLITE_IGNORE
+      got,←⊂Ask db'SELECT aa FROM tab'
+      Answer←sqlite3.SQLITE_OK
+      got,←⊂Ask db'SELECT count(*) FROM tab'
+      got,←Closes db
+      T.Eq 12(≢got)
+      T.Eq(7⍴⊂BAD)(7↑got)
+      T.Eq(,1)(7⊃got)
+      T.Eq DENIED(8⊃got)
+      ⍝ Ignored, the SELECT itself answers no rows.
+      T.Eq ⍬(9⊃got)
+      T.Eq(,1)(10⊃got)
+      T.Eq 0(11⊃got)
+    ∇
+
+    ∇ Test_with_no_relay_live_everything_is_denied;db;got;rc;sh
+      ⍝ The raw C call compiles with no relay for the shim to reach the
+      ⍝ function through. The control is prepare_v2, which supplies one.
+      db←Fixture
+      sqlite3.set_authorizer db'Allow'
+      Log←⍬
+      (rc sh)←2↑sqlite3.sqlite3_prepare_v2 db'SELECT aa FROM tab' ¯1 1 1
+      got←rc sh(≢Log)
+      got,←⊂Ask db'SELECT aa FROM tab'
+      got,←Closes db
+      T.Eq(sqlite3.SQLITE_AUTH 0 0)(3↑got)
+      T.Eq(,1)(3⊃got)
+      T.Eq 0(4⊃got)
+    ∇
+
+    ∇ Test_an_authorizer_from_before_the_last_init_denies;a;db;got;ns
+      ⍝ In a copy of the library of its own. The function can no longer
+      ⍝ be found, so it is not called and everything is denied, until the
+      ⍝ authorizer is deleted or set again.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      db←a.open':memory:'
+      a.set_authorizer db'Allow'
+      Log←⍬
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣a.finalize a.prepare_v2 ⍵}db'SELECT 1'
+      got,←≢Log
+      a.init T.Lib T.Shim
+      Log←⍬
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣a.finalize a.prepare_v2 ⍵}db'SELECT 1'
+      got,←≢Log
+      a.delete_authorizer db
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣a.finalize a.prepare_v2 ⍵}db'SELECT 1'
+      a.set_authorizer db'Allow'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣a.finalize a.prepare_v2 ⍵}db'SELECT 1'
+      a.close db
+      T.Eq 0(0⊃got)
+      T.Eq 1(1⊃got)
+      T.Eq DENIED(2⊃got)
+      T.Eq 0(3⊃got)
+      T.Eq 0(4⊃got)
+      T.Eq 0(5⊃got)
+    ∇
+
+    ∇ Test_closing_forgets_the_authorizer;db;got
+      db←Fixture
+      sqlite3.set_authorizer db'Allow'
+      got←SlotsOn db
+      sqlite3.close db
+      got,←SlotsOn db
+      T.Eq(1 0)got
+    ∇
+
+    ∇ Test_deleting_forgets_the_authorizer;db;got
+      db←Fixture
+      got←Deletes db
+      sqlite3.set_authorizer db'Deny'
+      sqlite3.delete_authorizer db
+      got,←SlotsOn db
+      got,←Deletes db
+      got,←Ask db'SELECT aa FROM tab'
+      sqlite3.close db
+      T.Eq(0 0 0 1)got
+    ∇
+
+    ∇ Test_a_name_that_is_not_a_function_is_refused;db;got
+      db←Fixture
+      got←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.set_authorizer ⍵}db'NoSuchFunction'
+      got,←SlotsOn db
+      got,←Ask db'SELECT aa FROM tab'
+      sqlite3.close db
+      T.Eq 8(0⊃got)
+      T.Ok 'the refusal names the authorizer'(∨/'authorizer'⍷1⊃got)
+      T.Eq(0 1)(2↓got)
+    ∇
+
+:EndNamespace

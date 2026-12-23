@@ -56,6 +56,7 @@
       r,←⊂'sqlite3apl_generation'
       r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
       r,←⊂'sqlite3apl_db_config'
+      r,←'sqlite3apl_auth_addr' 'sqlite3apl_prepare_v2'
     ∇
 
     ∇ PinLib

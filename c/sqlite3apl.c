@@ -36,17 +36,17 @@
 typedef void (*apl_busy_cb)(uintptr_t, uintptr_t);
 typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 
-/* Which callback sqlite3 asked for. One relay serves all nine, so the kind
- * travels with the call. The alternative, nine relay pointers saved and
- * restored at every site, is nine chances to update eight of them, and the
+/* Which callback sqlite3 asked for. One relay serves every kind, so the kind
+ * travels with the call. The alternative, a relay pointer per kind saved and
+ * restored at every site, is one chance per kind to forget one, and the
  * NULL-relay refusal and the clear-and-restore would then have to be written
- * nine times over and stay written nine times over. The count has grown
+ * once per kind and stay written. The count has grown
  * repeatedly; the shape is what keeps that cheap.
  *
  * The relay's four pointer-width arguments are what caps a kind's payload:
- * the kind takes one, so three are left. Seven of the nine fit. An update
- * hook's five values do not, and neither do a trace callback's P and X, so
- * both travel through memory instead. */
+ * the kind takes one, so three are left. An update hook's five values do not
+ * fit, and neither do a trace callback's P and X nor an authorizer's action
+ * and four strings, so those travel through memory instead. */
 #define UDF_SCALAR 0
 #define UDF_STEP 1
 #define UDF_FINAL 2
@@ -56,6 +56,7 @@ typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 #define UDF_ROLLBACK 6
 #define UDF_PROGRESS 7
 #define UDF_TRACE 8
+#define UDF_AUTH 9
 
 /* The APL relay for user-defined functions. Non-NULL only while an entry
  * point below that was given one is on the stack, and NULL whenever APL is
@@ -303,6 +304,55 @@ static int trace_dispatch(unsigned t, void *c, void *p, void *x) {
     return 0;
 }
 
+/* sqlite3_set_authorizer's callback. Its answer is the whole point: an
+ * authorizer exists to refuse, so every path on which the APL function cannot
+ * be asked, or does not answer, DENIES. That is the opposite of
+ * commit_dispatch's and progress_dispatch's no-relay answer, and deliberately:
+ * allowing on behalf of an authorizer that cannot be reached would let through
+ * exactly the SQL it was registered to stop.
+ *
+ * The action and the four strings travel through memory, as an update hook's
+ * payload does.
+ *
+ * It is asked while a statement is compiled, and sqlite3apl_prepare_v2 must
+ * let it be asked without making compiling a place where a busy handler or a
+ * progress handler runs, which with udf_cb set it would be. So that entry
+ * point supplies auth_cb, which only this function reads, as final_cb is
+ * read only by udf_final. Under exec, step and busy_exec the ordinary relay
+ * serves. Both are cleared around the APL call: with either left set, SQL the
+ * authorizer itself compiles through a raw binding would be relayed through a
+ * trampoline that is not the innermost one. */
+static apl_udf_cb auth_cb;
+
+static int auth_dispatch(void *p, int action, const char *a, const char *b,
+                         const char *c, const char *d) {
+    apl_udf_cb cb = udf_cb;
+    apl_udf_cb acb = auth_cb;
+    uintptr_t pack[5];
+    volatile int decision = SQLITE_DENY;
+    _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
+
+    if (!cb && !acb) {
+        return SQLITE_DENY;
+    }
+    pack[0] = (uintptr_t)action;
+    pack[1] = (uintptr_t)a;
+    pack[2] = (uintptr_t)b;
+    pack[3] = (uintptr_t)c;
+    pack[4] = (uintptr_t)d;
+    udf_cb = 0;
+    auth_cb = 0;
+    (cb ? cb : acb)((uintptr_t)p, (uintptr_t)(void *)&decision,
+                    (uintptr_t)(void *)pack, UDF_AUTH);
+    udf_cb = cb;
+    auth_cb = acb;
+    return decision;
+}
+
+uintptr_t sqlite3apl_auth_addr(void) {
+    return (uintptr_t)auth_dispatch;
+}
+
 uintptr_t sqlite3apl_trace_addr(void) {
     return (uintptr_t)trace_dispatch;
 }
@@ -428,6 +478,29 @@ int sqlite3apl_exec(sqlite3 *db, const char *sql, void *ucb, char **errmsg) {
     udf_cb = (apl_udf_cb)ucb;
     rc = sqlite3_exec(db, sql, 0, 0, errmsg);
     udf_cb = saved;
+    return rc;
+}
+
+/* sqlite3_prepare_v2 with the authorizer's relay live, and no other: see
+ * auth_cb. A busy handler or progress handler that sqlite3 calls during the
+ * compile finds no relay, as it did when compiling was a raw call. */
+int sqlite3apl_prepare_v2(sqlite3 *db, const char *sql, int n,
+                          sqlite3_stmt **stmt, const char **tail, void *acb) {
+    apl_udf_cb saved = auth_cb;
+    int rc;
+
+    if (stmt) {
+        *stmt = 0;
+    }
+    if (tail) {
+        *tail = 0;
+    }
+    if (!db) {
+        return SQLITE_MISUSE;
+    }
+    auth_cb = (apl_udf_cb)acb;
+    rc = sqlite3_prepare_v2(db, sql, n, stmt, tail);
+    auth_cb = saved;
     return rc;
 }
 

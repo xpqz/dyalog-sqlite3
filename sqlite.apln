@@ -10,17 +10,22 @@
     SQLITE_UTF8 ← 1
 
     ⍝ Which callback the shim is relaying; see c/sqlite3apl.c. One relay
-    ⍝ pointer serves all nine, so the kind travels with the call.
-    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE) ← ⍳9
+    ⍝ pointer serves every kind, so the kind travels with the call.
+    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH) ← ⍳10
 
     ⍝ The contract message chkdecision reports when a callback's answer is not
     ⍝ a decision. Named because two callers share the function and each states
     ⍝ its own contract; the commit hook's is at its own call site.
     BUSY_DECISION ← 'busy handler must return one number: nonzero to retry, 0 to give up'
+    AUTH_DECISION ← 'authorizer must return SQLITE_OK, SQLITE_DENY or SQLITE_IGNORE'
 
-    ⍝ The operation an update hook is told about. Authorizer action codes; see
+    ⍝ What an authorizer is asked about, three of which are also the
+    ⍝ operation an update hook is told about:
     ⍝ https://www.sqlite.org/c3ref/c_alter_table.html
-    (SQLITE_DELETE SQLITE_INSERT SQLITE_UPDATE) ← 9 18 23
+    (SQLITE_CREATE_INDEX SQLITE_CREATE_TABLE SQLITE_CREATE_TEMP_INDEX SQLITE_CREATE_TEMP_TABLE SQLITE_CREATE_TEMP_TRIGGER SQLITE_CREATE_TEMP_VIEW SQLITE_CREATE_TRIGGER SQLITE_CREATE_VIEW SQLITE_DELETE SQLITE_DROP_INDEX SQLITE_DROP_TABLE SQLITE_DROP_TEMP_INDEX SQLITE_DROP_TEMP_TABLE SQLITE_DROP_TEMP_TRIGGER SQLITE_DROP_TEMP_VIEW SQLITE_DROP_TRIGGER SQLITE_DROP_VIEW SQLITE_INSERT SQLITE_PRAGMA SQLITE_READ SQLITE_SELECT SQLITE_TRANSACTION SQLITE_UPDATE SQLITE_ATTACH SQLITE_DETACH SQLITE_ALTER_TABLE SQLITE_REINDEX SQLITE_ANALYZE SQLITE_CREATE_VTABLE SQLITE_DROP_VTABLE SQLITE_FUNCTION SQLITE_SAVEPOINT SQLITE_RECURSIVE) ← 1+⍳33
+    ⍝ An authorizer's answers besides SQLITE_OK:
+    ⍝ https://www.sqlite.org/c3ref/c_deny.html
+    (SQLITE_DENY SQLITE_IGNORE) ← 1 2
 
     ⍝ Text/blob destructor sentinels; see https://www.sqlite.org/c3ref/c_static.html
     ⍝ Dyalog frees marshalled buffers when the ⎕NA call returns, so bindings
@@ -205,7 +210,7 @@
     busy_timeouts←⍬
 
     ⍝ Registered APL change hooks, one item per slot: (db kind space expr), or
-    ⍝ ⍬ for a free slot. One registry for all three hooks rather than three,
+    ⍝ ⍬ for a free slot. One registry for every such kind rather than one each,
     ⍝ keyed on (db kind): sqlite3 holds three independent hooks per connection,
     ⍝ but registering, replacing, finding, deleting and purging are the same
     ⍝ operation for each, so one keyed vector makes them one code path instead
@@ -269,6 +274,7 @@
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
       r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
       r,←'sqlite3apl_generation' 'sqlite3apl_db_config'
+      r,←'sqlite3apl_auth_addr' 'sqlite3apl_prepare_v2'
     ∇
 
     ∇ init arg;lib;msg;shim
@@ -505,6 +511,14 @@
       ⍝ report a refusal. pArg carries the registry slot; the function pointer
       ⍝ is the argument ⎕NA cannot construct and comes from the shim.
       ⎕NA'P ',lib,'|sqlite3_update_hook P P P'
+
+      ⍝ int sqlite3_set_authorizer(
+      ⍝   sqlite3*,
+      ⍝   int (*xAuth)(void*,int,const char*,const char*,const char*,const char*),
+      ⍝   void *pUserData
+      ⍝ );
+      ⍝ https://www.sqlite.org/c3ref/set_authorizer.html
+      ⎕NA'I4 ',lib,'|sqlite3_set_authorizer P P P'
 
       ⍝ void *sqlite3_commit_hook(sqlite3*, int(*)(void*), void*);
       ⍝ https://www.sqlite.org/c3ref/commit_hook.html
@@ -789,8 +803,8 @@
       ⍝ trampoline reads all 64 bits of every argument. The fourth argument
       ⍝ is which callback the shim is relaying — 0 scalar, 1 aggregate step,
       ⍝ 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
-      ⍝ 6 rollback hook, 7 progress handler, 8 trace callback — and one
-      ⍝ relay pointer serves all nine. The first
+      ⍝ 6 rollback hook, 7 progress handler, 8 trace callback,
+      ⍝ 9 authorizer, and one relay pointer serves them all. The first
       ⍝ three arguments are per-kind; udf_relay says how.
       ⎕NA'I4 ',shim,'|sqlite3apl_exec P <0UTF8[] ∇(P P P P) >P'
 
@@ -834,6 +848,17 @@
       ⍝ uintptr_t sqlite3apl_trace_addr(void)
       ⍝ The shim's trace dispatcher, handed to sqlite3_trace_v2.
       ⎕NA'P ',shim,'|sqlite3apl_trace_addr'
+
+      ⍝ uintptr_t sqlite3apl_auth_addr(void)
+      ⎕NA'P ',shim,'|sqlite3apl_auth_addr'
+
+      ⍝ int sqlite3apl_prepare_v2(sqlite3 *db, const char *sql, int n,
+      ⍝                           sqlite3_stmt **stmt, const char **tail,
+      ⍝                           void *acb)
+      ⍝ sqlite3_prepare_v2 with a relay only an authorizer is given: it
+      ⍝ is asked while a statement is compiled, and nothing else that
+      ⍝ sqlite3 may call during a compile is to run there.
+      ⎕NA'I4 ',shim,'|sqlite3apl_prepare_v2 P <0UTF8[] I4 >P >P ∇(P P P P)'
 
       ⍝ uintptr_t sqlite3apl_version_addr(void)
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
@@ -1089,13 +1114,41 @@
       :endfor
     ∇
 
-    ∇ r ← prepare_v2(db zSql);_;err;l;probe;tail
+    ∇ r←prep(db sql);err;stmt;_
+      ⍝ (code statement) from compiling the first statement of sql. Through
+      ⍝ the shim when there is one: an authorizer is asked during the
+      ⍝ compile and needs a live relay. A fault in it is left in the
+      ⍝ caller's cb_err.
+      :If has_shim
+          (err stmt _)←sqlite3apl_prepare_v2 db sql ¯1 1 1(⎕OR'udf_relay')
+      :Else
+          (err stmt _)←sqlite3_prepare_v2 db sql ¯1 1 1
+      :EndIf
+      r←err stmt
+    ∇
+
+    ∇ cb_raise stmts;s;_
+      ⍝ Signal the fault a callback left in cb_err, if any, as the caller's
+      ⍝ own. The statements compiled so far are finalized first.
+      :If 0≠≢cb_err
+          :For s :In stmts
+              :If s≠0
+                  _←sqlite3_finalize s
+              :EndIf
+          :EndFor
+          ⎕SIGNAL⊂('EN'(⊃cb_err).EN)('EM'(⊃cb_err).EM)('Message'(⊃cb_err).Message)
+      :EndIf
+    ∇
+
+    ∇ r ← prepare_v2(db zSql);_;cb_err;cb_kind;err;l;probe;tail
       ⍝ Compile exactly one statement. sqlite3 quietly compiles only the first
       ⍝ statement of its input, and answers no-statement input with SQLITE_OK
       ⍝ and a NULL handle. Both are silent wrong answers to an APL caller, so
       ⍝ both are refused here. exec runs multi-statement scripts.
       'SQL' chknul zSql
-      (err r _) ← sqlite3_prepare_v2 db zSql ¯1 1 1
+      cb_err←⍬ ⋄ cb_kind←¯1
+      (err r) ← prep db zSql
+      cb_raise,r
       db errdb err
       :if r = 0
           'no SQL statement in input'⎕SIGNAL 8
@@ -1113,7 +1166,8 @@
           ⍝ a second statement, whether or not it compiles standalone. The
           ⍝ finalize return codes are dropped deliberately: this is already a
           ⍝ refusal path, and errch here would mask the ⎕SIGNAL 8.
-          (err probe _) ← sqlite3_prepare_v2 db tail ¯1 1 1
+          (err probe) ← prep db tail
+          cb_raise r probe
           :if (probe ≠ 0) ∨ err = SQLITE_ERROR
               :if probe ≠ 0
                   _ ← sqlite3_finalize probe
@@ -1971,6 +2025,45 @@
       hook_register db UDF_TRACE(⊃⎕RSI)fn mask
     ∇
 
+    ∇ set_authorizer(db fn)
+      chkshim 'set_authorizer'
+      ⍝ Register an APL function to be asked, while each statement on this
+      ⍝ connection is compiled, whether it may do each thing it does.
+      ⍝
+      ⍝ Called MONADICALLY with (action a b c d): one of the action codes
+      ⍝ above, and the four strings sqlite3 gives for it, '' where it
+      ⍝ gives none. It answers SQLITE_OK to allow, SQLITE_DENY to fail the
+      ⍝ statement, or SQLITE_IGNORE, which reads a column as NULL. What
+      ⍝ SQLITE_IGNORE does to any other action is sqlite3's to say and is
+      ⍝ not always nothing: an ignored DELETE still deletes.
+      ⍝
+      ⍝ Asked under prepare_v2, exec, busy_exec, and under step when
+      ⍝ sqlite3 compiles the statement again, which a schema change and a
+      ⍝ change of authorizer both cause. Anything it cannot be asked about
+      ⍝ is denied: see auth_dispatch in the shim.
+      hook_register db UDF_AUTH(⊃⎕RSI)fn 0
+    ∇
+
+    ∇ delete_authorizer db
+      chkshim 'delete_authorizer'
+      ⍝ sqlite3's own idiom is the same call with a NULL callback.
+      hook_unregister db UDF_AUTH
+    ∇
+
+    ∇ r←chkauth v
+      ⍝ An authorizer's answer, as the int sqlite3 takes. Any other value
+      ⍝ would fail the statement as an "authorizer malfunction"; refused
+      ⍝ here it reaches the caller as the fault it is. A function of its
+      ⍝ own for the reason chkdecision is.
+      :If ~(1=≢,v)∧(⎕DR v)∊11 83 163 323 645 1287
+          AUTH_DECISION ⎕SIGNAL 8
+      :EndIf
+      r←⊃,v
+      :If ~r∊SQLITE_OK SQLITE_DENY SQLITE_IGNORE
+          AUTH_DECISION ⎕SIGNAL 8
+      :EndIf
+    ∇
+
     ∇ delete_trace_v2 db
       chkshim 'delete_trace_v2'
       ⍝ sqlite3's own idiom is the same call with a NULL callback.
@@ -2000,7 +2093,7 @@
     ∇
 
     ∇ hook_register(db kind space fn n);slot
-      ⍝ The one registration path for all three hooks. fn is an APL EXPRESSION
+      ⍝ The one registration path for every kind in hook_reg. fn is an APL EXPRESSION
       ⍝ resolved in the CALLER's namespace on every invocation, for the reason
       ⍝ create_function's and busy_handler's are: ⎕NA's trampoline dies with the
       ⍝ ⎕NA call that received it, so there is no live operand when sqlite3
@@ -2049,6 +2142,8 @@
           r←'progress handler'
       :Case UDF_TRACE
           r←'trace callback'
+      :Case UDF_AUTH
+          r←'authorizer'
       :EndSelect
     ∇
 
@@ -2067,6 +2162,8 @@
           r←sqlite3apl_progress_addr
       :Case UDF_TRACE
           r←sqlite3apl_trace_addr
+      :Case UDF_AUTH
+          r←sqlite3apl_auth_addr
       :EndSelect
     ∇
 
@@ -2094,6 +2191,9 @@
           r←0
       :Case UDF_TRACE
           r←sqlite3_trace_v2 db n cb parg
+      :Case UDF_AUTH
+          r←sqlite3_set_authorizer db cb parg
+          db errdb r
       :EndSelect
     ∇
 
@@ -2191,6 +2291,10 @@
           :If kind∊UDF_COMMIT UDF_PROGRESS
               {}poke_int(1⊃v)(,0)4
           :EndIf
+          ⍝ An authorizer is the exception and is not poked either: it
+          ⍝ exists to refuse, so one that can no longer be reached keeps
+          ⍝ the shim's own answer, SQLITE_DENY, until delete_authorizer or
+          ⍝ a new set_authorizer.
           :Return
       :EndIf
       e←slot⊃hook_reg
@@ -2221,6 +2325,13 @@
           ⍝ two pointers, P first, as the shim packs them.
           ptrs←peek_ptr 2(2⊃v)16
           res←fn trace_args(1⊃v)(0⊃ptrs)(1⊃ptrs)
+      :Case UDF_AUTH
+          ⍝ Five pointer-wide slots: the action, then the four strings,
+          ⍝ any of which may be NULL.
+          ptrs←peek_ptr 5(2⊃v)40
+          args←(⊂0⊃ptrs),cstr¨1↓ptrs
+          res←fn args
+          {}poke_int(1⊃v)(,chkauth res)4
       :Case UDF_PROGRESS
           res←fn 0⊃e
           ⍝ 4 is sizeof(int), as the commit case above.
@@ -2397,7 +2508,7 @@
       ⍝ Called by the shim through ⎕NA's trampoline, from inside whichever
       ⍝ entry point is currently running. kind is 3⊃v: 0 scalar, 1 aggregate
       ⍝ step, 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
-      ⍝ 6 rollback hook.
+      ⍝ 6 rollback hook, 7 progress handler, 8 trace callback, 9 authorizer.
       ⍝
       ⍝ The first three items mean different things per kind, and the guard
       ⍝ below depends on it. For kinds 0-2, v is (sqlite3_context*, argc,
@@ -2448,14 +2559,14 @@
           ⍝ hands this same slot integer to sqlite3_user_data: measured, that
           ⍝ is syserror 999, and it is how UDF_PROGRESS first behaved.
           ⍝
-          ⍝ None of these five kinds has a sqlite3_context: 0⊃v is the
+          ⍝ None of the kinds listed has a sqlite3_context: 0⊃v is the
           ⍝ registry slot, and handing that to sqlite3_result_error is a
           ⍝ write through a small integer. Nothing is reported to sqlite3
-          ⍝ on any of these four paths; cb_err carries the real fault out
+          ⍝ on any of these paths; cb_err carries the real fault out
           ⍝ instead, and each kind's own dispatcher decides what sqlite3
           ⍝ sees: the busy kind's decision slot keeps its "give up", the
           ⍝ commit kind's keeps its "veto", the other two are void.
-          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE
+          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH
               sqlite3_result_error(0⊃v)msg ¯1
           :EndIf
       :EndTrap
@@ -2469,7 +2580,7 @@
           busy_call 3↑v
           :Return
       :EndIf
-      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE
+      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH
           hook_call v
           :Return
       :EndIf

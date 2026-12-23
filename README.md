@@ -30,7 +30,8 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
    that outlives the call that received it, which is what sqlite3 stores
    for a callback, so a small shim under `c/` holds it. It is needed for
    the callback features (user-defined and aggregate SQL functions,
-   registered busy handlers, and the change hooks) and for `db_config`
+   registered busy handlers, the change hooks and authorizers) and for
+   `db_config`
    and `enable_load_extension`, whose C function takes a variable
    argument list. Every other part of the binding works without it. The shim links against the libsqlite3
    named in `SQLITE3_LIB`, defaulting to the Homebrew copy, and that must
@@ -55,7 +56,8 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
    Given the library alone, `create_function`, `create_aggregate`,
    `delete_function`, `busy_handler`, `delete_busy_handler`, the three
    `*_hook` calls, their three `delete_*_hook` counterparts,
-   `busy_exec`, `db_config` and `enable_load_extension` each signal a
+   `busy_exec`, `set_authorizer`, `delete_authorizer`, `db_config` and
+   `enable_load_extension` each signal a
    caller fault naming the shim.
    `sqlite3.has_shim` is 1 when a shim is loaded.
 
@@ -513,6 +515,53 @@ error inside it aborts the statement and reaches the caller with its own
 fault. Reached any other way it finds no live relay and answers "continue",
 so a statement is never cancelled on behalf of a handler that could not be
 called.
+
+## Authorizers
+
+`set_authorizer` asks an APL function, while each statement on a
+connection is compiled, whether the statement may do each thing it does.
+It is sqlite3's way to run SQL that is not trusted.
+
+```apl
+      db ← sqlite3.open ':memory:'
+      ReadOnly ← {(⊃⍵)∊sqlite3.(SQLITE_SELECT SQLITE_READ SQLITE_FUNCTION): sqlite3.SQLITE_OK ⋄ sqlite3.SQLITE_DENY}
+      sqlite3.set_authorizer db 'ReadOnly'
+      sqlite3.exec db 'CREATE TABLE t (a)'
+Sqlite3 error: SQLITE_AUTH: not authorized
+```
+
+- `set_authorizer (db fn)`: `fn` is an APL expression on the same terms
+  as every other callback here. It is called monadically with
+  `(action a b c d)`: an action code, `SQLITE_CREATE_INDEX` to
+  `SQLITE_RECURSIVE`, and the four strings sqlite3 gives for that
+  action, `''` where it gives none.
+- It answers `SQLITE_OK` to allow, `SQLITE_DENY` to fail the statement
+  with `SQLITE_AUTH`, or `SQLITE_IGNORE` to read a column as NULL. Any
+  other answer is a caller fault, `⎕EN` 8, and the statement is not
+  compiled.
+- `SQLITE_IGNORE` is not a refusal. What it does to an action other
+  than a read is sqlite3's rule: an ignored INSERT inserts nothing, an
+  ignored DELETE still deletes. Refuse with `SQLITE_DENY`.
+- One authorizer per connection: a second replaces the first.
+  `delete_authorizer db` removes it. Both need the shim.
+- It is asked under `prepare_v2`, `exec` and `busy_exec`, and under
+  `step` when sqlite3 compiles the statement again, as it does after a
+  schema change and after any `set_authorizer` or `delete_authorizer`.
+  A statement already returning rows is not compiled again until it is
+  reset: a new authorizer does not reach the rest of its rows.
+- `blob_open` and `table_column_metadata` do not ask it.
+- A fault inside it reaches the caller with its own `⎕EN` and the
+  statement is not compiled.
+- Whenever it cannot be asked, the answer is `SQLITE_DENY`: under a raw
+  `sqlite3_*` call, and after the library is initialised again, until
+  the authorizer is deleted or set again, which takes an `init` with
+  the shim. This is the opposite of the hooks and the progress handler,
+  which then let the statement through.
+- Given two statements, `prepare_v2` compiles the second in order to
+  refuse it, so the authorizer is asked about it too, and its denial or
+  fault is what the caller gets.
+- It must not change the connection it is asked about; that is
+  sqlite3's rule.
 
 ## Trace callbacks
 
@@ -994,7 +1043,8 @@ the extended number after it, as in
 `SQLITE_CONSTRAINT (2067): UNIQUE constraint failed: t.i`.
 
 A third arm: `update_hook`, `delete_update_hook`, `commit_hook`,
-`delete_commit_hook`, `rollback_hook` and `delete_rollback_hook` return
+`delete_commit_hook`, `rollback_hook`, `delete_rollback_hook`,
+`set_authorizer` and `delete_authorizer` return
 **nothing at all**, not shyly withheld: there is simply no result.
 `exec` and `close` are the same. Nothing to assign, nothing a bare call
 would display.
