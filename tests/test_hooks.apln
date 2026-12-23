@@ -8,7 +8,8 @@
 ⍝ sqlite3_commit_hook and sqlite3_rollback_hook each STORE a function pointer
 ⍝ and call it during arbitrarily many later statements, which is exactly the
 ⍝ shape ⎕NA's ∇ trampoline cannot take: it dies with the call that received
-⍝ it. So c/sqlite3apl.c registers three fixed dispatchers and each reads
+⍝ it. So c/sqlite3apl.c registers fixed functions of its own, the commit and
+⍝ rollback ones in front of a record it keeps per connection, and each reads
 ⍝ whichever relay is live — the relay that exec, step and busy_exec supply for
 ⍝ the duration of their own call.
 ⍝

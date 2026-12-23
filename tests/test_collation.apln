@@ -279,25 +279,488 @@
       T.Eq('Apple' 'banana' 'fig' 'pear')(4⊃got)
     ∇
 
-    ∇ Test_a_fault_in_a_statement_all_but_done_still_reaches_the_caller;db;got
-      ⍝ sqlite3 offers a comparison no way to fail, only a request to
-      ⍝ stop, and a one-row insert has nothing left to stop by the time it
-      ⍝ compares. Whether the row went in is sqlite3's affair and is not
-      ⍝ asserted. The caller is told, and the index is sound once rebuilt
-      ⍝ under a collation that answers.
+    ∇ r←Allow x
+      Asked+←1
+      r←0
+    ∇
+
+    ∇ r←Veto x
+      r←1
+    ∇
+
+    ∇ db←Unique temp
+      ⍝ One row under a collation that faults: the next insert has one
+      ⍝ comparison to make and nothing after it but to finish.
       db←sqlite3.open':memory:'
       {}sqlite3.create_collation db'c' 'Boom'
-      sqlite3.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
-      got←⊂Run db'INSERT INTO u VALUES (''one'')'
-      got,←⊂Run db'INSERT INTO u VALUES (''two'')'
+      sqlite3.exec db('CREATE ',temp,'TABLE u (w TEXT COLLATE c UNIQUE)')
+      sqlite3.exec db'CREATE TABLE plain (a)'
+      sqlite3.exec db'INSERT INTO u VALUES (''one'')'
+    ∇
+
+    ∇ r←Sound db
+      ⍝ The rows of u and what integrity_check says once the collation
+      ⍝ answers, with no REINDEX.
       {}sqlite3.create_collation db'c' 'Cmp'
-      got,←⊂Run db'REINDEX'
-      got,←⊂Ask db'PRAGMA integrity_check'
+      r←(Ask db'SELECT w FROM u ORDER BY rowid')(Ask db'PRAGMA integrity_check')
+    ∇
+
+    REFUSED←11 'Sqlite3 error: SQLITE_CONSTRAINT: constraint failed'
+
+    ∇ Test_a_statement_that_finished_past_a_fault_is_not_committed;db;got
+      ⍝ sqlite3 offers a comparison no way to fail, only a request to
+      ⍝ stop, and a one-row insert has nothing left to stop by the time
+      ⍝ it compares. Its commit is refused instead.
+      db←Unique''
+      got←⊂Run db'INSERT INTO u VALUES (''two'')'
+      got,←Sound db
       sqlite3.close db
-      T.Eq 0(0⊃got)
-      T.Eq(99 'boom')(1⊃got)
-      T.Eq 0(2⊃got)
-      T.Eq(,⊂'ok')(3⊃got)
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq(,⊂'one')(1⊃got)
+      T.Eq(,⊂'ok')(2⊃got)
+    ∇
+
+    ∇ Test_the_refusal_covers_a_temporary_table;db;got
+      db←Unique'TEMP '
+      got←⊂Run db'INSERT INTO u VALUES (''two'')'
+      got,←Sound db
+      sqlite3.close db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq(,⊂'one')(1⊃got)
+      T.Eq(,⊂'ok')(2⊃got)
+    ∇
+
+    ∇ Test_the_refusal_needs_no_relay;db;got;msg;rc
+      ⍝ Through the raw C call nobody can be asked, and the statement
+      ⍝ answers as one a commit hook refused.
+      db←Unique''
+      (rc msg)←sqlite3.sqlite3_exec db'INSERT INTO u VALUES (''two'')' 0 0 1
+      sqlite3.sqlite3_free msg
+      got←⊂rc
+      ⍝ The refusal is spent: the next commit is its own.
+      got,←Raw db'INSERT INTO plain VALUES (1)'
+      got,←Sound db
+      sqlite3.close db
+      T.Eq sqlite3.SQLITE_CONSTRAINT(0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq(,⊂'one')(2⊃got)
+    ∇
+
+    ∇ Test_a_stepped_statement_is_refused_when_it_is_finalized_or_reset;db;fin;got;sh
+      ⍝ INSERT RETURNING has written by the time its first step answers,
+      ⍝ and commits when it is finalized or reset.
+      got←⍬
+      :For fin :In 0 1
+          db←Unique''
+          sh←sqlite3.prepare_v2 db'INSERT INTO u VALUES (''two'') RETURNING w'
+          got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.step ⍵}sh
+          :If fin
+              got,←{0::⊂⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.finalize ⍵}sh
+          :Else
+              got,←{0::⊂⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.reset ⍵}sh
+              {}sqlite3.finalize sh
+          :EndIf
+          got,←⊂⊃Sound db
+          sqlite3.close db
+      :EndFor
+      T.Eq(2⍴⊂99 'boom')(got[0 3])
+      ⍝ Both answer the refusal as their result.
+      T.Eq(2⍴sqlite3.SQLITE_CONSTRAINT)(got[1 4])
+      T.Eq(2⍴⊂,⊂'one')(got[2 5])
+    ∇
+
+    ∇ Test_a_transaction_that_wrote_past_a_fault_cannot_be_committed;db;got
+      ⍝ The caller is told at the statement and holds the transaction.
+      ⍝ COMMIT is refused, which rolls back, whatever else was in it.
+      db←Unique''
+      got←⊂Run db'BEGIN'
+      got,←⊂Run db'INSERT INTO plain VALUES (1)'
+      got,←⊂Run db'INSERT INTO u VALUES (''two'')'
+      got,←⊂Ask db'SELECT count(*) FROM u'
+      got,←⊂Run db'INSERT INTO plain VALUES (2)'
+      got,←⊂Run db'COMMIT'
+      ⍝ No transaction is open: a second BEGIN would fail inside one.
+      got,←⊂Run db'BEGIN; ROLLBACK'
+      got,←⊂Ask db'SELECT count(*) FROM plain'
+      got,←Sound db
+      sqlite3.close db
+      T.Eq(0 0)(2↑got)
+      T.Eq(99 'boom')(2⊃got)
+      ⍝ The control: the row was there to be committed.
+      T.Eq(,2)(3⊃got)
+      T.Eq 0(4⊃got)
+      T.Eq REFUSED(5⊃got)
+      T.Eq 0(6⊃got)
+      T.Eq(,0)(7⊃got)
+      T.Eq(,⊂'one')(8⊃got)
+      T.Eq(,⊂'ok')(9⊃got)
+    ∇
+
+    ∇ Test_rolling_back_to_a_savepoint_does_not_lift_the_refusal;db;got
+      db←Unique''
+      sqlite3.exec db'BEGIN'
+      sqlite3.exec db'SAVEPOINT s'
+      got←⊂Run db'INSERT INTO u VALUES (''two'')'
+      sqlite3.exec db'ROLLBACK TO s'
+      got,←⊂Run db'COMMIT'
+      sqlite3.close db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq REFUSED(1⊃got)
+    ∇
+
+    ∇ Test_a_fault_while_a_write_transaction_is_open_dooms_it;db;got
+      ⍝ A sort that faults writes nothing, but what the transaction did
+      ⍝ with a made-up answer is not for the shim to judge.
+      db←Unique''
+      sqlite3.exec db'BEGIN'
+      sqlite3.exec db'INSERT INTO plain VALUES (1)'
+      got←⊂Ask db'SELECT w FROM u UNION ALL SELECT ''x'' ORDER BY 1 COLLATE c'
+      got,←⊂Run db'COMMIT'
+      got,←⊂Ask db'SELECT count(*) FROM plain'
+      sqlite3.close db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq REFUSED(1⊃got)
+      T.Eq(,0)(2⊃got)
+    ∇
+
+    ∇ Test_a_fault_with_no_write_transaction_open_dooms_nothing;db;got
+      db←Unique''
+      ⍝ Through the raw call, which is no binding entry point.
+      got←⊂Raw db'SELECT w FROM u UNION ALL SELECT ''x'' ORDER BY 1 COLLATE c'
+      got,←⊂Raw db'INSERT INTO plain VALUES (1)'
+      sqlite3.exec db'BEGIN'
+      got,←⊂Ask db'SELECT w FROM u UNION ALL SELECT ''x'' ORDER BY 1 COLLATE c'
+      got,←⊂Run db'INSERT INTO plain VALUES (2)'
+      got,←⊂Run db'COMMIT'
+      got,←⊂Ask db'SELECT count(*) FROM plain'
+      sqlite3.close db
+      T.Eq sqlite3.SQLITE_INTERRUPT(0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq(99 'boom')(2⊃got)
+      T.Eq(0 0)(got[3 4])
+      T.Eq(,2)(5⊃got)
+    ∇
+
+    ∇ Test_a_doomed_transaction_rolled_back_dooms_no_other;db;got;msg;rc
+      ⍝ Rolled back by the caller, and rolled back by the interrupt. The
+      ⍝ next transaction commits, with the commit made through the raw
+      ⍝ call as well.
+      db←Unique''
+      sqlite3.exec db'BEGIN'
+      got←⊂Run db'INSERT INTO u VALUES (''two'')'
+      sqlite3.exec db'ROLLBACK'
+      got,←⊂Run db'INSERT INTO plain VALUES (1)'
+      got,←⊂Run db'INSERT INTO u SELECT ''r'' || a FROM plain UNION ALL SELECT ''s'' UNION ALL SELECT ''t'' '
+      sqlite3.exec db'BEGIN'
+      sqlite3.exec db'INSERT INTO plain VALUES (2)'
+      (rc msg)←sqlite3.sqlite3_exec db'COMMIT' 0 0 1
+      sqlite3.sqlite3_free msg
+      got,←rc
+      got,←⊂Ask db'SELECT count(*) FROM plain'
+      got,←⊂⊃Sound db
+      sqlite3.close db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq(99 'boom')(2⊃got)
+      T.Eq 0(3⊃got)
+      T.Eq(,2)(4⊃got)
+      T.Eq(,⊂'one')(5⊃got)
+    ∇
+
+    ∇ r←Raw(db sql);msg;rc
+      ⍝ The result code of sql through the raw C call.
+      (rc msg)←sqlite3.sqlite3_exec db sql 0 0 1
+      sqlite3.sqlite3_free msg
+      r←rc
+    ∇
+
+    ∇ Test_a_rollback_by_any_route_takes_the_mark_with_it;db;got;how
+      ⍝ The doomed transaction is rolled back and the next one made and
+      ⍝ committed, each through the raw call or through exec. Whatever
+      ⍝ the route, the next transaction is its own.
+      got←⍬
+      :For how :In ⍳4
+          db←Unique''
+          sqlite3.exec db'BEGIN'
+          {}Run db'INSERT INTO u VALUES (''two'')'
+          :If how∊0 1
+              {}Raw db'ROLLBACK'
+          :Else
+              sqlite3.exec db'ROLLBACK'
+          :EndIf
+          :If how∊0 2
+              got,←Raw db'BEGIN IMMEDIATE'
+              got,←⊂Run db'INSERT INTO plain VALUES (9)'
+              got,←⊂Run db'COMMIT'
+          :Else
+              got,←Raw db'BEGIN'
+              got,←Raw db'INSERT INTO plain VALUES (9)'
+              got,←Raw db'COMMIT'
+          :EndIf
+          got,←Ask db'SELECT count(*) FROM plain'
+          sqlite3.close db
+      :EndFor
+      T.Eq(16⍴0 0 0 1)got
+    ∇
+
+    ∇ Test_a_mark_does_not_outlive_the_call_that_rolled_back;db;got;how;sh
+      ⍝ A statement with work left is interrupted and its transaction
+      ⍝ rolled back inside the call. What follows is made through calls
+      ⍝ the raw call, and commits.
+      got←⍬
+      :For how :In ⍳4
+          db←Unique''
+          :Select how
+          :Case 0
+              {}Run db'INSERT INTO u VALUES (''r''), (''s''), (''t'')'
+          :Case 1
+              {}{0::0 ⋄ {0}sqlite3.busy_exec ⍵}db'INSERT INTO u VALUES (''r''), (''s''), (''t'')'
+          :Case 2
+              sh←sqlite3.prepare_v2 db'INSERT INTO u VALUES (''r''), (''s''), (''t'')'
+              {}{0::0 ⋄ sqlite3.step ⍵}sh
+              {}{0::0 ⋄ sqlite3.finalize ⍵}sh
+          :Case 3
+              sh←sqlite3.prepare_v2 db'INSERT INTO u VALUES (''r''), (''s''), (''t'')'
+              {}{0::0 ⋄ sqlite3.step ⍵}sh
+              {}{0::0 ⋄ sqlite3.reset ⍵}sh
+          :EndSelect
+          got,←Raw db'INSERT INTO plain VALUES (9)'
+          :If how=3
+              {}sqlite3.finalize sh
+          :EndIf
+          got,←⊂⊃Sound db
+          sqlite3.close db
+      :EndFor
+      T.Eq(8⍴0(,⊂'one'))got
+    ∇
+
+    ∇ Test_a_blob_write_after_a_fault_that_rolled_back_is_kept;b;db;got;how
+      ⍝ blob_close commits, with no statement run between the fault and
+      ⍝ it.
+      got←⍬
+      :For how :In 0 1
+          db←Unique''
+          sqlite3.exec db'CREATE TABLE bl (b BLOB)'
+          sqlite3.exec db'INSERT INTO bl VALUES (zeroblob(4))'
+          :If how
+              sqlite3.exec db'BEGIN'
+              {}Run db'INSERT INTO u VALUES (''two'')'
+              sqlite3.exec db'ROLLBACK'
+          :Else
+              {}Run db'INSERT INTO u VALUES (''r''), (''s''), (''t'')'
+          :EndIf
+          b←sqlite3.blob_open db'main' 'bl' 'b' 1 1
+          {}sqlite3.blob_write b(1 2 3 4)0
+          got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.blob_close ⍵}b
+          got,←Ask db'SELECT hex(b) FROM bl'
+          sqlite3.close db
+      :EndFor
+      T.Eq(4⍴0 '01020304')got
+    ∇
+
+    ∇ Test_the_refusal_covers_a_transaction_on_a_temporary_table_only;db;got
+      db←Unique'TEMP '
+      sqlite3.exec db'BEGIN'
+      got←⊂Run db'INSERT INTO u VALUES (''two'')'
+      got,←⊂Run db'COMMIT'
+      got,←⊂⊃Sound db
+      sqlite3.close db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq REFUSED(1⊃got)
+      T.Eq(,⊂'one')(2⊃got)
+    ∇
+
+    ∇ Test_the_refusal_holds_after_the_library_is_initialised_again;a;db;got;ns
+      ⍝ The collation is stale and cannot be asked, by either route.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      db←a.open':memory:'
+      {}a.create_collation db'c' 'Cmp'
+      a.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+      a.exec db'INSERT INTO u VALUES (''one'')'
+      a.init T.Lib T.Shim
+      got←⊂RunIn a db'INSERT INTO u VALUES (''two'')'
+      got,←⊃a.sqlite3_exec db'INSERT INTO u VALUES (''three'')' 0 0 0
+      {}a.create_collation db'c' 'Cmp'
+      got,←⊂{sh←a.prepare_v2 ⍵ ⋄ r←,a.table sh ⋄ r⊣a.finalize sh}db'SELECT w FROM u'
+      a.close db
+      T.Eq STALE(0⊃got)
+      T.Eq sqlite3.SQLITE_CONSTRAINT(1⊃got)
+      T.Eq(,⊂'one')(2⊃got)
+    ∇
+
+    ∇ Test_a_commit_hook_and_the_refusal_live_together;db;got;order
+      ⍝ Whichever is registered first. The hook is asked about a sound
+      ⍝ commit and not about a refused one, and deleting it leaves the
+      ⍝ refusal standing.
+      got←⍬
+      :For order :In 0 1
+          db←sqlite3.open':memory:'
+          Asked←0
+          :If order
+              sqlite3.commit_hook db'Allow'
+          :EndIf
+          {}sqlite3.create_collation db'c' 'Boom'
+          :If ~order
+              sqlite3.commit_hook db'Allow'
+          :EndIf
+          sqlite3.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+          sqlite3.exec db'INSERT INTO u VALUES (''one'')'
+          Asked←0
+          sqlite3.exec db'CREATE TABLE plain (a)'
+          got,←Asked
+          got,←⊂Run db'INSERT INTO u VALUES (''two'')'
+          got,←Asked
+          sqlite3.delete_commit_hook db
+          got,←⊂Run db'INSERT INTO u VALUES (''three'')'
+          got,←Asked
+          got,←⊂⊃Sound db
+          sqlite3.close db
+      :EndFor
+      T.Eq(1(99 'boom')1(99 'boom')1(,⊂'one'))(got[⍳6])
+      T.Eq(1(99 'boom')1(99 'boom')1(,⊂'one'))(got[6+⍳6])
+    ∇
+
+    ∇ Test_a_commit_hook_still_decides_beside_a_collation;db;got
+      db←Fixture
+      sqlite3.commit_hook db'Veto'
+      {}sqlite3.create_collation db'c' 'Cmp'
+      got←⊂Run db'INSERT INTO t VALUES (''kiwi'')'
+      sqlite3.delete_commit_hook db
+      got,←⊂Run db'INSERT INTO t VALUES (''kiwi'')'
+      got,←⊂Ask db'SELECT count(*) FROM t'
+      sqlite3.close db
+      T.Eq REFUSED(0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq(,5)(2⊃got)
+    ∇
+
+    ∇ Test_a_deleted_commit_hook_is_not_asked_through_a_reused_slot;a;b;got
+      ⍝ The registry slot a deleted hook leaves is the next one handed
+      ⍝ out, here to another connection.
+      a←Fixture ⋄ b←Fixture
+      sqlite3.commit_hook a'Allow'
+      sqlite3.delete_commit_hook a
+      sqlite3.commit_hook b'Allow'
+      Asked←0
+      sqlite3.exec a'INSERT INTO t VALUES (''kiwi'')'
+      got←Asked
+      sqlite3.exec b'INSERT INTO t VALUES (''kiwi'')'
+      got,←Asked
+      sqlite3.close a
+      sqlite3.close b
+      T.Eq(0 1)got
+    ∇
+
+    ∇ r←Told x
+      Rolled+←1
+      r←0
+    ∇
+
+    ∇ Test_a_rollback_hook_and_the_refusal_live_together;db;got;order
+      ⍝ Whichever is registered first. The hook is told of the rollback
+      ⍝ a refusal causes, deleting it leaves the refusal and its
+      ⍝ forgetting in place, and a hook set later is told again.
+      got←⍬
+      :For order :In 0 1
+          db←sqlite3.open':memory:'
+          Rolled←0
+          :If order
+              sqlite3.rollback_hook db'Told'
+          :EndIf
+          {}sqlite3.create_collation db'c' 'Boom'
+          :If ~order
+              sqlite3.rollback_hook db'Told'
+          :EndIf
+          sqlite3.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+          sqlite3.exec db'CREATE TABLE plain (a)'
+          sqlite3.exec db'INSERT INTO u VALUES (''one'')'
+          got,←⊂Run db'INSERT INTO u VALUES (''two'')'
+          got,←Rolled
+          sqlite3.delete_rollback_hook db
+          got,←⊂Run db'INSERT INTO u VALUES (''three'')'
+          got,←Rolled
+          got,←⊂Run db'INSERT INTO plain VALUES (1)'
+          sqlite3.rollback_hook db'Told'
+          sqlite3.exec db'BEGIN; INSERT INTO plain VALUES (2); ROLLBACK'
+          got,←Rolled
+          got,←⊂⊃Sound db
+          sqlite3.close db
+      :EndFor
+      T.Eq((99 'boom')1(99 'boom')1 0 2(,⊂'one'))(got[⍳7])
+      T.Eq((99 'boom')1(99 'boom')1 0 2(,⊂'one'))(got[7+⍳7])
+    ∇
+
+    ∇ Test_a_deleted_rollback_hook_is_not_told_through_a_reused_slot;a;b;got
+      a←Fixture ⋄ b←Fixture
+      sqlite3.rollback_hook a'Told'
+      sqlite3.delete_rollback_hook a
+      sqlite3.rollback_hook b'Told'
+      Rolled←0
+      sqlite3.exec a'BEGIN; INSERT INTO t VALUES (''kiwi''); ROLLBACK'
+      got←Rolled
+      sqlite3.exec b'BEGIN; INSERT INTO t VALUES (''kiwi''); ROLLBACK'
+      got,←Rolled
+      sqlite3.close a
+      sqlite3.close b
+      T.Eq(0 1)got
+    ∇
+
+    ∇ Test_initialised_again_without_the_shim_a_stale_collation_dooms_no_later_write;a;db;got;ns
+      ⍝ exec is then the raw call. The statement the stale collation
+      ⍝ interrupts is rolled back, and the write after it is its own.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      db←a.open':memory:'
+      {}a.create_collation db'c' 'Cmp'
+      a.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+      a.exec db'CREATE TABLE plain (a)'
+      a.exec db'INSERT INTO u VALUES (''one'')'
+      a.init T.Lib
+      got←⊂RunIn a db'INSERT INTO u VALUES (''r''), (''s''), (''t'')'
+      got,←⊂RunIn a db'INSERT INTO plain VALUES (1)'
+      got,←⊂RunIn a db'INSERT INTO u VALUES (''two'')'
+      got,←⊂RunIn a db'INSERT INTO plain VALUES (2)'
+      got,←⊂{sh←a.prepare_v2 ⍵ ⋄ r←,a.table sh ⋄ r⊣a.finalize sh}db'SELECT count(*) FROM plain'
+      a.close db
+      a.init T.Lib T.Shim
+      T.Eq(11 'Sqlite3 error: SQLITE_INTERRUPT: interrupted')(0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq REFUSED(2⊃got)
+      T.Eq 0(3⊃got)
+      T.Eq(,2)(4⊃got)
+    ∇
+
+    ∇ Test_exec_stops_at_a_statement_whose_commit_was_refused;db;got
+      ⍝ In autocommit. Inside a transaction it goes on: see the test of
+      ⍝ a later statement in the same exec.
+      db←Unique''
+      got←⊂Run db'INSERT INTO u VALUES (''two''); INSERT INTO plain VALUES (1)'
+      got,←Ask db'SELECT count(*) FROM plain'
+      sqlite3.close db
+      T.Eq(99 'boom')(0⊃got)
+      T.Eq 0(1⊃got)
+    ∇
+
+    ∇ Test_close_frees_what_the_shim_keeps_for_a_connection;after;before;db;i;keep
+      ⍝ A commit hook alone makes the record. A connection is kept open
+      ⍝ throughout, so that there is memory in use to count.
+      keep←sqlite3.open':memory:'
+      db←sqlite3.open':memory:'
+      sqlite3.commit_hook db'Allow'
+      sqlite3.close db
+      before←Used
+      :For i :In ⍳50
+          db←sqlite3.open':memory:'
+          sqlite3.commit_hook db'Allow'
+          sqlite3.close db
+      :EndFor
+      after←Used
+      sqlite3.close keep
+      T.Ok 'memory is in use'(before>0)
+      T.Eq before after
     ∇
 
     ∇ Test_an_answer_that_is_not_a_number_stops_the_statement;db;got
@@ -417,8 +880,9 @@
 
     ∇ Test_a_later_statement_in_the_same_exec_is_not_given_a_false_answer;db;got
       ⍝ The one-row insert compares, faults, and is finished before
-      ⍝ sqlite3 can be stopped, so exec goes on to the next statement.
-      ⍝ An APL aggregate there answers what it computed, not NULL.
+      ⍝ sqlite3 can be stopped. Inside a transaction nothing refuses it
+      ⍝ yet, so exec goes on to the next statement. An APL aggregate
+      ⍝ there answers what it computed, not NULL.
       db←sqlite3.open':memory:'
       {}sqlite3.create_collation db'c' 'Boom'
       {}sqlite3.create_aggregate db'mysum' 1 'Sum' 'Id'
@@ -427,12 +891,13 @@
       sqlite3.exec db'CREATE TABLE r (s)'
       sqlite3.exec db'INSERT INTO o VALUES (1), (2), (3)'
       sqlite3.exec db'INSERT INTO u VALUES (''one'')'
+      sqlite3.exec db'BEGIN'
       got←⊂Run db'INSERT INTO u VALUES (''two''); INSERT INTO r SELECT mysum(a) FROM o'
       got,←⊂Ask db'SELECT s FROM r'
+      sqlite3.exec db'ROLLBACK'
       sqlite3.close db
       T.Eq(99 'boom')(0⊃got)
-      ⍝ Either the second statement did not run or it wrote the sum.
-      T.Ok 'no false answer was written'((⊂1⊃got)∊⍬(,6))
+      T.Eq(,6)(1⊃got)
     ∇
 
     ∇ Test_an_answer_may_be_any_real_number;db;got
@@ -460,12 +925,14 @@
 
     ∇ Test_a_comparison_nobody_can_make_is_answered_in_byte_order;db;got;msg;rc;sql
       ⍝ Seen where sqlite3 cannot be stopped in time: one-row inserts
-      ⍝ into a UNIQUE column through the raw C call, which has no relay.
-      ⍝ Byte order tells b from bb and from a, so all three go in, and
-      ⍝ the index they built is the one a byte-order collation expects.
+      ⍝ into a UNIQUE column through the raw C call, which has no relay,
+      ⍝ inside a transaction, where they stand until it ends. Byte order
+      ⍝ tells b from bb and from a, so all three go in, and the index
+      ⍝ they built is the one a byte-order collation expects.
       db←sqlite3.open':memory:'
       {}sqlite3.create_collation db'c' 'Logged'
       sqlite3.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+      sqlite3.exec db'BEGIN'
       Log←⍬
       got←⍬
       :For sql :In 'INSERT INTO u VALUES (''b'')' 'INSERT INTO u VALUES (''bb'')' 'INSERT INTO u VALUES (''a'')'
@@ -476,6 +943,7 @@
       got,←≢Log
       got,←⊂Ask db'PRAGMA integrity_check'
       got,←⊂Ask db'SELECT w FROM u ORDER BY w'
+      sqlite3.exec db'ROLLBACK'
       sqlite3.close db
       T.Eq(0 0 0 0)(4↑got)
       T.Eq(,⊂'ok')(4⊃got)

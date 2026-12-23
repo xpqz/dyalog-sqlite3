@@ -271,8 +271,8 @@
       r←'sqlite3apl_exec' 'sqlite3apl_step' 'sqlite3apl_busy_exec'
       r,←'sqlite3apl_reset' 'sqlite3apl_finalize'
       r,←'sqlite3apl_udf_addr' 'sqlite3apl_xstep_addr' 'sqlite3apl_xfinal_addr'
-      r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
-      r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
+      r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_hook'
+      r,←'sqlite3apl_rollback_hook' 'sqlite3apl_version_addr'
       r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
       r,←'sqlite3apl_generation' 'sqlite3apl_db_config'
       r,←'sqlite3apl_auth_addr' 'sqlite3apl_prepare_v2'
@@ -535,14 +535,6 @@
       ⍝ through the shim, which owns the context.
       ⎕NA'I4 ',lib,'|sqlite3_create_collation_v2 P <0UTF8[] I4 P P P'
 
-      ⍝ void *sqlite3_commit_hook(sqlite3*, int(*)(void*), void*);
-      ⍝ https://www.sqlite.org/c3ref/commit_hook.html
-      ⎕NA'P ',lib,'|sqlite3_commit_hook P P P'
-
-      ⍝ void *sqlite3_rollback_hook(sqlite3*, void(*)(void *), void*);
-      ⍝ https://www.sqlite.org/c3ref/commit_hook.html
-      ⎕NA'P ',lib,'|sqlite3_rollback_hook P P P'
-
       ⍝ int sqlite3_extended_result_codes(sqlite3*, int onoff)
       ⍝ https://www.sqlite.org/c3ref/extended_result_codes.html
       ⎕NA'I4 ',lib,'|sqlite3_extended_result_codes P I4'
@@ -798,6 +790,13 @@
           :Return
       :EndIf
 
+      ⍝ The shim keeps a record per connection as client data, which
+      ⍝ arrived in 3.44.0. Refused before the first shim binding: against
+      ⍝ an older library the shim does not load.
+      :If 3044000>sqlite3_libversion_number
+          'the shim needs sqlite3 3.44.0 or later'⎕SIGNAL 11
+      :EndIf
+
       ⍝ int sqlite3apl_busy_exec(sqlite3 *db, const char *sql,
       ⍝                          void *bcb, void *ucb, int *calls)
       ⍝ c/sqlite3apl.c — see busy_exec. cb is Dyalog's ∇ trampoline, which
@@ -849,13 +848,19 @@
       ⎕NA'P ',shim,'|sqlite3apl_busy_addr'
 
       ⍝ uintptr_t sqlite3apl_update_addr(void)
-      ⍝ uintptr_t sqlite3apl_commit_addr(void)
-      ⍝ uintptr_t sqlite3apl_rollback_addr(void)
-      ⍝ The shim's three fixed change hooks, handed straight to
-      ⍝ sqlite3_update_hook, sqlite3_commit_hook and sqlite3_rollback_hook.
+      ⍝ The shim's fixed update hook, handed straight to
+      ⍝ sqlite3_update_hook.
       ⎕NA'P ',shim,'|sqlite3apl_update_addr'
-      ⎕NA'P ',shim,'|sqlite3apl_commit_addr'
-      ⎕NA'P ',shim,'|sqlite3apl_rollback_addr'
+
+      ⍝ int sqlite3apl_commit_hook(sqlite3 *db, uintptr_t tag, int on)
+      ⍝ int sqlite3apl_rollback_hook(sqlite3 *db, uintptr_t tag, int on)
+      ⍝ The commit hook and the rollback hook are the shim's own on
+      ⍝ every connection that has a collation or either hook from here.
+      ⍝ The first refuses a transaction in which a comparison could not
+      ⍝ be made and the second forgets that when the transaction is
+      ⍝ rolled back; each then asks the hook these record.
+      ⎕NA'I4 ',shim,'|sqlite3apl_commit_hook P P I4'
+      ⎕NA'I4 ',shim,'|sqlite3apl_rollback_hook P P I4'
 
       ⍝ uintptr_t sqlite3apl_progress_addr(void)
       ⍝ The shim's progress dispatcher, handed to sqlite3_progress_handler.
@@ -2259,9 +2264,10 @@
       :Case UDF_UPDATE
           r←sqlite3apl_update_addr
       :Case UDF_COMMIT
-          r←sqlite3apl_commit_addr
+          ⍝ Registered by the shim itself: hook_api reads this as on.
+          r←1
       :Case UDF_ROLLBACK
-          r←sqlite3apl_rollback_addr
+          r←1
       :Case UDF_PROGRESS
           r←sqlite3apl_progress_addr
       :Case UDF_TRACE
@@ -2272,10 +2278,12 @@
     ∇
 
     ∇ r←kind hook_api(db cb parg n)
-      ⍝ The C call for this kind. Its result is the PREVIOUS pArg — this
-      ⍝ binding's own slot index, meaningless to a caller — and every call site
-      ⍝ discards it. sqlite3_progress_handler returns void, so that case
-      ⍝ answers 0 to keep one result shape across the kinds.
+      ⍝ The C call for this kind. Every call site discards the result:
+      ⍝ for update and trace it is the PREVIOUS pArg, this binding's own
+      ⍝ slot index, meaningless to a caller; for commit, rollback and the
+      ⍝ authorizer it is a result code already checked here.
+      ⍝ sqlite3_progress_handler returns void, so that case answers 0 to
+      ⍝ keep one result shape across the kinds.
       ⍝
       ⍝ n is the registration-time scalar this kind's C call takes BEFORE the
       ⍝ callback: the progress handler's instruction count, the trace
@@ -2287,9 +2295,11 @@
       :Case UDF_UPDATE
           r←sqlite3_update_hook db cb parg
       :Case UDF_COMMIT
-          r←sqlite3_commit_hook db cb parg
+          r←sqlite3apl_commit_hook db parg(cb≠0)
+          db errdb r
       :Case UDF_ROLLBACK
-          r←sqlite3_rollback_hook db cb parg
+          r←sqlite3apl_rollback_hook db parg(cb≠0)
+          db errdb r
       :Case UDF_PROGRESS
           sqlite3_progress_handler db n cb parg
           r←0

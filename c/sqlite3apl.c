@@ -17,18 +17,21 @@
  * which every SQL-executing entry point here sets from its own ∇ argument for
  * the duration of its call.
  *
- * One allocation, a collation's context, which sqlite3 frees: see
- * sqlite3apl_create_collation. Nothing else is allocated: the busy relay
+ * Two allocations, both freed by sqlite3: a collation's context (see
+ * sqlite3apl_create_collation) and a connection's record (see conn_get).
+ * Nothing else is allocated: the busy relay
  * context is a stack local, an update hook's payload pack is another, and
  * udf_cb is a saved-and-restored static. Every
  * handler sqlite3 is given here points at a fixed function in this file, never
  * into a frame — busy_relay's is unregistered before sqlite3apl_busy_exec
  * returns because its context is a dead stack frame after that, while the
- * dispatchers the APL side registers (busy_dispatch, update_dispatch,
- * commit_dispatch, rollback_dispatch) are deliberately LEFT registered, which
- * is safe precisely because none of those carries a context of its own: each reads
- * udf_cb instead, and the one payload that does live in a frame is read by APL
- * while that frame is still alive.
+ * dispatchers the APL side registers (busy_dispatch, update_dispatch, and
+ * commit_guard and rollback_guard in front of commit_dispatch and
+ * rollback_dispatch) are deliberately LEFT registered, which is safe because
+ * none of them points into a frame: each reads udf_cb, the two guards also
+ * read the connection's record, which lives as long as the connection, and
+ * the one payload that does live in a frame is read by APL while that frame
+ * is still alive.
  */
 
 #include <dlfcn.h>
@@ -370,12 +373,110 @@ uintptr_t sqlite3apl_update_addr(void) {
     return (uintptr_t)update_dispatch;
 }
 
-uintptr_t sqlite3apl_commit_addr(void) {
-    return (uintptr_t)commit_dispatch;
+/* What the shim keeps for a connection: whether a write transaction on it
+ * must not be committed, and the commit and rollback hooks the APL side
+ * registered. Kept as
+ * the connection's client data, so sqlite3 frees it when the connection
+ * closes and a new connection at the same address starts without one. */
+struct conn {
+    int doomed;
+    int hooked;
+    uintptr_t tag;
+    int rb_hooked;
+    uintptr_t rb_tag;
+};
+
+static struct conn *conn_get(sqlite3 *db, int create) {
+    struct conn *c = sqlite3_get_clientdata(db, "sqlite3apl");
+
+    if (!c && create) {
+        c = sqlite3_malloc((int)sizeof *c);
+        if (c) {
+            memset(c, 0, sizeof *c);
+            /* On failure sqlite3 has already called the destructor. */
+            if (sqlite3_set_clientdata(db, "sqlite3apl", c, sqlite3_free) !=
+                SQLITE_OK) {
+                c = 0;
+            }
+        }
+    }
+    return c;
 }
 
-uintptr_t sqlite3apl_rollback_addr(void) {
-    return (uintptr_t)rollback_dispatch;
+/* The commit hook of every connection that has a record. A transaction in
+ * which a comparison could not be made is refused, which sqlite3 turns into a
+ * rollback; otherwise the APL side's hook, if there is one, decides. */
+static int commit_guard(void *p) {
+    struct conn *c = conn_get((sqlite3 *)p, 0);
+
+    if (!c) {
+        return 0;
+    }
+    if (c->doomed) {
+        return 1;
+    }
+    return c->hooked ? commit_dispatch((void *)c->tag) : 0;
+}
+
+/* The rollback hook of every connection that has a record. sqlite3 calls it
+ * for every way a transaction is rolled back: by statement, by an interrupt,
+ * by an error in autocommit, and by commit_guard refusing. The mark is set
+ * only while a write transaction is open and such a transaction ends by a
+ * commit, which commit_guard refuses, or by a rollback, which comes here, so
+ * the mark never reaches another transaction. */
+static void rollback_guard(void *p) {
+    struct conn *c = conn_get((sqlite3 *)p, 0);
+
+    if (!c) {
+        return;
+    }
+    c->doomed = 0;
+    if (c->rb_hooked) {
+        rollback_dispatch((void *)c->rb_tag);
+    }
+}
+
+/* The record, made if need be, with both guards registered. */
+static struct conn *conn_guard(sqlite3 *db) {
+    struct conn *c = conn_get(db, 1);
+
+    if (c) {
+        sqlite3_commit_hook(db, commit_guard, db);
+        sqlite3_rollback_hook(db, rollback_guard, db);
+    }
+    return c;
+}
+
+/* Set or remove the APL side's commit hook and rollback hook. The guards
+ * stay registered either way. */
+int sqlite3apl_commit_hook(sqlite3 *db, uintptr_t tag, int on) {
+    struct conn *c;
+
+    if (!db) {
+        return SQLITE_MISUSE;
+    }
+    c = conn_guard(db);
+    if (!c) {
+        return SQLITE_NOMEM;
+    }
+    c->hooked = on;
+    c->tag = tag;
+    return SQLITE_OK;
+}
+
+int sqlite3apl_rollback_hook(sqlite3 *db, uintptr_t tag, int on) {
+    struct conn *c;
+
+    if (!db) {
+        return SQLITE_MISUSE;
+    }
+    c = conn_guard(db);
+    if (!c) {
+        return SQLITE_NOMEM;
+    }
+    c->rb_hooked = on;
+    c->rb_tag = tag;
+    return SQLITE_OK;
 }
 
 struct busy_relay_ctx {
@@ -502,14 +603,17 @@ struct coll_ctx {
  * faults, when its answer is not a number, and when the registration is from
  * before the last init; with no relay it is never asked. The relay is the
  * ordinary one, or the compile relay: with statistics from ANALYZE the
- * planner compares against sampled index keys while a statement is compiled. On all of those
- * sqlite3 is asked to interrupt the statement. That is a request and the
- * only one there is: a comparison has no way to fail, and a statement with
- * nothing left to do but finish finishes. So the value returned is the byte
- * order, which is at least an order. */
+ * planner compares against sampled index keys while a statement is compiled.
+ * On all of those sqlite3 is asked to interrupt the statement. That is a
+ * request: a comparison has no way to fail, and a statement with nothing left
+ * to do but finish finishes. So the value returned is the byte order, which
+ * is at least an order, and a write transaction open at that moment is marked
+ * so that commit_guard refuses it: what was written under a made-up answer
+ * does not become durable. */
 static int coll_dispatch(void *p, int n1, const void *s1, int n2,
                          const void *s2) {
     struct coll_ctx *c = p;
+    struct conn *conn;
     apl_udf_cb ucb = udf_cb;
     apl_udf_cb pcb = prep_cb;
     apl_udf_cb cb = ucb ? ucb : pcb;
@@ -535,6 +639,12 @@ static int coll_dispatch(void *p, int n1, const void *s1, int n2,
         prep_cb = pcb;
     }
     if (decision < -1 || decision > 1) {
+        /* Looked up, not kept in the context: sqlite3 frees a connection's
+         * client data before its collations. */
+        conn = conn_get(c->db, 0);
+        if (conn && sqlite3_txn_state(c->db, 0) == SQLITE_TXN_WRITE) {
+            conn->doomed = 1;
+        }
         sqlite3_interrupt(c->db);
         return bytes;
     }
@@ -544,13 +654,18 @@ static int coll_dispatch(void *p, int n1, const void *s1, int n2,
 /* Registers coll_dispatch under name. Allocates the context with
  * sqlite3_malloc; sqlite3 frees it with sqlite3_free when the collation is
  * replaced or deleted or its connection closes. When the registration
- * itself fails sqlite3 does not call the destructor, so it is freed here. */
+ * itself fails sqlite3 does not call the destructor, so it is freed here.
+ * The connection's record is made first and the guards registered, without
+ * disturbing an APL commit or rollback hook already recorded there. */
 int sqlite3apl_create_collation(sqlite3 *db, const char *name, uintptr_t tag) {
     struct coll_ctx *c;
     int rc;
 
     if (!db) {
         return SQLITE_MISUSE;
+    }
+    if (!conn_guard(db)) {
+        return SQLITE_NOMEM;
     }
     c = sqlite3_malloc((int)sizeof *c);
     if (!c) {

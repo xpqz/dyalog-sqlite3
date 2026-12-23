@@ -3,7 +3,8 @@
 This repository contains a Dyalog namespace providing bindings to the [sqlite3](https://www.sqlite.org/) embedded database. 
 
 To use it, you need a sqlite3 library, version 3.34.0 or later: `init`
-binds `sqlite3_txn_state`, which older libraries lack. On macOS the bare
+binds `sqlite3_txn_state`, which older libraries lack. With the C shim
+the library must be 3.44.0 or later, and `init` refuses an older one. On macOS the bare
 name works, because the system ships libsqlite3 in the dyld shared cache:
 
 ```apl
@@ -34,7 +35,9 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
    authorizers) and for
    `db_config`
    and `enable_load_extension`, whose C function takes a variable
-   argument list. Every other part of the binding works without it. The shim links against the libsqlite3
+   argument list. Every other part of the binding works without it. The
+   shim needs sqlite3 3.44.0 or later, for `sqlite3_set_clientdata`.
+   The shim links against the libsqlite3
    named in `SQLITE3_LIB`, defaulting to the Homebrew copy, and that must
    be the same library you pass to `init`, because two instances of
    libsqlite3 in one process would hand a database object made by one to
@@ -473,6 +476,12 @@ What to know:
   `exec`/`step`/`busy_exec`.
 - **All three coexist**, on one connection or several, independently.
   Registering one does not disturb the other two.
+- **The commit and rollback hook slots are the shim's.** On a
+  connection with a `commit_hook`, a `rollback_hook` or a collation,
+  the functions sqlite3 holds are the shim's own, which ask the APL
+  hooks. `delete_commit_hook` and `delete_rollback_hook` remove the APL
+  hook and leave the shim's in place. The raw `sqlite3_commit_hook` and
+  `sqlite3_rollback_hook` are not bound.
 - **A registered busy handler and all three hooks coexist.** A
   contended statement's retries go through the busy handler as usual.
   Once it succeeds, the update and commit hooks fire for that statement
@@ -558,9 +567,28 @@ definition and in an index.
   - every statement running on the connection stops with
     `SQLITE_INTERRUPT`, and a write stopped inside an explicit
     transaction rolls the whole transaction back;
-  - a statement that was all but finished can complete all the same,
-    and `exec` then goes on to the statements after it. If such a
-    statement wrote to an index under the collation, `REINDEX`;
+  - a statement that was all but finished can complete all the same.
+    Inside an explicit transaction `exec` then goes on to the statements
+    after it;
+  - a write transaction open when a comparison could not be made is
+    never committed. In autocommit the statement's own commit is
+    refused, so nothing it wrote remains. In an explicit transaction
+    the caller is told at the statement, and `COMMIT` is then refused
+    with `SQLITE_CONSTRAINT` and rolls the transaction back, even after
+    `ROLLBACK TO` a savepoint that undid the statement. A refused
+    `RELEASE` of an outermost savepoint undoes what was written and
+    leaves the savepoint open, as sqlite3 does for any commit hook that
+    refuses. This is done
+    through the connection's commit hook, which `commit_hook` shares; a
+    commit or rollback hook set on the connection by other code
+    displaces it;
+  - a transaction that is rolled back, by any route, is forgotten: the
+    next transaction on the connection is judged on its own. This is
+    done through the connection's rollback hook, which `rollback_hook`
+    shares in the same way;
+  - a `blob_close` that would commit is refused like any other commit,
+    so a comparison that fails while a blob is open for writing outside
+    a transaction loses the blob write;
   - an APL aggregate in a statement stopped this way still has its
     final function called, with what it had accumulated;
   - after a fault under `step`, finalize or reset that statement
@@ -570,8 +598,9 @@ definition and in an index.
   call, where nothing reports it but `SQLITE_INTERRUPT`, and after the
   library is initialised again with the shim, where the caller is told
   the registration is stale until it is made again. Initialised again
-  without the shim, there is `SQLITE_INTERRUPT` and no more, and the
-  collation can be neither replaced nor deleted.
+  without the shim, the caller gets `SQLITE_INTERRUPT`, or
+  `SQLITE_CONSTRAINT` from a statement that finished and was refused its
+  commit, and the collation can be neither replaced nor deleted.
 
 ## Authorizers
 
