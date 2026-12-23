@@ -30,7 +30,8 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
    that outlives the call that received it, which is what sqlite3 stores
    for a callback, so a small shim under `c/` holds it. It is needed for
    the callback features (user-defined and aggregate SQL functions,
-   registered busy handlers, the change hooks and authorizers) and for
+   registered busy handlers, the change hooks, collations and
+   authorizers) and for
    `db_config`
    and `enable_load_extension`, whose C function takes a variable
    argument list. Every other part of the binding works without it. The shim links against the libsqlite3
@@ -56,7 +57,8 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
    Given the library alone, `create_function`, `create_aggregate`,
    `delete_function`, `busy_handler`, `delete_busy_handler`, the three
    `*_hook` calls, their three `delete_*_hook` counterparts,
-   `busy_exec`, `set_authorizer`, `delete_authorizer`, `db_config` and
+   `busy_exec`, `create_collation`, `delete_collation`,
+   `set_authorizer`, `delete_authorizer`, `db_config` and
    `enable_load_extension` each signal a
    caller fault naming the shim.
    `sqlite3.has_shim` is 1 when a shim is loaded.
@@ -515,6 +517,61 @@ error inside it aborts the statement and reaches the caller with its own
 fault. Reached any other way it finds no live relay and answers "continue",
 so a statement is never cancelled on behalf of a handler that could not be
 called.
+
+## Collations
+
+`create_collation` registers an APL function as a collating sequence,
+for `COLLATE name` in SQL: in `ORDER BY`, in comparisons, in a column
+definition and in an index.
+
+```apl
+      db ← sqlite3.open ':memory:'
+      NoCase ← {a b←⎕C¨⍵ ⋄ (⊃⍋a b)-⊃⍒a b}
+      sqlite3.create_collation db 'apl_nocase' 'NoCase'
+      sqlite3.exec db 'CREATE TABLE t (w TEXT COLLATE apl_nocase UNIQUE)'
+```
+
+- `create_collation (db name fn)`: `fn` is an APL expression on the same
+  terms as every other callback here. It is called monadically with the
+  two texts, each a character vector, and answers a negative number,
+  zero or a positive one as the first sorts before, with or after the
+  second. A collation of that name on the connection is replaced; names
+  match without regard to ASCII case.
+- `delete_collation (db name)` removes it. Both need the shim. While a
+  statement is running on the connection sqlite3 refuses, with
+  `SQLITE_BUSY`, to replace or delete a collation that exists.
+- The built-in names are sqlite3's to rule on: deleting `NOCASE` or
+  `RTRIM` removes it for the connection, and a collation registered as
+  `BINARY` is never used.
+- Text that is not valid UTF-8 arrives with one character per byte.
+- The answers must be consistent with each other: sqlite3 requires it
+  and nothing checks it. An index built under a collation is only valid
+  under the same order, so register the collation before using a
+  database that names it, and `REINDEX` after changing what it answers.
+- It is asked under `exec`, `step` and `busy_exec`, and under
+  `prepare_v2` when sqlite3 plans a statement against the statistics
+  `ANALYZE` gathers.
+- A fault inside it, or an answer that is not one number, reaches the
+  caller with its own `⎕EN`. sqlite3 gives a comparison no way to fail,
+  so that comparison is answered in byte order and sqlite3 is asked to
+  interrupt. The interrupt is the connection's, not the statement's:
+  - every statement running on the connection stops with
+    `SQLITE_INTERRUPT`, and a write stopped inside an explicit
+    transaction rolls the whole transaction back;
+  - a statement that was all but finished can complete all the same,
+    and `exec` then goes on to the statements after it. If such a
+    statement wrote to an index under the collation, `REINDEX`;
+  - an APL aggregate in a statement stopped this way still has its
+    final function called, with what it had accumulated;
+  - after a fault under `step`, finalize or reset that statement
+    first: until then sqlite3 refuses other work on the connection with
+    `SQLITE_INTERRUPT`, and refuses to replace the collation.
+- The same happens when it cannot be asked: under a raw `sqlite3_*`
+  call, where nothing reports it but `SQLITE_INTERRUPT`, and after the
+  library is initialised again with the shim, where the caller is told
+  the registration is stale until it is made again. Initialised again
+  without the shim, there is `SQLITE_INTERRUPT` and no more, and the
+  collation can be neither replaced nor deleted.
 
 ## Authorizers
 
@@ -1009,13 +1066,14 @@ prints nothing, and callers who want the code assign it or prefix with
 `clear_bindings`, `busy_timeout`, `extended_result_codes`,
 `busy_handler`, `delete_busy_handler`, `create_function`,
 `create_aggregate`, `delete_function`, `blob_write`, `blob_reopen`,
-`blob_close`, `backup_finish`, `enable_load_extension` and
-`load_extension`.
+`blob_close`, `backup_finish`, `enable_load_extension`,
+`load_extension`, `create_collation` and `delete_collation`.
 
 Shy does not mean unchecked. The `bind_*` family, `busy_timeout`,
 `extended_result_codes`, `busy_handler`, `delete_busy_handler`,
 `blob_write`, `blob_reopen`, `enable_load_extension`,
-`load_extension` and the function registration calls route a
+`load_extension`, `create_collation`, `delete_collation` and the
+function registration calls route a
 non-`SQLITE_OK` code through
 sqlite3's own error message and SIGNAL it, so their shy result is a
 confirmation rather than the error report. `finalize`, `reset` and

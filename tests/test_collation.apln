@@ -1,0 +1,683 @@
+:Namespace test_collation
+⍝ sqlite3_create_collation_v2: an APL function as a collating sequence.
+⍝
+⍝ It is filed in hook_reg under its connection and its name. Unlike the
+⍝ other callbacks it has no harmless answer for a comparison it cannot
+⍝ make: an order made up for it would be built into a sort or an index.
+⍝ So every such path interrupts the statement: no live relay, a
+⍝ registration from before the last init, a fault, an answer that is not
+⍝ a number.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Log←⍬
+    Inner←⍬
+    Conn←0
+
+    ∇ r←Cmp w;a;b
+      ⍝ ¯1, 0 or 1 by APL's own order of the two texts.
+      (a b)←w
+      r←0
+      :If a≢b
+          r←¯1+2×⊃⍋a b
+      :EndIf
+    ∇
+
+    ∇ r←Rev w
+      r←-Cmp w
+    ∇
+
+    ∇ r←NoCase w
+      r←Cmp ⎕C¨w
+    ∇
+
+    ∇ r←ByLength w
+      ⍝ Answers the difference in length, which is seldom ¯1, 0 or 1.
+      r←-/≢¨w
+    ∇
+
+    ∇ r←Logged w
+      Log,←⊂w
+      r←Cmp w
+    ∇
+
+    ∇ r←RawInside w;msg;rc
+      ⍝ Runs, once, a statement that needs this same collation through the
+      ⍝ raw C call, on the connection it is being asked on.
+      :If 0=≢Inner
+          (rc msg)←sqlite3.sqlite3_exec Conn'SELECT w FROM t ORDER BY w COLLATE raw' 0 0 1
+          sqlite3.sqlite3_free msg
+          Inner←,rc
+      :EndIf
+      r←Cmp w
+    ∇
+
+    ∇ r←Decf w;⎕FR
+      ⎕FR←1287
+      r←(÷3)×Cmp w
+    ∇
+
+    ∇ r←Half w
+      r←0.5×Cmp w
+    ∇
+
+    ∇ r←Huge w
+      r←1E300×Cmp w
+    ∇
+
+    ∇ r←Pair w
+      r←1 2
+    ∇
+
+    ∇ r←None w
+      r←⍬
+    ∇
+
+    ∇ r←acc Sum args
+      r←⊃args
+      :If acc≢⎕NULL
+          r+←acc
+      :EndIf
+    ∇
+
+    ∇ r←Id acc
+      r←acc
+    ∇
+
+    ∇ r←Nested w
+      ⍝ Sorts on another connection, under that one's own collation,
+      ⍝ once.
+      :If 0=≢Inner
+          Inner←Ask Conn'SELECT w FROM t ORDER BY w COLLATE rev'
+      :EndIf
+      r←Cmp w
+    ∇
+
+    ∇ r←RawPrepInside w;rc;sh
+      ⍝ Compiles, once, through the raw C call, the statement whose
+      ⍝ planning is asking it.
+      :If 0=≢Inner
+          (rc sh)←2↑sqlite3.sqlite3_prepare_v2 Conn'SELECT x FROM big WHERE w > ''w0300''' ¯1 1 1
+          :If sh≠0
+              {}sqlite3.sqlite3_finalize sh
+          :EndIf
+          Inner←,rc
+      :EndIf
+      r←Cmp w
+    ∇
+
+    ∇ r←Boom w
+      'boom'⎕SIGNAL 99
+    ∇
+
+    ∇ r←Junk w
+      r←'x'
+    ∇
+
+    ∇ db←Fixture
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE t (w TEXT)'
+      sqlite3.exec db'INSERT INTO t VALUES (''pear''), (''Apple''), (''fig''), (''banana'')'
+    ∇
+
+    ∇ r←Ask(db sql);sh
+      ⍝ Every value sql answers, or the fault as (⎕EN message).
+      sh←0
+      :Trap 0
+          sh←sqlite3.prepare_v2 db sql
+          r←,sqlite3.table sh
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+      {}{0::0 ⋄ sqlite3.finalize ⍵}sh
+    ∇
+
+    ∇ r←Run(db sql)
+      ⍝ 0, or the fault as (⎕EN message).
+      r←0
+      :Trap 0
+          sqlite3.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←RunIn(a db sql)
+      ⍝ As Run, in a copy of the library.
+      r←0
+      :Trap 0
+          a.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←SlotsOn db;e
+      ⍝ Collation registrations naming this connection.
+      r←0
+      :For e :In sqlite3.hook_reg
+          :If 0≠≢e
+              :If db≡0⊃e
+                  r+←sqlite3.UDF_COLLATE≡⊃1⊃e
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ r←Used
+      r←⊃sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 0
+    ∇
+
+    STALE←11 'stale collation registration: the library was initialised again after this collation was registered'
+    BAD←8 'collation must return one number: negative, zero or positive as the first text sorts before, with or after the second'
+
+    ∇ Test_a_collation_orders_by_the_function;db;got
+      db←Fixture
+      got←⊂sqlite3.create_collation db'rev' 'Rev'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE rev'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w'
+      sqlite3.close db
+      T.Eq sqlite3.SQLITE_OK(0⊃got)
+      T.Eq('pear' 'fig' 'banana' 'Apple')(1⊃got)
+      ⍝ The control: sqlite3's own order of the same rows.
+      T.Eq('Apple' 'banana' 'fig' 'pear')(2⊃got)
+    ∇
+
+    ∇ Test_a_collation_decides_equality;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'nc' 'NoCase'
+      got←Ask db'SELECT count(*) FROM t WHERE w = ''APPLE'' COLLATE nc'
+      got,←Ask db'SELECT count(*) FROM t WHERE w = ''APPLE'''
+      sqlite3.close db
+      T.Eq(1 0)got
+    ∇
+
+    ∇ Test_any_number_is_read_by_its_sign;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'len' 'ByLength'
+      got←Ask db'SELECT w FROM t ORDER BY w COLLATE len, w'
+      sqlite3.close db
+      T.Eq('fig' 'pear' 'Apple' 'banana')got
+    ∇
+
+    ∇ Test_the_function_is_given_the_two_texts;db;got
+      ⍝ As character vectors whatever their length, the empty one and a
+      ⍝ single character included, and character for character outside
+      ⍝ ASCII.
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE u (w TEXT)'
+      sqlite3.exec db'INSERT INTO u VALUES (''''), (''a''), (''é日'')'
+      {}sqlite3.create_collation db'lg' 'Logged'
+      Log←⍬
+      got←Ask db'SELECT w FROM u ORDER BY w COLLATE lg'
+      sqlite3.close db
+      T.Eq 3(≢got)
+      T.Ok 'it was asked'(0<≢Log)
+      T.Ok 'two texts each time'(∧/2=≢¨Log)
+      T.Ok 'each a character vector'(∧/{(1=≢⍴⍵)∧0=10|⎕DR ⍵}¨⊃,/Log)
+      T.Ok 'the empty text'((⊂'')∊⊃,/Log)
+      T.Ok 'the single character'((⊂,'a')∊⊃,/Log)
+      T.Ok 'the text outside ASCII'((⊂'é日')∊⊃,/Log)
+    ∇
+
+    ∇ Test_text_with_a_nul_and_text_that_is_not_utf8_arrive_whole;db;got;seen
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE u (w TEXT)'
+      sqlite3.exec db'INSERT INTO u VALUES (''a'' || char(0) || ''b''), (CAST(x''ff41'' AS TEXT)), (''m''), (CAST(x''ff'' AS TEXT))'
+      {}sqlite3.create_collation db'lg' 'Logged'
+      Log←⍬
+      got←Ask db'SELECT count(*) FROM (SELECT w FROM u ORDER BY w COLLATE lg)'
+      sqlite3.close db
+      seen←⊃,/Log
+      T.Eq(,4)got
+      T.Ok 'the NUL and what follows it'((⊂'a',(⎕UCS 0),'b')∊seen)
+      T.Ok 'the bytes, one character each'((⊂⎕UCS 255 65)∊seen)
+      T.Ok 'one byte is a vector of one'((⊂,⎕UCS 255)∊seen)
+      T.Ok 'every text a vector'(∧/1=≢∘⍴¨seen)
+    ∇
+
+    ∇ Test_an_index_is_built_and_searched_with_the_collation;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'nc' 'NoCase'
+      sqlite3.exec db'CREATE UNIQUE INDEX ti ON t (w COLLATE nc)'
+      got←⊂Run db'INSERT INTO t VALUES (''APPLE'')'
+      got,←⊂Ask db'SELECT w FROM t WHERE w = ''FIG'' COLLATE nc'
+      got,←⊂Ask db'PRAGMA integrity_check'
+      sqlite3.close db
+      T.Eq 11(⊃0⊃got)
+      T.Ok 'the index holds Apple and APPLE equal'(∨/'UNIQUE constraint failed'⍷1⊃0⊃got)
+      T.Eq(,⊂'fig')(1⊃got)
+      T.Eq(,⊂'ok')(2⊃got)
+    ∇
+
+    ∇ Test_busy_exec_asks_it_too;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'rev' 'Rev'
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ {0}sqlite3.busy_exec ⍵}db'CREATE TABLE s AS SELECT w FROM t ORDER BY w COLLATE rev'
+      got,←⊂Ask db'SELECT w FROM s ORDER BY rowid'
+      sqlite3.close db
+      T.Eq(sqlite3.SQLITE_OK 0)(0⊃got)
+      T.Eq('pear' 'fig' 'banana' 'Apple')(1⊃got)
+    ∇
+
+    ∇ Test_a_fault_stops_a_sort_and_reaches_the_caller;db;got
+      ⍝ Under exec, step and busy_exec alike. Nothing the statement was
+      ⍝ making is left behind.
+      db←Fixture
+      {}sqlite3.create_collation db'c' 'Boom'
+      got←⊂Run db'CREATE TABLE s1 AS SELECT w FROM t ORDER BY w COLLATE c'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE c'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ {0}sqlite3.busy_exec ⍵}db'CREATE TABLE s2 AS SELECT w FROM t ORDER BY w COLLATE c'
+      {}sqlite3.create_collation db'c' 'Cmp'
+      got,←⊂Ask db'SELECT count(*) FROM sqlite_schema WHERE name IN (''s1'', ''s2'')'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE c'
+      sqlite3.close db
+      T.Eq(3⍴⊂99 'boom')(3↑got)
+      T.Eq(,0)(3⊃got)
+      T.Eq('Apple' 'banana' 'fig' 'pear')(4⊃got)
+    ∇
+
+    ∇ Test_a_fault_in_a_statement_all_but_done_still_reaches_the_caller;db;got
+      ⍝ sqlite3 offers a comparison no way to fail, only a request to
+      ⍝ stop, and a one-row insert has nothing left to stop by the time it
+      ⍝ compares. Whether the row went in is sqlite3's affair and is not
+      ⍝ asserted. The caller is told, and the index is sound once rebuilt
+      ⍝ under a collation that answers.
+      db←sqlite3.open':memory:'
+      {}sqlite3.create_collation db'c' 'Boom'
+      sqlite3.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+      got←⊂Run db'INSERT INTO u VALUES (''one'')'
+      got,←⊂Run db'INSERT INTO u VALUES (''two'')'
+      {}sqlite3.create_collation db'c' 'Cmp'
+      got,←⊂Run db'REINDEX'
+      got,←⊂Ask db'PRAGMA integrity_check'
+      sqlite3.close db
+      T.Eq 0(0⊃got)
+      T.Eq(99 'boom')(1⊃got)
+      T.Eq 0(2⊃got)
+      T.Eq(,⊂'ok')(3⊃got)
+    ∇
+
+    ∇ Test_an_answer_that_is_not_a_number_stops_the_statement;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'j' 'Junk'
+      got←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE j'
+      {}sqlite3.create_collation db'j' 'Cmp'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE j'
+      sqlite3.close db
+      T.Eq BAD(0⊃got)
+      T.Eq('Apple' 'banana' 'fig' 'pear')(1⊃got)
+    ∇
+
+    ∇ Test_with_no_relay_live_the_statement_is_interrupted;db;got;msg;rc
+      ⍝ The raw C call runs the statement with no relay for the shim to
+      ⍝ reach the function through. The control is exec, which has one.
+      db←Fixture
+      {}sqlite3.create_collation db'lg' 'Logged'
+      Log←⍬
+      (rc msg)←sqlite3.sqlite3_exec db'CREATE TABLE s AS SELECT w FROM t ORDER BY w COLLATE lg' 0 0 1
+      sqlite3.sqlite3_free msg
+      got←rc(≢Log)
+      got,←⊂Ask db'SELECT count(*) FROM sqlite_schema WHERE name=''s'''
+      got,←Run db'CREATE TABLE s AS SELECT w FROM t ORDER BY w COLLATE lg'
+      got,←0<≢Log
+      sqlite3.close db
+      T.Eq(sqlite3.SQLITE_INTERRUPT 0)(2↑got)
+      T.Eq(,0)(2⊃got)
+      T.Eq(0 1)(3↓got)
+    ∇
+
+    ∇ Test_sql_run_raw_inside_the_collation_finds_no_relay;db;got
+      ⍝ Inside the function no relay is live, so a statement it runs
+      ⍝ through a raw call cannot reach a collation and is interrupted,
+      ⍝ and does not reach for a trampoline that is not the innermost one.
+      db←Fixture
+      Conn←db
+      {}sqlite3.create_collation db'raw' 'RawInside'
+      Inner←⍬
+      got←⊂Ask db'SELECT count(*) FROM (SELECT w FROM t ORDER BY w COLLATE raw)'
+      got,←⊂Inner
+      sqlite3.close db
+      T.Eq(,sqlite3.SQLITE_INTERRUPT)(1⊃got)
+      ⍝ An interrupt is the connection's, so the statement that was
+      ⍝ sorting is stopped with the one inside it.
+      T.Eq(11 'Sqlite3 error: SQLITE_INTERRUPT: interrupted')(0⊃got)
+    ∇
+
+    ∇ Test_sql_run_inside_the_collation_through_the_binding_works;db;got;other
+      db←Fixture ⋄ other←Fixture
+      Conn←other
+      {}sqlite3.create_collation other'rev' 'Rev'
+      {}sqlite3.create_collation db'n' 'Nested'
+      Inner←⍬
+      got←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE n'
+      got,←⊂Inner
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq('Apple' 'banana' 'fig' 'pear')(0⊃got)
+      T.Eq('pear' 'fig' 'banana' 'Apple')(1⊃got)
+    ∇
+
+    ∇ Test_compiling_asks_the_collation_and_disturbs_no_other_statement;db;got;p;sh
+      ⍝ With statistics gathered by ANALYZE, sqlite3 compares against
+      ⍝ sampled index keys while it plans, on a library built with
+      ⍝ SQLITE_ENABLE_STAT4. The function is asked then too, and a
+      ⍝ statement in mid-flight on the connection carries on.
+      :If ~sqlite3.compileoption_used'ENABLE_STAT4'
+          ⎕←'SKIP  test_collation: a test of the compile relay needs a library built with SQLITE_ENABLE_STAT4'
+          :Return
+      :EndIf
+      db←sqlite3.open':memory:'
+      {}sqlite3.create_collation db'lg' 'Logged'
+      sqlite3.exec db'CREATE TABLE big (w TEXT COLLATE lg, x)'
+      sqlite3.exec db'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO big SELECT printf(''w%04d'',i), i FROM n'
+      sqlite3.exec db'CREATE INDEX bi ON big (w)'
+      sqlite3.exec db'CREATE TABLE o (a)'
+      sqlite3.exec db'INSERT INTO o VALUES (1), (2), (3)'
+      sqlite3.exec db'ANALYZE'
+      sh←sqlite3.prepare_v2 db'SELECT a FROM o'
+      got←sqlite3.step sh
+      Log←⍬
+      p←sqlite3.prepare_v2 db'SELECT x FROM big WHERE w > ''w0300'''
+      got,←0<≢Log
+      got,←{0::⎕DMX.EN ⋄ sqlite3.step ⍵}sh
+      {}sqlite3.finalize p
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Eq(sqlite3.SQLITE_ROW 1 sqlite3.SQLITE_ROW)got
+    ∇
+
+    ∇ Test_a_raw_compile_inside_a_collation_asked_while_compiling_finds_no_relay;db;got;p
+      ⍝ As the raw statement inside a sort: with no relay left set, the
+      ⍝ inner compile cannot reach for a trampoline that is not the
+      ⍝ innermost one. What it answers is sqlite3's affair; that it
+      ⍝ answers is the point.
+      :If ~sqlite3.compileoption_used'ENABLE_STAT4'
+          ⎕←'SKIP  test_collation: a test of the compile relay needs a library built with SQLITE_ENABLE_STAT4'
+          :Return
+      :EndIf
+      db←sqlite3.open':memory:'
+      Conn←db
+      {}sqlite3.create_collation db'lg' 'Cmp'
+      sqlite3.exec db'CREATE TABLE big (w TEXT COLLATE lg, x)'
+      sqlite3.exec db'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO big SELECT printf(''w%04d'',i), i FROM n'
+      sqlite3.exec db'CREATE INDEX bi ON big (w)'
+      sqlite3.exec db'ANALYZE'
+      {}sqlite3.create_collation db'lg' 'RawPrepInside'
+      Inner←⍬
+      p←{0::0 ⋄ sqlite3.prepare_v2 ⍵}db'SELECT x FROM big WHERE w > ''w0300'''
+      {}sqlite3.finalize p
+      got←Inner
+      sqlite3.close db
+      T.Eq 1(≢got)
+      T.Ok 'the inner compile answered'((⊃got)∊sqlite3.(SQLITE_OK SQLITE_INTERRUPT))
+    ∇
+
+    ∇ Test_a_later_statement_in_the_same_exec_is_not_given_a_false_answer;db;got
+      ⍝ The one-row insert compares, faults, and is finished before
+      ⍝ sqlite3 can be stopped, so exec goes on to the next statement.
+      ⍝ An APL aggregate there answers what it computed, not NULL.
+      db←sqlite3.open':memory:'
+      {}sqlite3.create_collation db'c' 'Boom'
+      {}sqlite3.create_aggregate db'mysum' 1 'Sum' 'Id'
+      sqlite3.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+      sqlite3.exec db'CREATE TABLE o (a)'
+      sqlite3.exec db'CREATE TABLE r (s)'
+      sqlite3.exec db'INSERT INTO o VALUES (1), (2), (3)'
+      sqlite3.exec db'INSERT INTO u VALUES (''one'')'
+      got←⊂Run db'INSERT INTO u VALUES (''two''); INSERT INTO r SELECT mysum(a) FROM o'
+      got,←⊂Ask db'SELECT s FROM r'
+      sqlite3.close db
+      T.Eq(99 'boom')(0⊃got)
+      ⍝ Either the second statement did not run or it wrote the sum.
+      T.Ok 'no false answer was written'((⊂1⊃got)∊⍬(,6))
+    ∇
+
+    ∇ Test_an_answer_may_be_any_real_number;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'h' 'Half'
+      {}sqlite3.create_collation db'g' 'Huge'
+      {}sqlite3.create_collation db'd' 'Decf'
+      got←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE h'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE g'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE d'
+      sqlite3.close db
+      T.Eq 1287(⎕DR Decf'a' 'b')
+      T.Eq(3⍴⊂'Apple' 'banana' 'fig' 'pear')got
+    ∇
+
+    ∇ Test_an_answer_must_be_one_number;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'p' 'Pair'
+      {}sqlite3.create_collation db'n' 'None'
+      got←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE p'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE n'
+      sqlite3.close db
+      T.Eq(2⍴⊂BAD)got
+    ∇
+
+    ∇ Test_a_comparison_nobody_can_make_is_answered_in_byte_order;db;got;msg;rc;sql
+      ⍝ Seen where sqlite3 cannot be stopped in time: one-row inserts
+      ⍝ into a UNIQUE column through the raw C call, which has no relay.
+      ⍝ Byte order tells b from bb and from a, so all three go in, and
+      ⍝ the index they built is the one a byte-order collation expects.
+      db←sqlite3.open':memory:'
+      {}sqlite3.create_collation db'c' 'Logged'
+      sqlite3.exec db'CREATE TABLE u (w TEXT COLLATE c UNIQUE)'
+      Log←⍬
+      got←⍬
+      :For sql :In 'INSERT INTO u VALUES (''b'')' 'INSERT INTO u VALUES (''bb'')' 'INSERT INTO u VALUES (''a'')'
+          (rc msg)←sqlite3.sqlite3_exec db sql 0 0 1
+          sqlite3.sqlite3_free msg
+          got,←rc
+      :EndFor
+      got,←≢Log
+      got,←⊂Ask db'PRAGMA integrity_check'
+      got,←⊂Ask db'SELECT w FROM u ORDER BY w'
+      sqlite3.close db
+      T.Eq(0 0 0 0)(4↑got)
+      T.Eq(,⊂'ok')(4⊃got)
+      T.Eq((,'a')(,'b')'bb')(5⊃got)
+    ∇
+
+    ∇ Test_a_name_is_one_name_whatever_its_shape;db;got
+      ⍝ A single character and the one-character vector.
+      db←Fixture
+      {}sqlite3.create_collation db'c' 'Cmp'
+      {}sqlite3.create_collation db(,'c')'Rev'
+      got←SlotsOn db
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE c'
+      {}sqlite3.delete_collation db'c'
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq 1(0⊃got)
+      T.Eq('pear' 'fig' 'banana' 'Apple')(1⊃got)
+      T.Eq 0(2⊃got)
+    ∇
+
+    ∇ Test_a_collation_from_before_the_last_init_stops_the_statement;a;db;got;ns
+      ⍝ In a copy of the library of its own, and said for what it is.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      db←a.open':memory:'
+      a.exec db'CREATE TABLE t (w TEXT)'
+      a.exec db'INSERT INTO t VALUES (''b''), (''a'')'
+      {}a.create_collation db'lg' 'Logged'
+      Log←⍬
+      got←⊂RunIn a db'CREATE TABLE s1 AS SELECT w FROM t ORDER BY w COLLATE lg'
+      got,←0<≢Log
+      a.init T.Lib T.Shim
+      Log←⍬
+      got,←⊂RunIn a db'CREATE TABLE s2 AS SELECT w FROM t ORDER BY w COLLATE lg'
+      got,←≢Log
+      {}a.create_collation db'lg' 'Logged'
+      got,←⊂RunIn a db'CREATE TABLE s3 AS SELECT w FROM t ORDER BY w COLLATE lg'
+      got,←⊂{sh←a.prepare_v2 ⍵ ⋄ r←,a.table sh ⋄ r⊣a.finalize sh}db'SELECT name FROM sqlite_schema WHERE name LIKE ''s_'' ORDER BY name'
+      a.close db
+      T.Eq 0(0⊃got)
+      T.Eq 1(1⊃got)
+      T.Eq STALE(2⊃got)
+      T.Eq 0(3⊃got)
+      T.Eq 0(4⊃got)
+      ⍝ The statement was stopped: s2 was not made.
+      T.Eq('s1' 's3')(5⊃got)
+    ∇
+
+    ∇ Test_the_same_name_in_another_case_replaces;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'Mine' 'Cmp'
+      {}sqlite3.create_collation db'MINE' 'Rev'
+      got←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE mine'
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq('pear' 'fig' 'banana' 'Apple')(0⊃got)
+      T.Eq 1(1⊃got)
+    ∇
+
+    ∇ Test_names_that_differ_outside_ascii_are_two_collations;db;got
+      ⍝ sqlite3 folds ASCII letters only.
+      db←Fixture
+      {}sqlite3.create_collation db'é' 'Cmp'
+      {}sqlite3.create_collation db'É' 'Rev'
+      got←SlotsOn db
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE "é"'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE "É"'
+      sqlite3.close db
+      T.Eq 2(0⊃got)
+      T.Eq('Apple' 'banana' 'fig' 'pear')(1⊃got)
+      T.Eq('pear' 'fig' 'banana' 'Apple')(2⊃got)
+    ∇
+
+    ∇ Test_a_connection_holds_several_collations;db;got
+      db←Fixture
+      {}sqlite3.create_collation db'one' 'Cmp'
+      {}sqlite3.create_collation db'two' 'Rev'
+      got←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE one'
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE two'
+      got,←SlotsOn db
+      sqlite3.close db
+      got,←SlotsOn db
+      T.Eq('Apple' 'banana' 'fig' 'pear')(0⊃got)
+      T.Eq('pear' 'fig' 'banana' 'Apple')(1⊃got)
+      T.Eq(2 0)(2↓got)
+    ∇
+
+    ∇ Test_a_collation_belongs_to_its_connection;db;got;other
+      db←Fixture ⋄ other←Fixture
+      {}sqlite3.create_collation db'rev' 'Rev'
+      got←Ask other'SELECT w FROM t ORDER BY w COLLATE rev'
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: no such collation sequence: rev')got
+    ∇
+
+    ∇ Test_a_deleted_collation_is_gone;db;got
+      db←Fixture
+      got←⊂sqlite3.delete_collation db'never'
+      {}sqlite3.create_collation db'rev' 'Rev'
+      got,←⊂sqlite3.delete_collation db'REV'
+      got,←SlotsOn db
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE rev'
+      sqlite3.close db
+      T.Eq(sqlite3.SQLITE_OK sqlite3.SQLITE_OK 0)(3↑got)
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: no such collation sequence: rev')(3⊃got)
+    ∇
+
+    ∇ Test_a_collation_in_use_is_not_replaced;db;got;sh
+      ⍝ sqlite3 refuses while a statement is running, and the
+      ⍝ registration that stands is the one still asked.
+      db←Fixture
+      {}sqlite3.create_collation db'rev' 'Rev'
+      sh←sqlite3.prepare_v2 db'SELECT w FROM t'
+      {}sqlite3.step sh
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_collation ⍵}db'rev' 'Cmp'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_collation ⍵}db'rev'
+      {}sqlite3.finalize sh
+      got,←⊂Ask db'SELECT w FROM t ORDER BY w COLLATE rev'
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq 11(⊃0⊃got)
+      T.Ok 'refused as busy'(∨/'SQLITE_BUSY'⍷1⊃0⊃got)
+      T.Eq 11(⊃1⊃got)
+      T.Eq('pear' 'fig' 'banana' 'Apple')(2⊃got)
+      T.Eq 1(3⊃got)
+    ∇
+
+    ∇ Test_what_the_shim_allocates_is_freed;db;got;i;m;refused;sh
+      ⍝ By a replacement, by a deletion, by a refused registration and by
+      ⍝ close. Each loop is warmed once, so that what sqlite3 itself
+      ⍝ keeps for the name is already there.
+      db←Fixture
+      got←⍬
+      {}sqlite3.create_collation db'c' 'Cmp'
+      m←Used
+      :For i :In ⍳200
+          {}sqlite3.create_collation db'c' 'Cmp'
+      :EndFor
+      got,←Used-m
+      {}sqlite3.delete_collation db'c'
+      {}sqlite3.create_collation db'c' 'Cmp'
+      {}sqlite3.delete_collation db'c'
+      m←Used
+      :For i :In ⍳200
+          {}sqlite3.create_collation db'c' 'Cmp'
+          {}sqlite3.delete_collation db'c'
+      :EndFor
+      got,←Used-m
+      {}sqlite3.create_collation db'c' 'Cmp'
+      sh←sqlite3.prepare_v2 db'SELECT w FROM t'
+      {}sqlite3.step sh
+      {}{0::0 ⋄ sqlite3.create_collation ⍵}db'c' 'Cmp'
+      m←Used
+      :For i :In ⍳200
+          refused←{0::⎕DMX.EN ⋄ 0⊣sqlite3.create_collation ⍵}db'c' 'Cmp'
+      :EndFor
+      got,←Used-m
+      T.Eq 11 refused
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      T.Eq(0 0 0)got
+    ∇
+
+    ∇ Test_close_frees_a_collation_still_registered;after;before;db;i;keep
+      ⍝ A connection is kept open throughout, so that there is memory
+      ⍝ in use to count.
+      keep←sqlite3.open':memory:'
+      db←sqlite3.open':memory:'
+      {}sqlite3.create_collation db'c' 'Cmp'
+      sqlite3.close db
+      before←Used
+      :For i :In ⍳50
+          db←sqlite3.open':memory:'
+          {}sqlite3.create_collation db'c' 'Cmp'
+          sqlite3.close db
+      :EndFor
+      after←Used
+      sqlite3.close keep
+      T.Ok 'memory is counted'(0<before)
+      T.Eq before after
+    ∇
+
+    ∇ Test_bad_arguments_are_refused;db;got
+      db←Fixture
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_collation ⍵}db'' 'Cmp'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_collation ⍵}db 5 'Cmp'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_collation ⍵}db''
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_collation ⍵}db 5
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_collation ⍵}db('a',(⎕UCS 0),'b')'Cmp'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_collation ⍵}db('a',(⎕UCS 0),'b')
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_collation ⍵}db'c' 'NoSuchFunction'
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq(4⍴⊂8 'collation name must be a non-empty character vector')(4↑got)
+      T.Eq(8 8)(⊃¨got[4 5])
+      T.Ok 'the name is what is refused'(∧/{∨/'collation name'⍷1⊃⍵}¨got[4 5])
+      T.Eq 8(⊃6⊃got)
+      T.Ok 'the refusal names the collation'(∨/'collation NoSuchFunction'⍷1⊃6⊃got)
+      T.Eq 0(7⊃got)
+    ∇
+
+:EndNamespace

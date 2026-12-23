@@ -645,7 +645,7 @@
       r,←'open' 'open_v2' 'prepare_v2' 'step' 'row' 'table'
       r,←'column_count' 'data_count' 'stmt_readonly' 'column_text' 'column_int' 'column_int64' 'column_bytes' 'column_double' 'column_blob' 'column_name' 'column_decltype' 'column_type'
       r,←'last_insert_rowid' 'changes' 'total_changes' 'limit'
-      r,←'status' 'db_status' 'stmt_status' 'db_config' 'prep' 'chkauth'
+      r,←'status' 'db_status' 'stmt_status' 'db_config' 'prep' 'chkauth' 'collkey' 'colltext' 'chkcollate'
       r,←⊂'table_column_metadata'
       r,←'blob_open' 'blob_bytes' 'blob_read' 'chkblob' 'blob_find' 'exact64'
       r,←'backup_init' 'backup_find' 'backup_step' 'backup_remaining' 'backup_pagecount'
@@ -672,6 +672,7 @@
       r,←'busy_handler' 'delete_busy_handler' 'create_function' 'create_aggregate' 'delete_function'
       r,←'bind_zeroblob' 'blob_write' 'blob_reopen' 'blob_close' 'backup_finish'
       r,←'enable_load_extension' 'load_extension'
+      r,←'create_collation' 'delete_collation'
     ∇
 
     ∇ r←ShyEmpty
@@ -687,7 +688,7 @@
       r,←'update_hook' 'commit_hook' 'rollback_hook' 'delete_update_hook' 'delete_commit_hook' 'delete_rollback_hook'
       r,←'hook_register' 'hook_unregister' 'hook_call' 'busy_relay' 'busy_call' 'udf_relay' 'udf_call' 'udf_result'
       r,←'progress_handler' 'delete_progress_handler'
-      r,←'set_authorizer' 'delete_authorizer' 'cb_raise'
+      r,←'set_authorizer' 'delete_authorizer' 'cb_raise' 'stalecollation'
       r,←'trace_v2' 'delete_trace_v2'
       r,←'timeout_forget' 'blob_note' 'agg_release' 'chkbackup' 'chkcounter'
     ∇

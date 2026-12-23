@@ -11,13 +11,14 @@
 
     ⍝ Which callback the shim is relaying; see c/sqlite3apl.c. One relay
     ⍝ pointer serves every kind, so the kind travels with the call.
-    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH) ← ⍳10
+    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE) ← ⍳11
 
     ⍝ The contract message chkdecision reports when a callback's answer is not
     ⍝ a decision. Named because two callers share the function and each states
     ⍝ its own contract; the commit hook's is at its own call site.
     BUSY_DECISION ← 'busy handler must return one number: nonzero to retry, 0 to give up'
     AUTH_DECISION ← 'authorizer must return SQLITE_OK, SQLITE_DENY or SQLITE_IGNORE'
+    COLLATE_DECISION ← 'collation must return one number: negative, zero or positive as the first text sorts before, with or after the second'
 
     ⍝ What an authorizer is asked about, three of which are also the
     ⍝ operation an update hook is told about:
@@ -275,6 +276,7 @@
       r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
       r,←'sqlite3apl_generation' 'sqlite3apl_db_config'
       r,←'sqlite3apl_auth_addr' 'sqlite3apl_prepare_v2'
+      r,←⊂'sqlite3apl_create_collation'
     ∇
 
     ∇ init arg;lib;msg;shim
@@ -519,6 +521,19 @@
       ⍝ );
       ⍝ https://www.sqlite.org/c3ref/set_authorizer.html
       ⎕NA'I4 ',lib,'|sqlite3_set_authorizer P P P'
+
+      ⍝ int sqlite3_create_collation_v2(
+      ⍝   sqlite3*,
+      ⍝   const char *zName,
+      ⍝   int eTextRep,
+      ⍝   void *pArg,
+      ⍝   int(*xCompare)(void*,int,const void*,int,const void*),
+      ⍝   void(*xDestroy)(void*)
+      ⍝ );
+      ⍝ https://www.sqlite.org/c3ref/create_collation.html
+      ⍝ Bound for deleting only, with a NULL xCompare. Registering goes
+      ⍝ through the shim, which owns the context.
+      ⎕NA'I4 ',lib,'|sqlite3_create_collation_v2 P <0UTF8[] I4 P P P'
 
       ⍝ void *sqlite3_commit_hook(sqlite3*, int(*)(void*), void*);
       ⍝ https://www.sqlite.org/c3ref/commit_hook.html
@@ -804,7 +819,8 @@
       ⍝ is which callback the shim is relaying — 0 scalar, 1 aggregate step,
       ⍝ 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
       ⍝ 6 rollback hook, 7 progress handler, 8 trace callback,
-      ⍝ 9 authorizer, and one relay pointer serves them all. The first
+      ⍝ 9 authorizer,
+      ⍝ 10 collation, and one relay pointer serves them all. The first
       ⍝ three arguments are per-kind; udf_relay says how.
       ⎕NA'I4 ',shim,'|sqlite3apl_exec P <0UTF8[] ∇(P P P P) >P'
 
@@ -855,10 +871,16 @@
       ⍝ int sqlite3apl_prepare_v2(sqlite3 *db, const char *sql, int n,
       ⍝                           sqlite3_stmt **stmt, const char **tail,
       ⍝                           void *acb)
-      ⍝ sqlite3_prepare_v2 with a relay only an authorizer is given: it
-      ⍝ is asked while a statement is compiled, and nothing else that
-      ⍝ sqlite3 may call during a compile is to run there.
+      ⍝ sqlite3_prepare_v2 with a relay only an authorizer and a
+      ⍝ collation are given: they are asked while a statement is
+      ⍝ compiled, and nothing else that sqlite3 may call during a
+      ⍝ compile is to run there.
       ⎕NA'I4 ',shim,'|sqlite3apl_prepare_v2 P <0UTF8[] I4 >P >P ∇(P P P P)'
+
+      ⍝ int sqlite3apl_create_collation(sqlite3 *db, const char *name,
+      ⍝                                 uintptr_t tag)
+      ⍝ The shim allocates the collation's context and sqlite3 frees it.
+      ⎕NA'I4 ',shim,'|sqlite3apl_create_collation P <0UTF8[] P'
 
       ⍝ uintptr_t sqlite3apl_version_addr(void)
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
@@ -1116,9 +1138,9 @@
 
     ∇ r←prep(db sql);err;stmt;_
       ⍝ (code statement) from compiling the first statement of sql. Through
-      ⍝ the shim when there is one: an authorizer is asked during the
-      ⍝ compile and needs a live relay. A fault in it is left in the
-      ⍝ caller's cb_err.
+      ⍝ the shim when there is one: an authorizer, and sometimes a
+      ⍝ collation, is asked during the compile and needs a live relay. A
+      ⍝ fault in either is left in the caller's cb_err.
       :If has_shim
           (err stmt _)←sqlite3apl_prepare_v2 db sql ¯1 1 1(⎕OR'udf_relay')
       :Else
@@ -2025,6 +2047,88 @@
       hook_register db UDF_TRACE(⊃⎕RSI)fn mask
     ∇
 
+    ∇ r←collkey name
+      ⍝ What a collation is filed under beside its connection. sqlite3
+      ⍝ matches collation names without regard to ASCII case, and to
+      ⍝ nothing else's.
+      r←UDF_COLLATE(⎕UCS{⍵+32×(⍵≥65)∧⍵≤90}⎕UCS,name)
+    ∇
+
+    ∇ {r}←create_collation(db name fn);key;slot;space
+      chkshim 'create_collation'
+      ⍝ Register an APL function as the collating sequence name on this
+      ⍝ connection, replacing any of that name.
+      ⍝
+      ⍝ Called MONADICALLY with the two texts to compare. It answers a
+      ⍝ negative number, zero or a positive one as the first sorts before,
+      ⍝ with or after the second. sqlite3 requires the answers to be
+      ⍝ consistent with each other; nothing here can check that.
+      ⍝
+      ⍝ Asked under exec, step and busy_exec, and under prepare_v2 when
+      ⍝ sqlite3 plans against statistics. A comparison that cannot be
+      ⍝ made is answered in byte order and sqlite3 is asked to interrupt
+      ⍝ the statement: see coll_dispatch in the shim. The caller gets the
+      ⍝ fault whether or not the statement had anything left to stop.
+      :If ~(istext name)∧0≠≢name
+          'collation name must be a non-empty character vector'⎕SIGNAL 8
+      :EndIf
+      'collation name' chknul name
+      space←⊃⎕RSI
+      'collation' chkfn space fn
+      chkdb db
+      key←collkey name
+      slot←hook_slot db key
+      r←sqlite3apl_create_collation db name(tag slot)
+      db errdb r
+      hook_reg[slot]←⊂db key space fn
+    ∇
+
+    ∇ {r}←delete_collation(db name);slot
+      chkshim 'delete_collation'
+      ⍝ sqlite3's own idiom is the same call with a NULL comparison.
+      :If ~(istext name)∧0≠≢name
+          'collation name must be a non-empty character vector'⎕SIGNAL 8
+      :EndIf
+      'collation name' chknul name
+      chkdb db
+      r←sqlite3_create_collation_v2 db name SQLITE_UTF8 0 0 0
+      db errdb r
+      slot←hook_find db(collkey name)
+      :If slot≥0
+          hook_reg[slot]←⊂⍬
+      :EndIf
+    ∇
+
+    ∇ r←colltext(n p)
+      ⍝ One side of a comparison: n bytes at p, which need not end in a
+      ⍝ NUL and may hold one. Text that is not UTF-8 is handed over byte
+      ⍝ for byte so that it can still be put in an order.
+      r←''
+      :If n>0
+          r←,memcpy n p n
+          :Trap 11
+              r←'UTF-8'⎕UCS r
+          :Else
+              r←⎕UCS r
+          :EndTrap
+      :EndIf
+    ∇
+
+    ∇ r←chkcollate v
+      ⍝ A collation's answer, as the sign sqlite3 reads. A function of its
+      ⍝ own for the reason chkdecision is.
+      :If ~(1=≢,v)∧(⎕DR v)∊11 83 163 323 645 1287
+          COLLATE_DECISION ⎕SIGNAL 8
+      :EndIf
+      r←×⊃,v
+    ∇
+
+    ∇ stalecollation
+      ⍝ Signalled from a function of its own for the reason chkdecision
+      ⍝ is, so that udf_relay's trap is the one that catches it.
+      'stale collation registration: the library was initialised again after this collation was registered'⎕SIGNAL 11
+    ∇
+
     ∇ set_authorizer(db fn)
       chkshim 'set_authorizer'
       ⍝ Register an APL function to be asked, while each statement on this
@@ -2291,6 +2395,12 @@
           :If kind∊UDF_COMMIT UDF_PROGRESS
               {}poke_int(1⊃v)(,0)4
           :EndIf
+          ⍝ A collation has no answer to give for a comparison nobody can
+          ⍝ make. Nothing is poked, the shim asks for the statement to be
+          ⍝ interrupted, and the caller is told why.
+          :If kind=UDF_COLLATE
+              stalecollation
+          :EndIf
           ⍝ An authorizer is the exception and is not poked either: it
           ⍝ exists to refuse, so one that can no longer be reached keeps
           ⍝ the shim's own answer, SQLITE_DENY, until delete_authorizer or
@@ -2325,6 +2435,13 @@
           ⍝ two pointers, P first, as the shim packs them.
           ptrs←peek_ptr 2(2⊃v)16
           res←fn trace_args(1⊃v)(0⊃ptrs)(1⊃ptrs)
+      :Case UDF_COLLATE
+          ⍝ Four pointer-wide slots: a length and an address for each
+          ⍝ side.
+          ptrs←peek_ptr 4(2⊃v)32
+          args←(colltext ptrs[0 1])(colltext ptrs[2 3])
+          res←fn args
+          {}poke_int(1⊃v)(,chkcollate res)4
       :Case UDF_AUTH
           ⍝ Five pointer-wide slots: the action, then the four strings,
           ⍝ any of which may be NULL.
@@ -2508,7 +2625,8 @@
       ⍝ Called by the shim through ⎕NA's trampoline, from inside whichever
       ⍝ entry point is currently running. kind is 3⊃v: 0 scalar, 1 aggregate
       ⍝ step, 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
-      ⍝ 6 rollback hook, 7 progress handler, 8 trace callback, 9 authorizer.
+      ⍝ 6 rollback hook, 7 progress handler, 8 trace callback, 9 authorizer,
+      ⍝ 10 collation.
       ⍝
       ⍝ The first three items mean different things per kind, and the guard
       ⍝ below depends on it. For kinds 0-2, v is (sqlite3_context*, argc,
@@ -2566,7 +2684,7 @@
           ⍝ instead, and each kind's own dispatcher decides what sqlite3
           ⍝ sees: the busy kind's decision slot keeps its "give up", the
           ⍝ commit kind's keeps its "veto", the other two are void.
-          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH
+          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE
               sqlite3_result_error(0⊃v)msg ¯1
           :EndIf
       :EndTrap
@@ -2580,7 +2698,7 @@
           busy_call 3↑v
           :Return
       :EndIf
-      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH
+      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE
           hook_call v
           :Return
       :EndIf
@@ -2653,11 +2771,12 @@
           ⍝ statement stops there too. UDF_TRACE is in the exclusion
           ⍝ WITH update and rollback, not with commit and progress: its
           ⍝ return value is ignored by sqlite3 and it has no decision slot,
-          ⍝ so a failing trace callback stops nothing. UDF_UPDATE
-          ⍝ and UDF_ROLLBACK are the only two kinds whose failure both
-          ⍝ parks cb_err and lets sqlite3_exec carry on to a later
-          ⍝ statement.
-          :If (0≠≢cb_err)∧~cb_kind∊UDF_UPDATE UDF_ROLLBACK UDF_TRACE
+          ⍝ so a failing trace callback stops nothing. UDF_COLLATE
+          ⍝ joins them: a failing comparison asks for an interrupt, and a
+          ⍝ statement that has nothing left to do finishes all the same.
+          ⍝ These are the kinds whose failure both parks cb_err and can
+          ⍝ let sqlite3_exec carry on to a later statement.
+          :If (0≠≢cb_err)∧~cb_kind∊UDF_UPDATE UDF_ROLLBACK UDF_TRACE UDF_COLLATE
               :Return
           :EndIf
           fn←(3⊃e)⍎5⊃e

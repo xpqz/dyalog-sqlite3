@@ -50,6 +50,8 @@
       r,←⊂'0⊣sqlite3.delete_trace_v2 0'
       r,←⊂'0⊣sqlite3.set_authorizer 0 ''F'''
       r,←⊂'0⊣sqlite3.delete_authorizer 0'
+      r,←⊂'sqlite3.create_collation 0 ''c'' ''F'''
+      r,←⊂'sqlite3.delete_collation 0 ''c'''
       r,←⊂'0⊣sqlite3.delete_progress_handler 0'
       r,←⊂'0⊣sqlite3.delete_update_hook 0'
       r,←⊂'0⊣sqlite3.delete_commit_hook 0'
@@ -117,7 +119,7 @@
     ∇
 
     ∇ Test_a_null_handle_is_refused_as_misuse;call;got;want
-      T.Eq 45(≢Refused)
+      T.Eq 47(≢Refused)
       :For call :In Refused
           T.Eq(call(11 'Sqlite3 error: SQLITE_MISUSE'))(call(Outcome call))
       :EndFor
@@ -201,6 +203,8 @@
       r,←⊂'sqlite3apl_db_config' 'db_config H 1002 ¯1'
       r,←⊂'sqlite3_set_authorizer' '0⊣set_authorizer H ''F'''
       r,←⊂'sqlite3_set_authorizer' '0⊣delete_authorizer H'
+      r,←⊂'sqlite3apl_create_collation' 'create_collation H ''c'' ''F'''
+      r,←⊂'sqlite3_create_collation_v2' 'delete_collation H ''c'''
       r,←⊂'sqlite3apl_db_config' 'enable_load_extension H 0'
     ∇
 
@@ -215,7 +219,7 @@
       a.init T.Lib T.Shim
       a.F←{0}
       a.DB←a.open':memory:'
-      T.Eq 21(≢Spied)
+      T.Eq 23(≢Spied)
       :For (cfn call) :In Spied
           T.Eq(cfn 3)(cfn(⌊⊃a.⎕NC⊂cfn))
           a.⍎cfn,'←{''reached''⎕SIGNAL 99}'

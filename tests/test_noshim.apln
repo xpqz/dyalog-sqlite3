@@ -345,6 +345,15 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_noshim_collation_refuses;db;got
+      db←Fixture
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_collation ⍵}db'c' '{0}'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_collation ⍵}db'c'
+      sqlite3.close db
+      T.Eq(8 'create_collation requires the shim: init the library with (lib shim)')(0⊃got)
+      T.Eq(8 'delete_collation requires the shim: init the library with (lib shim)')(1⊃got)
+    ∇
+
     ∇ Test_noshim_authorizer_refuses;db;got
       db←Fixture
       got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.set_authorizer ⍵}db'{0}'

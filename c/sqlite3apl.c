@@ -17,14 +17,16 @@
  * which every SQL-executing entry point here sets from its own ∇ argument for
  * the duration of its call.
  *
- * Allocates nothing: the busy relay context is a stack local, an update hook's
- * payload pack is another, and udf_cb is a saved-and-restored static. Every
+ * One allocation, a collation's context, which sqlite3 frees: see
+ * sqlite3apl_create_collation. Nothing else is allocated: the busy relay
+ * context is a stack local, an update hook's payload pack is another, and
+ * udf_cb is a saved-and-restored static. Every
  * handler sqlite3 is given here points at a fixed function in this file, never
  * into a frame — busy_relay's is unregistered before sqlite3apl_busy_exec
  * returns because its context is a dead stack frame after that, while the
  * dispatchers the APL side registers (busy_dispatch, update_dispatch,
  * commit_dispatch, rollback_dispatch) are deliberately LEFT registered, which
- * is safe precisely because none carries a context of its own: each reads
+ * is safe precisely because none of those carries a context of its own: each reads
  * udf_cb instead, and the one payload that does live in a frame is read by APL
  * while that frame is still alive.
  */
@@ -32,6 +34,7 @@
 #include <dlfcn.h>
 #include <sqlite3.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef void (*apl_busy_cb)(uintptr_t, uintptr_t);
 typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -57,6 +60,7 @@ typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 #define UDF_PROGRESS 7
 #define UDF_TRACE 8
 #define UDF_AUTH 9
+#define UDF_COLLATE 10
 
 /* The APL relay for user-defined functions. Non-NULL only while an entry
  * point below that was given one is on the stack, and NULL whenever APL is
@@ -317,17 +321,18 @@ static int trace_dispatch(unsigned t, void *c, void *p, void *x) {
  * It is asked while a statement is compiled, and sqlite3apl_prepare_v2 must
  * let it be asked without making compiling a place where a busy handler or a
  * progress handler runs, which with udf_cb set it would be. So that entry
- * point supplies auth_cb, which only this function reads, as final_cb is
- * read only by udf_final. Under exec, step and busy_exec the ordinary relay
+ * point supplies prep_cb, read only by the two dispatchers sqlite3 calls for
+ * while it compiles and whose answer it cannot do without: this one and
+ * coll_dispatch. Under exec, step and busy_exec the ordinary relay
  * serves. Both are cleared around the APL call: with either left set, SQL the
  * authorizer itself compiles through a raw binding would be relayed through a
  * trampoline that is not the innermost one. */
-static apl_udf_cb auth_cb;
+static apl_udf_cb prep_cb;
 
 static int auth_dispatch(void *p, int action, const char *a, const char *b,
                          const char *c, const char *d) {
     apl_udf_cb cb = udf_cb;
-    apl_udf_cb acb = auth_cb;
+    apl_udf_cb acb = prep_cb;
     uintptr_t pack[5];
     volatile int decision = SQLITE_DENY;
     _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
@@ -341,11 +346,11 @@ static int auth_dispatch(void *p, int action, const char *a, const char *b,
     pack[3] = (uintptr_t)c;
     pack[4] = (uintptr_t)d;
     udf_cb = 0;
-    auth_cb = 0;
+    prep_cb = 0;
     (cb ? cb : acb)((uintptr_t)p, (uintptr_t)(void *)&decision,
                     (uintptr_t)(void *)pack, UDF_AUTH);
     udf_cb = cb;
-    auth_cb = acb;
+    prep_cb = acb;
     return decision;
 }
 
@@ -481,12 +486,93 @@ int sqlite3apl_exec(sqlite3 *db, const char *sql, void *ucb, char **errmsg) {
     return rc;
 }
 
-/* sqlite3_prepare_v2 with the authorizer's relay live, and no other: see
- * auth_cb. A busy handler or progress handler that sqlite3 calls during the
- * compile finds no relay, as it did when compiling was a raw call. */
+/* A collating sequence. Unlike every other registration here this one has a
+ * context of its own, allocated by sqlite3apl_create_collation and freed by
+ * sqlite3 through the destructor it is registered with, because a comparison
+ * that cannot be made has to stop the statement and that takes the
+ * connection. Sorting on, or building an index from, an answer made up here
+ * would be a silent wrong answer that outlives the statement. */
+struct coll_ctx {
+    sqlite3 *db;
+    uintptr_t tag;
+};
+
+/* The decision slot starts outside -1..1, and the APL side writes one of
+ * those three or nothing. Nothing is what it writes when the function
+ * faults, when its answer is not a number, and when the registration is from
+ * before the last init; with no relay it is never asked. The relay is the
+ * ordinary one, or the compile relay: with statistics from ANALYZE the
+ * planner compares against sampled index keys while a statement is compiled. On all of those
+ * sqlite3 is asked to interrupt the statement. That is a request and the
+ * only one there is: a comparison has no way to fail, and a statement with
+ * nothing left to do but finish finishes. So the value returned is the byte
+ * order, which is at least an order. */
+static int coll_dispatch(void *p, int n1, const void *s1, int n2,
+                         const void *s2) {
+    struct coll_ctx *c = p;
+    apl_udf_cb ucb = udf_cb;
+    apl_udf_cb pcb = prep_cb;
+    apl_udf_cb cb = ucb ? ucb : pcb;
+    uintptr_t pack[4];
+    volatile int decision = 2;
+    _Static_assert(sizeof(decision) == 4, "APL pokes this 4 bytes wide");
+    int n = n1 < n2 ? n1 : n2;
+    int bytes = n ? memcmp(s1, s2, (size_t)n) : 0;
+
+    if (!bytes) {
+        bytes = (n1 > n2) - (n1 < n2);
+    }
+    if (cb) {
+        pack[0] = (uintptr_t)n1;
+        pack[1] = (uintptr_t)s1;
+        pack[2] = (uintptr_t)n2;
+        pack[3] = (uintptr_t)s2;
+        udf_cb = 0;
+        prep_cb = 0;
+        cb(c->tag, (uintptr_t)(void *)&decision, (uintptr_t)(void *)pack,
+           UDF_COLLATE);
+        udf_cb = ucb;
+        prep_cb = pcb;
+    }
+    if (decision < -1 || decision > 1) {
+        sqlite3_interrupt(c->db);
+        return bytes;
+    }
+    return decision;
+}
+
+/* Registers coll_dispatch under name. Allocates the context with
+ * sqlite3_malloc; sqlite3 frees it with sqlite3_free when the collation is
+ * replaced or deleted or its connection closes. When the registration
+ * itself fails sqlite3 does not call the destructor, so it is freed here. */
+int sqlite3apl_create_collation(sqlite3 *db, const char *name, uintptr_t tag) {
+    struct coll_ctx *c;
+    int rc;
+
+    if (!db) {
+        return SQLITE_MISUSE;
+    }
+    c = sqlite3_malloc((int)sizeof *c);
+    if (!c) {
+        return SQLITE_NOMEM;
+    }
+    c->db = db;
+    c->tag = tag;
+    rc = sqlite3_create_collation_v2(db, name, SQLITE_UTF8, c, coll_dispatch,
+                                     sqlite3_free);
+    if (rc != SQLITE_OK) {
+        sqlite3_free(c);
+    }
+    return rc;
+}
+
+/* sqlite3_prepare_v2 with the compile relay live, and not the ordinary one:
+ * see prep_cb. An authorizer and a collation are reached through it. A busy
+ * handler or progress handler that sqlite3 calls during the compile finds no
+ * relay, as it did when compiling was a raw call. */
 int sqlite3apl_prepare_v2(sqlite3 *db, const char *sql, int n,
                           sqlite3_stmt **stmt, const char **tail, void *acb) {
-    apl_udf_cb saved = auth_cb;
+    apl_udf_cb saved = prep_cb;
     int rc;
 
     if (stmt) {
@@ -498,9 +584,9 @@ int sqlite3apl_prepare_v2(sqlite3 *db, const char *sql, int n,
     if (!db) {
         return SQLITE_MISUSE;
     }
-    auth_cb = (apl_udf_cb)acb;
+    prep_cb = (apl_udf_cb)acb;
     rc = sqlite3_prepare_v2(db, sql, n, stmt, tail);
-    auth_cb = saved;
+    prep_cb = saved;
     return rc;
 }
 
