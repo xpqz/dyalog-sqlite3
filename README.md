@@ -28,10 +28,11 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
     ```
 1. Optionally build the C shim. `⎕NA` cannot express a function pointer
    that outlives the call that received it, which is what sqlite3 stores
-   for a callback, so a small shim under `c/` holds it. It is needed only
-   for the callback features: user-defined and aggregate SQL functions,
-   registered busy handlers, and the change hooks. Every other part of
-   the binding works without it. The shim links against the libsqlite3
+   for a callback, so a small shim under `c/` holds it. It is needed for
+   the callback features (user-defined and aggregate SQL functions,
+   registered busy handlers, and the change hooks) and for `db_config`
+   and `enable_load_extension`, whose C function takes a variable
+   argument list. Every other part of the binding works without it. The shim links against the libsqlite3
    named in `SQLITE3_LIB`, defaulting to the Homebrew copy, and that must
    be the same library you pass to `init`, because two instances of
    libsqlite3 in one process would hand a database object made by one to
@@ -48,13 +49,14 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
     lib  ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
     shim ← '/path/to/dyalog-sqlite3/c/libsqlite3apl.dylib'
 
-    sqlite3.init lib          ⍝ no shim: callback registration refuses
+    sqlite3.init lib          ⍝ no shim: what needs it refuses
     sqlite3.init lib shim     ⍝ with the shim: callbacks available
     ```
    Given the library alone, `create_function`, `create_aggregate`,
    `delete_function`, `busy_handler`, `delete_busy_handler`, the three
-   `*_hook` calls, their three `delete_*_hook` counterparts and
-   `busy_exec` each signal a caller fault naming the shim.
+   `*_hook` calls, their three `delete_*_hook` counterparts,
+   `busy_exec`, `db_config` and `enable_load_extension` each signal a
+   caller fault naming the shim.
    `sqlite3.has_shim` is 1 when a shim is loaded.
 
    `lib` must be the library the shim was built against. `init` checks
@@ -885,13 +887,38 @@ connection has been told to allow it:
   with sqlite3's reason, `not authorized` while loading is off.
 
 An extension is native code run inside the interpreter's process, which
-is why loading is off until asked for. While it is on, SQL run on the
-connection can load one too, through the SQL function
-`load_extension()`; turn it off again once the extension is loaded.
+is why loading is off until asked for. Enabling it does not let SQL load
+one: the SQL function `load_extension()` stays refused.
+
+`enable_load_extension` needs the shim. Without it both functions are
+there and loading cannot be turned on.
 
 A library built without extension loading, as the macOS system one is,
 has neither function: both signal `⎕EN` 11 saying so, and `init` works
 on it as before.
+
+## Connection settings
+
+`db_config` changes one of a connection's `SQLITE_DBCONFIG_*` settings
+and answers what the setting is afterwards. It needs the shim.
+
+```apl
+      sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY 1
+1
+      sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY ¯1
+1
+```
+
+- `db_config (db op val)`: a `val` of 1 turns the setting on, 0 turns it
+  off, and ¯1 reads it without changing it.
+- `SQLITE_DBCONFIG_FP_DIGITS` holds a number: 4 to 23 sets it, any other
+  `val` reads it.
+- The settings offered are `SQLITE_DBCONFIG_ENABLE_FKEY` (1002) to
+  `SQLITE_DBCONFIG_FP_DIGITS` (1023). `SQLITE_DBCONFIG_MAINDBNAME` and
+  `SQLITE_DBCONFIG_LOOKASIDE` take other arguments and are refused, as
+  is any other number, with `⎕EN` 8.
+- A setting the sqlite3 library in use does not know signals
+  `SQLITE_ERROR`.
 
 ## Reusing a statement
 

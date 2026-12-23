@@ -497,3 +497,12 @@ int sqlite3apl_busy_exec(sqlite3 *db, const char *sql, void *bcb, void *ucb,
     *calls = ctx.calls;
     return rc;
 }
+
+/* sqlite3_db_config is variadic: a fixed-arity call from outside C puts the
+ * trailing arguments where a named parameter goes, which on arm64 macOS is
+ * not where va_arg reads them: measured, such a call answers SQLITE_OK and
+ * sets the option from whatever is on the stack. Only for the settings whose arguments are
+ * (int, int *); the APL side sends no other. */
+int sqlite3apl_db_config(sqlite3 *db, int op, int val, int *out) {
+    return sqlite3_db_config(db, op, val, out);
+}

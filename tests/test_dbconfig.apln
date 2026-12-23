@@ -1,0 +1,303 @@
+:Namespace test_dbconfig
+⍝ Connection settings: db_config.
+⍝
+⍝ db_config answers what the setting is after the call, so every change
+⍝ is read back, and the settings with an effect SQL can see are checked
+⍝ by that effect as well. sqlite3 refuses a setting it does not know with
+⍝ a code and no message, so the code stands alone.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Err←{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣⍺⍺ ⍵}
+
+    ∇ r←DecNear n;⎕FR
+      ⍝ A 128-bit decimal that differs from n below F8's precision.
+      ⎕FR←1287
+      r←n+1E¯30
+    ∇
+
+    ∇ spec Says got;en;text
+      (en text)←spec
+      T.Eq(en text)got
+    ∇
+
+    ∇ r←Ask(db sql);sh
+      ⍝ The one value sql answers, or the fault as (⎕EN message).
+      sh←0
+      :Trap 0
+          sh←sqlite3.prepare_v2 db sql
+          r←⊃,sqlite3.table sh
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+      ⍝ A statement that failed in step is still to be finalized, and
+      ⍝ hands back the step's code.
+      {}{0::0 ⋄ sqlite3.finalize ⍵}sh
+    ∇
+
+    ∇ r←Run(db sql)
+      ⍝ 0, or the fault as (⎕EN message).
+      r←0
+      :Trap 0
+          sqlite3.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←Switches
+      ⍝ (name number) of every on/off setting, from sqlite3.h.
+      r←⍬
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_FKEY' 1002
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_TRIGGER' 1003
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER' 1004
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION' 1005
+      r,←⊂'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE' 1006
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_QPSG' 1007
+      r,←⊂'SQLITE_DBCONFIG_TRIGGER_EQP' 1008
+      r,←⊂'SQLITE_DBCONFIG_RESET_DATABASE' 1009
+      r,←⊂'SQLITE_DBCONFIG_DEFENSIVE' 1010
+      r,←⊂'SQLITE_DBCONFIG_WRITABLE_SCHEMA' 1011
+      r,←⊂'SQLITE_DBCONFIG_LEGACY_ALTER_TABLE' 1012
+      r,←⊂'SQLITE_DBCONFIG_DQS_DML' 1013
+      r,←⊂'SQLITE_DBCONFIG_DQS_DDL' 1014
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_VIEW' 1015
+      r,←⊂'SQLITE_DBCONFIG_LEGACY_FILE_FORMAT' 1016
+      r,←⊂'SQLITE_DBCONFIG_TRUSTED_SCHEMA' 1017
+      r,←⊂'SQLITE_DBCONFIG_STMT_SCANSTATUS' 1018
+      r,←⊂'SQLITE_DBCONFIG_REVERSE_SCANORDER' 1019
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE' 1020
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE' 1021
+      r,←⊂'SQLITE_DBCONFIG_ENABLE_COMMENTS' 1022
+    ∇
+
+    ∇ r←All db;name;num
+      ⍝ Every on/off setting as it stands, read without changing any.
+      r←⍬
+      :For (name num) :In Switches
+          r,←sqlite3.db_config db num ¯1
+      :EndFor
+    ∇
+
+    ∇ Test_the_constants_are_sqlite3s;name;num
+      T.Eq 21(≢Switches)
+      :For (name num) :In Switches
+          T.Eq(name num)(name(sqlite3⍎name))
+      :EndFor
+      T.Eq 1023 sqlite3.SQLITE_DBCONFIG_FP_DIGITS
+    ∇
+
+    ∇ Test_a_setting_is_changed_and_answered;db;got
+      db←sqlite3.open':memory:'
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY 1
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY ¯1
+      got,←Ask db'PRAGMA foreign_keys'
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY 0
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY ¯1
+      got,←Ask db'PRAGMA foreign_keys'
+      sqlite3.close db
+      T.Eq(1 1 1 0 0 0)got
+    ∇
+
+    ∇ Test_the_answer_is_a_plain_number;db;got
+      db←sqlite3.open':memory:'
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY 1
+      sqlite3.close db
+      T.Eq ⍬(⍴got)
+      T.Eq 1 got
+    ∇
+
+    ∇ Test_foreign_keys_are_enforced_only_while_on;db;got
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE p (id INTEGER PRIMARY KEY)'
+      sqlite3.exec db'CREATE TABLE c (pid REFERENCES p(id))'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY 1
+      got←⊂Run db'INSERT INTO c VALUES (7)'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY 0
+      got,←⊂Run db'INSERT INTO c VALUES (7)'
+      sqlite3.close db
+      T.Ok 'on: the orphan is refused'(∨/'FOREIGN KEY constraint failed'⍷1⊃0⊃got)
+      T.Eq 0(1⊃got)
+    ∇
+
+    ∇ Test_triggers_fire_only_while_on;db;got
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE t (a)'
+      sqlite3.exec db'CREATE TABLE log (a)'
+      sqlite3.exec db'CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END'
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER 0
+      sqlite3.exec db'INSERT INTO t VALUES (1)'
+      got,←Ask db'SELECT count(*) FROM log'
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER 1
+      sqlite3.exec db'INSERT INTO t VALUES (2)'
+      got,←Ask db'SELECT count(*) FROM log'
+      sqlite3.close db
+      T.Eq(0 0 1 1)got
+    ∇
+
+    ∇ Test_views_are_readable_only_while_on;db;got
+      db←sqlite3.open':memory:'
+      sqlite3.exec db'CREATE TABLE t (a)'
+      sqlite3.exec db'INSERT INTO t VALUES (5)'
+      sqlite3.exec db'CREATE VIEW v AS SELECT a FROM t'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW 0
+      got←⊂Ask db'SELECT a FROM v'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW 1
+      got,←⊂Ask db'SELECT a FROM v'
+      sqlite3.close db
+      T.Eq 11(⊃0⊃got)
+      T.Ok 'off: the view is refused'(∨/'access to view "v" prohibited'⍷1⊃0⊃got)
+      T.Eq 5(1⊃got)
+    ∇
+
+    ∇ Test_double_quoted_strings_in_statements_only_while_on;db;got
+      ⍝ DQS_DML and not DQS_DDL: the statement here is a SELECT.
+      db←sqlite3.open':memory:'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DQS_DML 1
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DQS_DDL 0
+      got←⊂Ask db'SELECT "nosuchcolumn"'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DQS_DML 0
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DQS_DDL 1
+      got,←⊂Ask db'SELECT "nosuchcolumn"'
+      sqlite3.close db
+      T.Eq'nosuchcolumn'(0⊃got)
+      T.Eq 11(⊃1⊃got)
+      T.Ok 'off: no such column'(∨/'no such column'⍷1⊃1⊃got)
+    ∇
+
+    ∇ Test_each_setting_changes_itself_and_no_other;after;at;before;db;flip;got;i;name;num
+      db←sqlite3.open':memory:'
+      i←0
+      :For (name num) :In Switches
+          before←All db
+          flip←~i⊃before
+          got←sqlite3.db_config db num flip
+          after←All db
+          T.Eq(name flip)(name got)
+          T.Eq(name(,i))(name(⍸before≠after))
+          {}sqlite3.db_config db num(i⊃before)
+          T.Eq(name before)(name(All db))
+          i+←1
+      :EndFor
+      sqlite3.close db
+    ∇
+
+    ∇ Test_a_negative_value_only_reads;db;got
+      db←sqlite3.open':memory:'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE 1
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE ¯1
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE ¯7
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE 0
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE ¯1
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE ¯7
+      sqlite3.close db
+      T.Eq(1 1 0 0)got
+    ∇
+
+    ∇ Test_any_positive_value_turns_a_setting_on;db;got
+      db←sqlite3.open':memory:'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE 0
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE 5
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE ¯1
+      sqlite3.close db
+      T.Eq(1 1)got
+    ∇
+
+    ∇ Test_a_setting_belongs_to_its_connection;db;got;other
+      db←sqlite3.open':memory:' ⋄ other←sqlite3.open':memory:'
+      {}sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE 0
+      {}sqlite3.db_config other sqlite3.SQLITE_DBCONFIG_DEFENSIVE 0
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_DEFENSIVE 1
+      got,←sqlite3.db_config other sqlite3.SQLITE_DBCONFIG_DEFENSIVE ¯1
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq(1 0)got
+    ∇
+
+    ∇ Test_fp_digits_holds_a_number;db;got;text
+      ⍝ sqlite3 3.52 and later. 4 to 23 sets it; anything else reads it.
+      :If 3052000>sqlite3.libversion_number
+          :Return
+      :EndIf
+      db←sqlite3.open':memory:'
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 0
+      text←⊂Ask db'SELECT CAST(1.0/3 AS TEXT)'
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 6
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 0
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS ¯1
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 99
+      text,←⊂Ask db'SELECT CAST(1.0/3 AS TEXT)'
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 23
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 24
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 3
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_FP_DIGITS 4
+      sqlite3.close db
+      T.Eq(17 6 6 6 6 23 23 23 4)got
+      T.Eq(19 '0.333333')((≢0⊃text)(1⊃text))
+      T.Eq'0.333333'(8↑0⊃text)
+    ∇
+
+    ∇ Test_db_config_refuses_bad_arguments;before;db;fk;got
+      db←sqlite3.open':memory:'
+      fk←sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY
+      before←All db
+      got←⊂sqlite3.db_config Err db fk
+      got,←⊂sqlite3.db_config Err db fk 1 1
+      got,←⊂sqlite3.db_config Err'abc'
+      got,←⊂sqlite3.db_config Err 2 2⍴db fk 1 1
+      got,←⊂sqlite3.db_config Err 1 3⍴db fk 1
+      got,←⊂sqlite3.db_config Err'x'fk 1
+      got,←⊂sqlite3.db_config Err(db db)fk 1
+      got,←⊂sqlite3.db_config Err db 1002.5 1
+      got,←⊂sqlite3.db_config Err db'a' 1
+      got,←⊂sqlite3.db_config Err db(fk fk)1
+      got,←⊂sqlite3.db_config Err db(DecNear fk)1
+      got,←⊂sqlite3.db_config Err db 1000 1
+      got,←⊂sqlite3.db_config Err db 1001 1
+      got,←⊂sqlite3.db_config Err db 1024 1
+      got,←⊂sqlite3.db_config Err db 0 1
+      got,←⊂sqlite3.db_config Err db ¯1002 1
+      got,←⊂sqlite3.db_config Err db fk 0.5
+      got,←⊂sqlite3.db_config Err db fk'1'
+      got,←⊂sqlite3.db_config Err db fk(1 1)
+      got,←⊂sqlite3.db_config Err db fk(2*31)
+      got,←⊂sqlite3.db_config Err db fk(DecNear 1)
+      T.Eq(,⊂before)(,⊂All db)
+      ⍝ The controls: the bounds themselves are taken.
+      got,←⊂sqlite3.db_config Err db fk(¯1+2*31)
+      got,←⊂sqlite3.db_config Err db fk(-2*31)
+      got,←⊂sqlite3.db_config Err db 1002 ¯1
+      got,←⊂sqlite3.db_config Err db 1023 ¯1
+      sqlite3.close db
+      T.Eq 25(≢got)
+      (8 'db_config takes (db op val)')∘Says¨5↑got
+      (8 'db_config: db must be a connection handle')∘Says¨2↑5↓got
+      (8 'db_config: the setting must be an integer')∘Says¨4↑7↓got
+      (8 'db_config: not a setting that takes an integer')∘Says¨5↑11↓got
+      (8 'db_config: the value must be an integer')∘Says¨5↑16↓got
+      (0 '')∘Says¨4↑21↓got
+    ∇
+
+    ∇ Test_a_refusal_by_sqlite3_is_not_given_a_stale_message;a;db;got;ns;planted
+      ⍝ Every setting offered is one this sqlite3 knows, so its refusal of
+      ⍝ an unknown one is stood in for: the shim call is replaced, in a
+      ⍝ copy of the library of its own, by one that answers SQLITE_ERROR.
+      ⍝ The connection's own message is planted first.
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      db←a.open':memory:'
+      planted←{0::⎕DMX.EM ⋄ ''⊣a.exec ⍵}db'SELECT * FROM nosuch'
+      a.⍎'sqlite3apl_db_config←{1 0}'
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣a.db_config ⍵}db 1002 1
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣a.enable_load_extension ⍵}db 1
+      a.init T.Lib T.Shim
+      a.close db
+      T.Ok 'a message is on the connection'(∨/'no such table: nosuch'⍷planted)
+      11 'Sqlite3 error: SQLITE_ERROR'Says 0⊃got
+      11 'Sqlite3 error: SQLITE_ERROR'Says 1⊃got
+    ∇
+
+:EndNamespace

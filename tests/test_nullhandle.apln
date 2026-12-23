@@ -58,6 +58,7 @@
       r,←⊂'sqlite3.blob_open 0 ''main'' ''t'' ''b'' 1 0'
       r,←⊂'sqlite3.backup_init 0 ''main'' 0 ''main'''
       r,←⊂'sqlite3.enable_load_extension 0 1'
+      r,←⊂'sqlite3.db_config 0 1002 1'
       r,←⊂'sqlite3.load_extension 0 ''x'' '''''
       r,←⊂'sqlite3.step 0'
       r,←⊂'sqlite3.table 0'
@@ -114,7 +115,7 @@
     ∇
 
     ∇ Test_a_null_handle_is_refused_as_misuse;call;got;want
-      T.Eq 42(≢Refused)
+      T.Eq 43(≢Refused)
       :For call :In Refused
           T.Eq(call(11 'Sqlite3 error: SQLITE_MISUSE'))(call(Outcome call))
       :EndFor
@@ -195,6 +196,8 @@
       r,←⊂'sqlite3_column_name' 'column_name H 0'
       r,←⊂'sqlite3_column_decltype' 'column_decltype H 0'
       r,←⊂'sqlite3_clear_bindings' 'clear_bindings H'
+      r,←⊂'sqlite3apl_db_config' 'db_config H 1002 ¯1'
+      r,←⊂'sqlite3apl_db_config' 'enable_load_extension H 0'
     ∇
 
     ∇ Test_a_null_handle_never_reaches_sqlite3;a;call;cfn;en;ns
@@ -208,7 +211,7 @@
       a.init T.Lib T.Shim
       a.F←{0}
       a.DB←a.open':memory:'
-      T.Eq 17(≢Spied)
+      T.Eq 19(≢Spied)
       :For (cfn call) :In Spied
           T.Eq(cfn 3)(cfn(⌊⊃a.⎕NC⊂cfn))
           a.⍎cfn,'←{''reached''⎕SIGNAL 99}'

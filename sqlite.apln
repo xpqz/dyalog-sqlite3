@@ -63,6 +63,12 @@
     (SQLITE_DBSTATUS_LOOKASIDE_USED SQLITE_DBSTATUS_CACHE_USED SQLITE_DBSTATUS_SCHEMA_USED SQLITE_DBSTATUS_STMT_USED SQLITE_DBSTATUS_LOOKASIDE_HIT SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL SQLITE_DBSTATUS_CACHE_HIT SQLITE_DBSTATUS_CACHE_MISS SQLITE_DBSTATUS_CACHE_WRITE SQLITE_DBSTATUS_DEFERRED_FKS SQLITE_DBSTATUS_CACHE_USED_SHARED SQLITE_DBSTATUS_CACHE_SPILL) ← ⍳13
     (SQLITE_STMTSTATUS_FULLSCAN_STEP SQLITE_STMTSTATUS_SORT SQLITE_STMTSTATUS_AUTOINDEX SQLITE_STMTSTATUS_VM_STEP SQLITE_STMTSTATUS_REPREPARE SQLITE_STMTSTATUS_RUN SQLITE_STMTSTATUS_FILTER_MISS SQLITE_STMTSTATUS_FILTER_HIT SQLITE_STMTSTATUS_MEMUSED) ← (1+⍳8),99
 
+    ⍝ Connection settings for db_config:
+    ⍝ https://www.sqlite.org/c3ref/c_dbconfig_defensive.html
+    ⍝ 1000 (MAINDBNAME) and 1001 (LOOKASIDE) take other arguments and are
+    ⍝ not offered.
+    (SQLITE_DBCONFIG_ENABLE_FKEY SQLITE_DBCONFIG_ENABLE_TRIGGER SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE SQLITE_DBCONFIG_ENABLE_QPSG SQLITE_DBCONFIG_TRIGGER_EQP SQLITE_DBCONFIG_RESET_DATABASE SQLITE_DBCONFIG_DEFENSIVE SQLITE_DBCONFIG_WRITABLE_SCHEMA SQLITE_DBCONFIG_LEGACY_ALTER_TABLE SQLITE_DBCONFIG_DQS_DML SQLITE_DBCONFIG_DQS_DDL SQLITE_DBCONFIG_ENABLE_VIEW SQLITE_DBCONFIG_LEGACY_FILE_FORMAT SQLITE_DBCONFIG_TRUSTED_SCHEMA SQLITE_DBCONFIG_STMT_SCANSTATUS SQLITE_DBCONFIG_REVERSE_SCANORDER SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE SQLITE_DBCONFIG_ENABLE_COMMENTS SQLITE_DBCONFIG_FP_DIGITS) ← 1002+⍳22
+
     ∇ r←dylibext plat
       ⍝ ⎕NA adds no extension of its own, and the Dyalog helper library
       ⍝ carrying MEMCPY, STRLEN and STRNCPY is named differently on every
@@ -262,7 +268,7 @@
       r,←'sqlite3apl_busy_addr' 'sqlite3apl_update_addr' 'sqlite3apl_commit_addr'
       r,←'sqlite3apl_rollback_addr' 'sqlite3apl_version_addr'
       r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
-      r,←⊂'sqlite3apl_generation'
+      r,←'sqlite3apl_generation' 'sqlite3apl_db_config'
     ∇
 
     ∇ init arg;lib;msg;shim
@@ -831,6 +837,12 @@
 
       ⍝ uintptr_t sqlite3apl_version_addr(void)
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
+
+      ⍝ int sqlite3apl_db_config(sqlite3 *db, int op, int val, int *out)
+      ⍝ sqlite3_db_config is variadic, and where C passes variadic
+      ⍝ arguments differently from named ones a fixed ⎕NA declaration of
+      ⍝ it puts them where sqlite3 does not look.
+      ⎕NA'I4 ',shim,'|sqlite3apl_db_config P I4 I4 >I4'
 
       ⍝ uintptr_t sqlite3apl_generation(void)
       ⍝ A fresh number per init, counted in the shim because an APL
@@ -1448,10 +1460,13 @@
     ∇
 
     ∇ {r}←enable_load_extension arg;db;onoff;⎕CT;⎕DCT;⎕FR
-      ⍝ enable_load_extension (db onoff) lets this connection load
-      ⍝ extensions, or stops it. It is off until asked for: an extension
-      ⍝ is native code run inside this process. While it is on, SQL run on
-      ⍝ the connection can load one too, through load_extension().
+      ⍝ enable_load_extension (db onoff) lets load_extension load into
+      ⍝ this connection, or stops it. It is off until asked for: an
+      ⍝ extension is native code run inside this process. The SQL function
+      ⍝ load_extension() stays off either way, so SQL text cannot load
+      ⍝ one. sqlite3_enable_load_extension would turn that on as well,
+      ⍝ which is why the setting goes through sqlite3_db_config, and so
+      ⍝ through the shim.
       :If (istext arg)∨(1≠≢⍴arg)∨2≠≢arg
           'enable_load_extension takes (db onoff)'⎕SIGNAL 8
       :EndIf
@@ -1467,8 +1482,43 @@
       :EndIf
       chkdb db
       chkloadext'enable_load_extension'
-      r←sqlite3_enable_load_extension db onoff
-      db errdb r
+      chkshim'enable_load_extension'
+      r←⊃sqlite3apl_db_config db SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION onoff 0
+      ⍝ sqlite3_db_config records no message on the connection.
+      0 errdb r
+    ∇
+
+    ∇ r←db_config arg;db;op;rc;val
+      ⍝ db_config (db op val) changes one of this connection's
+      ⍝ SQLITE_DBCONFIG_* settings and answers what it is afterwards. A
+      ⍝ val of 1 turns a setting on, 0 turns it off and ¯1 only reads it.
+      ⍝ SQLITE_DBCONFIG_FP_DIGITS holds a number instead: 4 to 23 sets
+      ⍝ it, anything else only reads it.
+      chkshim'db_config'
+      :If (istext arg)∨(1≠≢⍴arg)∨3≠≢arg
+          'db_config takes (db op val)'⎕SIGNAL 8
+      :EndIf
+      (db op val)←arg
+      :If ~(0=≢⍴db)∧(⎕DR db)∊83 163 323 645 1287 11
+          'db_config: db must be a connection handle'⎕SIGNAL 8
+      :EndIf
+      ⍝ Only the settings that take an integer and answer one. sqlite3
+      ⍝ reads the arguments by what the setting is, so any other would
+      ⍝ have it read a pointer out of an integer.
+      :If ~1 31 isint op
+          'db_config: the setting must be an integer'⎕SIGNAL 8
+      :EndIf
+      :If (op<SQLITE_DBCONFIG_ENABLE_FKEY)∨op>SQLITE_DBCONFIG_FP_DIGITS
+          'db_config: not a setting that takes an integer'⎕SIGNAL 8
+      :EndIf
+      :If ~1 31 isint val
+          'db_config: the value must be an integer'⎕SIGNAL 8
+      :EndIf
+      chkdb db
+      (rc r)←sqlite3apl_db_config db op val 0
+      ⍝ sqlite3 refuses a setting it does not know without recording a
+      ⍝ message, so the connection's text belongs to an earlier call.
+      0 errdb rc
     ∇
 
     ∇ {r}←load_extension arg;db;entry;file;msg;p

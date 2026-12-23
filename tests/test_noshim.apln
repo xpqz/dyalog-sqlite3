@@ -244,16 +244,28 @@
       T.Eq(1 1 1)got
     ∇
 
-    ∇ Test_noshim_load_extension_is_refused_until_enabled;db;got
-      ⍝ The declarations are base ones. No extension is built here: the
-      ⍝ refusal is sqlite3's own and needs no file.
+    ∇ Test_noshim_extension_loading_cannot_be_enabled;db;got
+      ⍝ Enabling goes through the shim, so without one loading stays off:
+      ⍝ load_extension is bound, and the refusal is sqlite3's own.
       db←Fixture
-      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.load_extension ⍵}db'/nonexistent/ext' ''
-      {}sqlite3.enable_load_extension db 1
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.enable_load_extension ⍵}db 1
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.enable_load_extension ⍵}db 0
       got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.load_extension ⍵}db'/nonexistent/ext' ''
       sqlite3.close db
-      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: not authorized')(0⊃got)
-      T.Ok 'enabled, the file is looked for'(∨/'/nonexistent/ext'⍷1⊃1⊃got)
+      T.Eq(8 'enable_load_extension requires the shim: init the library with (lib shim)')(0⊃got)
+      T.Eq(8 'enable_load_extension requires the shim: init the library with (lib shim)')(1⊃got)
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: not authorized')(2⊃got)
+    ∇
+
+    ∇ Test_noshim_db_config_refuses;db;got
+      db←Fixture
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.db_config ⍵}db sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY ¯1
+      ⍝ Before anything else, as every call that needs the shim: bad
+      ⍝ arguments and a NULL connection get the same answer.
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.db_config ⍵}'abc'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0 ''⊣sqlite3.db_config ⍵}0 1002 1
+      sqlite3.close db
+      T.Eq(3⍴⊂8 'db_config requires the shim: init the library with (lib shim)')got
     ∇
 
     ∇ Test_noshim_metadata_of_a_column;db

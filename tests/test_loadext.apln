@@ -61,13 +61,16 @@
 
     ∇ r←Ask(db sql);sh
       ⍝ The one value sql answers, or the fault as (⎕EN message).
+      sh←0
       :Trap 0
           sh←sqlite3.prepare_v2 db sql
           r←⊃,sqlite3.table sh
-          {}sqlite3.finalize sh
       :Else
           r←⎕DMX.EN ⎕DMX.EM
       :EndTrap
+      ⍝ A statement that failed in step is still to be finalized, and
+      ⍝ hands back the step's code.
+      {}{0::0 ⋄ sqlite3.finalize ⍵}sh
     ∇
 
     ∇ Test_an_extension_loads_once_loading_is_enabled;before;db;ext;got;rc
@@ -210,24 +213,70 @@
 
     ∇ Test_noloadext_turns_loading_off;db;got
       ⍝ What open and open_v2 call on a new connection, here on one that
-      ⍝ has loading on, as a library built with it on would hand over.
+      ⍝ has loading on for C and for SQL both, as a library built with it
+      ⍝ on would hand over.
       db←sqlite3.open':memory:'
-      {}sqlite3.enable_load_extension db 1
+      {}sqlite3.sqlite3_enable_load_extension db 1
       got←⊂sqlite3.load_extension Err db'/nonexistent/ext' ''
+      got,←⊂Ask db'SELECT load_extension(''/nonexistent/ext'')'
       sqlite3.noloadext db
       got,←⊂sqlite3.load_extension Err db'/nonexistent/ext' ''
+      got,←⊂Ask db'SELECT load_extension(''/nonexistent/ext'')'
+      ⍝ Off for SQL in its own right, and not only because loading is
+      ⍝ off: enabled again, SQL is still refused.
+      {}sqlite3.enable_load_extension db 1
+      got,←⊂Ask db'SELECT load_extension(''/nonexistent/ext'')'
       sqlite3.close db
       T.Ok 'on: the file is looked for'(∨/'/nonexistent/ext'⍷1⊃0⊃got)
-      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 1⊃got
+      T.Ok 'on: SQL looks for the file too'(∨/'/nonexistent/ext'⍷1⊃1⊃got)
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 2⊃got
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 3⊃got
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 4⊃got
+    ∇
+
+    ∇ Test_enabling_does_not_let_sql_load;db;ext;got
+      ⍝ The control is the same statement once sqlite3's own
+      ⍝ enable_load_extension has been called, which does let SQL load.
+      ext←Built ⍬
+      db←sqlite3.open':memory:'
+      {}sqlite3.enable_load_extension db 1
+      got←⊂Ask db('SELECT load_extension(''',ext,''')')
+      got,←⊂Ask db'SELECT hello()'
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION ¯1
+      {}sqlite3.sqlite3_enable_load_extension db 1
+      {}Ask db('SELECT load_extension(''',ext,''')')
+      got,←⊂Ask db'SELECT hello()'
+      sqlite3.close db
+      {}⎕NDELETE ext
+      11 'Sqlite3 error: SQLITE_ERROR: not authorized'Says 0⊃got
+      T.Ok 'nothing was loaded'(∨/'no such function: hello'⍷1⊃1⊃got)
+      T.Eq 1(2⊃got)
+      T.Eq'hello'(3⊃got)
+    ∇
+
+    ∇ Test_db_config_enables_loading_as_enable_load_extension_does;db;ext;got
+      ext←Built ⍬
+      db←sqlite3.open':memory:'
+      got←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION ¯1
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION 1
+      {}sqlite3.load_extension db ext''
+      got,←⊂Ask db'SELECT hello()'
+      got,←sqlite3.enable_load_extension db 0
+      got,←sqlite3.db_config db sqlite3.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION ¯1
+      sqlite3.close db
+      {}⎕NDELETE ext
+      T.Eq(0 1 'hello' 0 0)got
     ∇
 
     ∇ Test_before_init_the_library_is_not_blamed;a;got;ns
       ⍝ As any other wrapper before init: the binding is not there yet.
       ns←⎕NS''
       a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
-      got←⊂{0::⎕DMX.EN ⋄ 0⊣a.enable_load_extension ⍵}1 1
+      ⍝ Enabling goes through the shim, and no shim is bound yet either.
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣a.enable_load_extension ⍵}1 1
       got,←⊂{0::⎕DMX.EN ⋄ 0⊣a.load_extension ⍵}1 'x' ''
-      T.Eq(6 6)got
+      T.Eq(8 'enable_load_extension requires the shim: init the library with (lib shim)')(0⊃got)
+      T.Eq 6(1⊃got)
     ∇
 
     ∇ Test_cutstr_drops_only_an_incomplete_last_character;all;got;k;s;want
