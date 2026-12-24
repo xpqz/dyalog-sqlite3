@@ -64,6 +64,8 @@ typedef void (*apl_udf_cb)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 #define UDF_TRACE 8
 #define UDF_AUTH 9
 #define UDF_COLLATE 10
+#define UDF_VCONNECT 11
+#define UDF_VFILTER 12
 
 /* The APL relay for user-defined functions. Non-NULL only while an entry
  * point below that was given one is on the stack, and NULL whenever APL is
@@ -324,9 +326,9 @@ static int trace_dispatch(unsigned t, void *c, void *p, void *x) {
  * It is asked while a statement is compiled, and sqlite3apl_prepare_v2 must
  * let it be asked without making compiling a place where a busy handler or a
  * progress handler runs, which with udf_cb set it would be. So that entry
- * point supplies prep_cb, read only by the two dispatchers sqlite3 calls for
- * while it compiles and whose answer it cannot do without: this one and
- * coll_dispatch. Under exec, step and busy_exec the ordinary relay
+ * point supplies prep_cb, read only by what sqlite3 calls for while it
+ * compiles and whose answer it cannot do without: this one, coll_dispatch
+ * and a module's xConnect. Under exec, step and busy_exec the ordinary relay
  * serves. Both are cleared around the APL call: with either left set, SQL the
  * authorizer itself compiles through a raw binding would be relayed through a
  * trampoline that is not the innermost one. */
@@ -682,7 +684,8 @@ int sqlite3apl_create_collation(sqlite3 *db, const char *name, uintptr_t tag) {
 }
 
 /* sqlite3_prepare_v2 with the compile relay live, and not the ordinary one:
- * see prep_cb. An authorizer and a collation are reached through it. A busy
+ * see prep_cb. An authorizer, a collation and a module's connect are
+ * reached through it. A busy
  * handler or progress handler that sqlite3 calls during the compile finds no
  * relay, as it did when compiling was a raw call. */
 int sqlite3apl_prepare_v2(sqlite3 *db, const char *sql, int n,
@@ -779,4 +782,395 @@ int sqlite3apl_busy_exec(sqlite3 *db, const char *sql, void *bcb, void *ucb,
  * (int, int *); the APL side sends no other. */
 int sqlite3apl_db_config(sqlite3 *db, int op, int val, int *out) {
     return sqlite3_db_config(db, op, val, out);
+}
+
+/* A virtual table module whose table is an APL array.
+ *
+ * sqlite3 calls a module in more places than any other registration here:
+ * while a statement is compiled, while it runs, when it is reset or
+ * finalized, when a schema is reloaded, and when the connection closes. Only
+ * the first two have a relay, so only two methods cross into APL. xConnect
+ * asks for the table's declaration and xFilter asks for its rows, which the
+ * APL side copies into the cursor through the sqlite3apl_vtab_* functions
+ * below. Every other method, and all of the teardown, is answered here from
+ * what the cursor holds.
+ *
+ * The module's context is the registration's tag, carried as the pointer
+ * itself, so there is nothing to free when the module goes.
+ *
+ * Read-only: xUpdate and the transaction methods are absent. */
+struct vt_cell {
+    int type; /* SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_BLOB, or 0 */
+    sqlite3_int64 i;
+    double r;
+    char *p;
+    int n;
+};
+
+struct vt_tab {
+    sqlite3_vtab base;
+    sqlite3 *db;
+    int argc;
+    char **argv;
+};
+
+struct vt_cursor {
+    sqlite3_vtab_cursor base;
+    sqlite3_int64 row;
+    sqlite3_int64 nrow;
+    int ncol;
+    struct vt_cell *cells;
+};
+
+static void vt_clear(struct vt_cursor *c) {
+    sqlite3_int64 i;
+    sqlite3_int64 n = c->nrow * c->ncol;
+
+    if (c->cells) {
+        for (i = 0; i < n; i++) {
+            sqlite3_free(c->cells[i].p);
+        }
+        sqlite3_free(c->cells);
+    }
+    c->cells = 0;
+    c->nrow = 0;
+    c->ncol = 0;
+    c->row = 0;
+}
+
+/* Called by the APL side from inside xFilter's relay, with the cursor that
+ * relay was given. Every cell starts as NULL. */
+int sqlite3apl_vtab_shape(struct vt_cursor *c, sqlite3_int64 nrow, int ncol) {
+    sqlite3_int64 n;
+
+    if (!c || nrow < 0 || ncol < 0) {
+        return SQLITE_MISUSE;
+    }
+    vt_clear(c);
+    n = nrow * ncol;
+    if (n) {
+        c->cells = sqlite3_malloc64((sqlite3_uint64)n * sizeof *c->cells);
+        if (!c->cells) {
+            return SQLITE_NOMEM;
+        }
+        memset(c->cells, 0, (size_t)n * sizeof *c->cells);
+    }
+    c->nrow = nrow;
+    c->ncol = ncol;
+    return SQLITE_OK;
+}
+
+static struct vt_cell *vt_at(struct vt_cursor *c, sqlite3_int64 row, int col) {
+    if (!c || row < 0 || row >= c->nrow || col < 0 || col >= c->ncol) {
+        return 0;
+    }
+    return &c->cells[row * c->ncol + col];
+}
+
+int sqlite3apl_vtab_ints(struct vt_cursor *c, int col, sqlite3_int64 n,
+                         const sqlite3_int64 *rows, const sqlite3_int64 *vals) {
+    sqlite3_int64 k;
+
+    for (k = 0; k < n; k++) {
+        struct vt_cell *x = vt_at(c, rows[k], col);
+        if (!x) {
+            return SQLITE_MISUSE;
+        }
+        x->type = SQLITE_INTEGER;
+        x->i = vals[k];
+    }
+    return SQLITE_OK;
+}
+
+int sqlite3apl_vtab_reals(struct vt_cursor *c, int col, sqlite3_int64 n,
+                          const sqlite3_int64 *rows, const double *vals) {
+    sqlite3_int64 k;
+
+    for (k = 0; k < n; k++) {
+        struct vt_cell *x = vt_at(c, rows[k], col);
+        if (!x) {
+            return SQLITE_MISUSE;
+        }
+        x->type = SQLITE_FLOAT;
+        x->r = vals[k];
+    }
+    return SQLITE_OK;
+}
+
+/* Text or blobs: n values end to end in bytes, lens[k] long each. Each is
+ * copied; vt_clear frees the copies. */
+int sqlite3apl_vtab_bytes(struct vt_cursor *c, int col, int type,
+                          sqlite3_int64 n, const sqlite3_int64 *rows,
+                          const sqlite3_int64 *lens,
+                          const unsigned char *bytes) {
+    sqlite3_int64 k;
+
+    if (type != SQLITE_TEXT && type != SQLITE_BLOB) {
+        return SQLITE_MISUSE;
+    }
+    for (k = 0; k < n; k++) {
+        struct vt_cell *x = vt_at(c, rows[k], col);
+        if (!x || lens[k] < 0 || lens[k] > 0x7fffffff) {
+            return SQLITE_MISUSE;
+        }
+        sqlite3_free(x->p);
+        /* One more than the length: sqlite3_malloc64(0) answers NULL. */
+        x->p = sqlite3_malloc64((sqlite3_uint64)lens[k] + 1);
+        if (!x->p) {
+            x->type = 0;
+            return SQLITE_NOMEM;
+        }
+        memcpy(x->p, bytes, (size_t)lens[k]);
+        x->n = (int)lens[k];
+        x->type = type;
+        bytes += lens[k];
+    }
+    return SQLITE_OK;
+}
+
+static void vt_tab_free(struct vt_tab *t) {
+    int i;
+
+    if (t->argv) {
+        for (i = 0; i < t->argc; i++) {
+            sqlite3_free(t->argv[i]);
+        }
+        sqlite3_free(t->argv);
+    }
+    sqlite3_free(t);
+}
+
+/* How many of a connection's xConnect calls are inside their APL function.
+ * sqlite3 goes on using a module after its xConnect returns, so one
+ * replaced or deleted meanwhile is freed under it. The count is client data
+ * of the connection, allocated and freed by sqlite3: a copy of the bindings
+ * on a shim at another path is another image with other statics, but it
+ * reaches the same connection. */
+#define VT_COUNT_KEY "sqlite3apl_connecting"
+
+static int *vt_count(sqlite3 *db, int make) {
+    int *n = sqlite3_get_clientdata(db, VT_COUNT_KEY);
+
+    if (!n && make) {
+        n = sqlite3_malloc((int)sizeof *n);
+        if (n) {
+            *n = 0;
+            /* On failure sqlite3 has already called the destructor. */
+            if (sqlite3_set_clientdata(db, VT_COUNT_KEY, n, sqlite3_free)
+                != SQLITE_OK) {
+                n = 0;
+            }
+        }
+    }
+    return n;
+}
+
+int sqlite3apl_connecting(sqlite3 *db) {
+    int *n = db ? vt_count(db, 0) : 0;
+
+    return n ? *n : 0;
+}
+
+/* xCreate and xConnect. The APL side is given the arguments, answers the
+ * declaration and hands it to sqlite3_declare_vtab itself, which has to
+ * happen inside this call. It writes 0 to the status slot only when all of
+ * that worked. The arguments are copied because xFilter passes them on. */
+static int vt_connect(sqlite3 *db, void *aux, int argc,
+                      const char *const *argv, sqlite3_vtab **out,
+                      char **err) {
+    apl_udf_cb ucb = udf_cb;
+    apl_udf_cb pcb = prep_cb;
+    apl_udf_cb cb = ucb ? ucb : pcb;
+    uintptr_t pack[2];
+    volatile int status = 1;
+    _Static_assert(sizeof(status) == 4, "APL pokes this 4 bytes wide");
+    struct vt_tab *t;
+    int *n;
+    int i;
+
+    *out = 0;
+    if (!cb) {
+        *err = sqlite3_mprintf("the module's APL functions cannot be reached "
+                               "from a raw sqlite3 call");
+        return SQLITE_ERROR;
+    }
+    pack[0] = (uintptr_t)argc;
+    pack[1] = (uintptr_t)argv;
+    n = vt_count(db, 1);
+    if (!n) {
+        return SQLITE_NOMEM;
+    }
+    udf_cb = 0;
+    prep_cb = 0;
+    ++*n;
+    cb((uintptr_t)aux, (uintptr_t)(void *)&status, (uintptr_t)(void *)pack,
+       UDF_VCONNECT);
+    --*n;
+    udf_cb = ucb;
+    prep_cb = pcb;
+    if (status != 0) {
+        return SQLITE_ERROR;
+    }
+    t = sqlite3_malloc((int)sizeof *t);
+    if (!t) {
+        return SQLITE_NOMEM;
+    }
+    memset(t, 0, sizeof *t);
+    t->db = db;
+    t->argv = sqlite3_malloc64((sqlite3_uint64)(argc + 1) * sizeof *t->argv);
+    if (!t->argv) {
+        sqlite3_free(t);
+        return SQLITE_NOMEM;
+    }
+    for (i = 0; i < argc; i++) {
+        t->argv[i] = sqlite3_mprintf("%s", argv[i]);
+        if (!t->argv[i]) {
+            t->argc = i;
+            vt_tab_free(t);
+            return SQLITE_NOMEM;
+        }
+    }
+    t->argc = argc;
+    *out = &t->base;
+    return SQLITE_OK;
+}
+
+static int vt_disconnect(sqlite3_vtab *v) {
+    vt_tab_free((struct vt_tab *)v);
+    return SQLITE_OK;
+}
+
+/* One plan: a full scan. No constraint is taken, so sqlite3 does all the
+ * filtering and the APL side is never asked to reproduce its comparisons. */
+static int vt_best_index(sqlite3_vtab *v, sqlite3_index_info *info) {
+    (void)v;
+    info->estimatedCost = 1000000.0;
+    info->estimatedRows = 1000000;
+    return SQLITE_OK;
+}
+
+static int vt_open(sqlite3_vtab *v, sqlite3_vtab_cursor **out) {
+    struct vt_cursor *c = sqlite3_malloc((int)sizeof *c);
+
+    (void)v;
+    if (!c) {
+        return SQLITE_NOMEM;
+    }
+    memset(c, 0, sizeof *c);
+    *out = &c->base;
+    return SQLITE_OK;
+}
+
+static int vt_close(sqlite3_vtab_cursor *cur) {
+    vt_clear((struct vt_cursor *)cur);
+    sqlite3_free(cur);
+    return SQLITE_OK;
+}
+
+/* The APL side is given the cursor and the table's arguments, fills the
+ * cursor, and writes 0 to the status slot only when
+ * the rows are all in. Anything else leaves the cursor empty. */
+static int vt_filter(sqlite3_vtab_cursor *cur, int num, const char *str,
+                     int argc, sqlite3_value **argv) {
+    struct vt_cursor *c = (struct vt_cursor *)cur;
+    struct vt_tab *t = (struct vt_tab *)cur->pVtab;
+    apl_udf_cb cb = udf_cb;
+    uintptr_t pack[4];
+    volatile int status = 1;
+    _Static_assert(sizeof(status) == 4, "APL pokes this 4 bytes wide");
+
+    (void)num;
+    (void)str;
+    (void)argc;
+    (void)argv;
+    vt_clear(c);
+    if (!cb) {
+        sqlite3_free(t->base.zErrMsg);
+        t->base.zErrMsg =
+            sqlite3_mprintf("the module's APL functions cannot be reached "
+                            "from a raw sqlite3 call");
+        return SQLITE_ERROR;
+    }
+    pack[0] = (uintptr_t)(void *)c;
+    pack[1] = (uintptr_t)t->argc;
+    pack[2] = (uintptr_t)t->argv;
+    pack[3] = (uintptr_t)(void *)t->db;
+    udf_cb = 0;
+    cb(0, (uintptr_t)(void *)&status, (uintptr_t)(void *)pack, UDF_VFILTER);
+    udf_cb = cb;
+    if (status != 0) {
+        vt_clear(c);
+        return SQLITE_ERROR;
+    }
+    c->row = 0;
+    return SQLITE_OK;
+}
+
+static int vt_next(sqlite3_vtab_cursor *cur) {
+    ((struct vt_cursor *)cur)->row++;
+    return SQLITE_OK;
+}
+
+static int vt_eof(sqlite3_vtab_cursor *cur) {
+    struct vt_cursor *c = (struct vt_cursor *)cur;
+
+    return c->row >= c->nrow;
+}
+
+/* A column past what the APL side supplied reads as NULL. */
+static int vt_column(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col) {
+    struct vt_cursor *c = (struct vt_cursor *)cur;
+    struct vt_cell *x = vt_at(c, c->row, col);
+
+    if (!x) {
+        sqlite3_result_null(ctx);
+        return SQLITE_OK;
+    }
+    switch (x->type) {
+    case SQLITE_INTEGER:
+        sqlite3_result_int64(ctx, x->i);
+        break;
+    case SQLITE_FLOAT:
+        sqlite3_result_double(ctx, x->r);
+        break;
+    case SQLITE_TEXT:
+        sqlite3_result_text(ctx, x->p, x->n, SQLITE_TRANSIENT);
+        break;
+    case SQLITE_BLOB:
+        sqlite3_result_blob(ctx, x->p, x->n, SQLITE_TRANSIENT);
+        break;
+    default:
+        sqlite3_result_null(ctx);
+    }
+    return SQLITE_OK;
+}
+
+static int vt_rowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *out) {
+    *out = ((struct vt_cursor *)cur)->row;
+    return SQLITE_OK;
+}
+
+/* xCreate is xConnect, which makes the module usable both by its own name,
+ * with no CREATE VIRTUAL TABLE, and through one. */
+static const sqlite3_module vt_module = {
+    .iVersion = 0,
+    .xCreate = vt_connect,
+    .xConnect = vt_connect,
+    .xBestIndex = vt_best_index,
+    .xDisconnect = vt_disconnect,
+    .xDestroy = vt_disconnect,
+    .xOpen = vt_open,
+    .xClose = vt_close,
+    .xFilter = vt_filter,
+    .xNext = vt_next,
+    .xEof = vt_eof,
+    .xColumn = vt_column,
+    .xRowid = vt_rowid,
+};
+
+int sqlite3apl_create_module(sqlite3 *db, const char *name, uintptr_t tag) {
+    if (!db) {
+        return SQLITE_MISUSE;
+    }
+    return sqlite3_create_module_v2(db, name, &vt_module, (void *)tag, 0);
 }

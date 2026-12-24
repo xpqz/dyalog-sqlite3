@@ -31,8 +31,8 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
    that outlives the call that received it, which is what sqlite3 stores
    for a callback, so a small shim under `c/` holds it. It is needed for
    the callback features (user-defined and aggregate SQL functions,
-   registered busy handlers, the change hooks, collations and
-   authorizers) and for
+   registered busy handlers, the change hooks, collations,
+   authorizers and virtual tables) and for
    `db_config`
    and `enable_load_extension`, whose C function takes a variable
    argument list. Every other part of the binding works without it. The
@@ -61,7 +61,7 @@ lib ← '/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib'
    `delete_function`, `busy_handler`, `delete_busy_handler`, the three
    `*_hook` calls, their three `delete_*_hook` counterparts,
    `busy_exec`, `create_collation`, `delete_collation`,
-   `set_authorizer`, `delete_authorizer`, `db_config` and
+   `create_module`, `delete_module`, `set_authorizer`, `delete_authorizer`, `db_config` and
    `enable_load_extension` each signal a
    caller fault naming the shim.
    `sqlite3.has_shim` is 1 when a shim is loaded.
@@ -602,6 +602,58 @@ definition and in an index.
   `SQLITE_CONSTRAINT` from a statement that finished and was refused its
   commit, and the collation can be neither replaced nor deleted.
 
+## Virtual tables
+
+`create_module` makes an APL matrix queryable as a table. The table is
+read-only.
+
+```apl
+      db ← sqlite3.open ':memory:'
+      Decl ← {'CREATE TABLE x(n INTEGER, square INTEGER)'}
+      Rows ← {↑{⍵,⍵×⍵}¨1 2 3 4 5}
+      sqlite3.create_module db 'squares' 'Decl' 'Rows'
+      sh ← sqlite3.prepare_v2 db 'SELECT square FROM squares WHERE n > 3'
+      sqlite3.table sh
+16
+25
+      sqlite3.finalize sh
+```
+
+- `create_module (db name connect rows)`: `connect` and `rows` are APL
+  expressions on the same terms as every other callback here, each
+  called monadically. `delete_module (db name)` removes the module.
+  Both need the shim. Names match without regard to ASCII case, and
+  registering a name again replaces it. Both are refused on a
+  connection while one of its modules is inside `connect`.
+- The module is a table by its own name, and `CREATE VIRTUAL TABLE t
+  USING name(args)` makes further tables from it.
+- `connect args` answers the table's declaration, a `CREATE TABLE`
+  statement that names the columns. `args` is what sqlite3 gives a
+  module: its name, the database name, the table name, then each
+  argument of `CREATE VIRTUAL TABLE` as written.
+- `rows args` answers the whole table: a matrix with one row per row
+  and one column per declared column, in the values `bind` takes
+  (`⎕NULL`, numbers, character vectors, byte vectors). A column past
+  the matrix reads as NULL. The rowid is the row's position, from 0.
+- `rows` is told nothing of the statement. sqlite3 does all the
+  filtering, so a `WHERE` clause never changes what `rows` must answer.
+- `rows` is asked each time the table is scanned, so once for each row
+  it is joined to, and the shim copies what it answers.
+- `connect` is asked while a statement is compiled, under `exec`,
+  `step`, `busy_exec` and `prepare_v2`, and `rows` while it runs,
+  under the first three. A fault in
+  either, or an answer of the wrong kind, fails the statement and
+  reaches the caller with its own `⎕EN`.
+- Under a raw `sqlite3_*` call neither can be asked, and the statement
+  fails with `SQLITE_ERROR` and a message saying so.
+- A table finds its module by connection and name each time it is
+  scanned. After `delete_module`, or after the library is initialised
+  again, a table already made from the module fails with a message
+  saying the registration is stale, or with sqlite3's `no such
+  module` once it has read the schema again, until that name is
+  registered again on that connection. Registering the name again changes what
+  tables already made from it answer.
+
 ## Authorizers
 
 `set_authorizer` asks an APL function, while each statement on a
@@ -1096,12 +1148,14 @@ prints nothing, and callers who want the code assign it or prefix with
 `busy_handler`, `delete_busy_handler`, `create_function`,
 `create_aggregate`, `delete_function`, `blob_write`, `blob_reopen`,
 `blob_close`, `backup_finish`, `enable_load_extension`,
-`load_extension`, `create_collation` and `delete_collation`.
+`load_extension`, `create_collation`, `delete_collation`,
+`create_module` and `delete_module`.
 
 Shy does not mean unchecked. The `bind_*` family, `busy_timeout`,
 `extended_result_codes`, `busy_handler`, `delete_busy_handler`,
 `blob_write`, `blob_reopen`, `enable_load_extension`,
-`load_extension`, `create_collation`, `delete_collation` and the
+`load_extension`, `create_collation`, `delete_collation`,
+`create_module`, `delete_module` and the
 function registration calls route a
 non-`SQLITE_OK` code through
 sqlite3's own error message and SIGNAL it, so their shy result is a

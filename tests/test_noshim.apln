@@ -345,6 +345,15 @@
       sqlite3.close db
     ∇
 
+    ∇ Test_noshim_module_refuses;db;got
+      db←Fixture
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_module ⍵}db'm' '{0}' '{0}'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_module ⍵}db'm'
+      sqlite3.close db
+      T.Eq(8 'create_module requires the shim: init the library with (lib shim)')(0⊃got)
+      T.Eq(8 'delete_module requires the shim: init the library with (lib shim)')(1⊃got)
+    ∇
+
     ∇ Test_noshim_collation_refuses;db;got
       db←Fixture
       got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_collation ⍵}db'c' '{0}'

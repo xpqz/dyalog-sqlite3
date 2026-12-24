@@ -1,0 +1,939 @@
+:Namespace test_module
+⍝ sqlite3_create_module_v2: a read-only virtual table whose rows are an
+⍝ APL matrix.
+⍝
+⍝ sqlite3 calls a module while a statement is compiled, while it runs,
+⍝ when it is reset or finalized and when the connection closes. Only two
+⍝ of those calls reach APL: connect, for the declaration, and rows, for
+⍝ the table. The shim answers the rest from a copy of the rows. So the
+⍝ tests go by route: each of the two under every entry point that can
+⍝ reach it, and with no relay, a stale registration, a fault and a wrong
+⍝ answer.
+⍝
+⍝ sqlite3 and T are injected by T.Run.
+
+    ⎕IO←0 ⋄ ⎕ML←1
+
+    Seen←⍬
+    Calls←0
+    Inner←⍬
+    Conn←0
+    Lib←0
+    Deep←⍬
+    Table←0 3⍴0
+
+    ∇ r←Decl args
+      Seen,←⊂args
+      r←'CREATE TABLE x(a, b, c)'
+    ∇
+
+    ∇ r←Rows args
+      Calls+←1
+      r←Table
+    ∇
+
+    ∇ r←ChangingRows args
+      ⍝ One long text and one long blob, different each time it is asked.
+      Calls+←1
+      r←1 2⍴((50⍴'zma'[3|Calls-1]),'-text')(50⍴122 109 97[3|Calls-1])
+    ∇
+
+    ∇ r←ArgsDecl args
+      r←'CREATE TABLE x(arg TEXT)'
+    ∇
+
+    ∇ r←ArgsRows w
+      ⍝ One row per argument sqlite3 gave the table.
+      r←⍪w
+    ∇
+
+    ∇ r←HalfBadRows w
+      ⍝ The second row holds a value sqlite3 cannot.
+      r←3 2⍴1 2 3(2 2⍴⍳4)5 6
+    ∇
+
+    ∇ r←BoomDecl args
+      'boom'⎕SIGNAL 99
+    ∇
+
+    ∇ r←BoomRows w
+      'boom'⎕SIGNAL 99
+    ∇
+
+    ∇ r←NumberDecl args
+      r←42
+    ∇
+
+    ∇ r←BadSqlDecl args
+      r←'this is not a declaration'
+    ∇
+
+    ∇ r←VectorRows w
+      r←1 2 3
+    ∇
+
+    ∇ r←NestedRows w
+      r←1 2⍴1(2 3⍴⍳6)
+    ∇
+
+    ∇ r←NestedSql w
+      ⍝ Asks another connection, through the binding, once.
+      :If 0=≢Inner
+          Inner←Ask Conn'SELECT count(*) FROM t'
+      :EndIf
+      r←Table
+    ∇
+
+    ∇ r←RawSql w;msg;rc
+      ⍝ Asks for this same module through the raw C call, once.
+      :If 0=≢Inner
+          (rc msg)←sqlite3.sqlite3_exec Conn'SELECT * FROM m' 0 0 1
+          sqlite3.sqlite3_free msg
+          Inner←,rc
+      :EndIf
+      r←Table
+    ∇
+
+    ∇ r←RawDecl args;msg;rc
+      ⍝ Asks for another module through the raw C call, once. sqlite3
+      ⍝ refuses a table's own connect inside itself before any module
+      ⍝ is called.
+      :If 0=≢Inner
+          (rc msg)←sqlite3.sqlite3_exec Conn'SELECT * FROM other' 0 0 1
+          sqlite3.sqlite3_free msg
+          Inner←,rc
+      :EndIf
+      r←'CREATE TABLE x(a, b, c)'
+    ∇
+
+    ∇ r←MeddlingDecl args
+      ⍝ Tries to replace and to delete a module from inside connect.
+      :If 0=≢Inner
+          Inner←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ Lib.create_module ⍵}Conn'm' 'Decl' 'Rows'
+          Inner,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ Lib.delete_module ⍵}Conn'm'
+      :EndIf
+      r←'CREATE TABLE x(a, b, c)'
+    ∇
+
+    ∇ r←MeddlingRows w
+      ⍝ Replaces its own module, then deletes it, while being scanned.
+      :If 0=≢Inner
+          Inner←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_module ⍵}Conn'm' 'Decl' 'Rows'
+          Inner,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_module ⍵}Conn'm'
+      :EndIf
+      r←Table
+    ∇
+
+    ∇ r←TempFile name
+      r←2 ⎕NQ'.' 'GetEnvironment' 'TMPDIR'
+      :If 0=≢r
+          r←'/tmp'
+      :EndIf
+      r←r,('/'≠⊃⌽r)/'/'
+      r←r,name
+      {}⎕NDELETE⍠1⊢r
+      {}⎕NDELETE⍠1⊢r,'-journal'
+    ∇
+
+    ∇ r←Ask(db sql);sh
+      ⍝ The rows sql answers, as a matrix, or the fault as (⎕EN message).
+      sh←0
+      :Trap 0
+          sh←sqlite3.prepare_v2 db sql
+          r←sqlite3.table sh
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+      :If sh≠0
+          {}{0::0 ⋄ sqlite3.finalize ⍵}sh
+      :EndIf
+    ∇
+
+    ∇ r←Run(db sql)
+      ⍝ 0, or the fault as (⎕EN message).
+      r←0
+      :Trap 0
+          sqlite3.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←RunIn(a db sql)
+      r←0
+      :Trap 0
+          a.exec db sql
+      :Else
+          r←⎕DMX.EN ⎕DMX.EM
+      :EndTrap
+    ∇
+
+    ∇ r←Raw(db sql);msg;rc
+      ⍝ The result code and message of sql through the raw C call.
+      (rc msg)←sqlite3.sqlite3_exec db sql 0 0 1
+      r←rc(sqlite3.cstr msg)
+      sqlite3.sqlite3_free msg
+    ∇
+
+    ∇ r←SlotsOn db;e
+      ⍝ Module registrations naming this connection.
+      r←0
+      :For e :In sqlite3.hook_reg
+          :If 0≠≢e
+              :If db≡0⊃e
+                  r+←sqlite3.UDF_VCONNECT≡⊃1⊃e
+              :EndIf
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ r←Used
+      r←⊃sqlite3.status sqlite3.SQLITE_STATUS_MEMORY_USED 0
+    ∇
+
+    ∇ db←Open
+      db←sqlite3.open':memory:'
+      Seen←⍬ ⋄ Calls←0 ⋄ Inner←⍬
+      Table←3 3⍴1 'one' 1.5 2 'two' 2.5 3 'three' 3.5
+    ∇
+
+    STALE←11 'stale module registration: the module is not registered, or the library was initialised again after it was'
+    NORELAY←'the module''s APL functions cannot be reached from a raw sqlite3 call'
+
+    ∇ Test_a_module_is_a_table_by_its_own_name;db;got
+      db←Open
+      got←⊂sqlite3.create_module db'm' 'Decl' 'Rows'
+      got,←⊂Ask db'SELECT a, b, c FROM m'
+      got,←⊂Ask db'SELECT b FROM m WHERE a > 1 ORDER BY a DESC'
+      sqlite3.close db
+      T.Eq sqlite3.SQLITE_OK(0⊃got)
+      T.Eq Table(1⊃got)
+      T.Eq(2 1⍴'three' 'two')(2⊃got)
+    ∇
+
+    ∇ Test_every_storage_class_arrives_as_it_was_given;db;got
+      db←Open
+      Table←1 7⍴(2*62)¯1.25 'é日' ''(1 2 255)⎕NULL('a',(⎕UCS 0),'b')
+      {}sqlite3.create_module db'm' 'SevenDecl' 'Rows'
+      got←⊂Ask db'SELECT a, b, c, d, e, f, g FROM m'
+      got,←⊂Ask db'SELECT typeof(a), typeof(b), typeof(c), typeof(d), typeof(e), typeof(f), length(CAST(g AS BLOB)) FROM m'
+      sqlite3.close db
+      T.Eq(,Table)(,0⊃got)
+      T.Eq('integer' 'real' 'text' 'text' 'blob' 'null' 3)(,1⊃got)
+    ∇
+
+    ∇ r←SevenDecl args
+      r←'CREATE TABLE x(a, b, c, d, e, f, g)'
+    ∇
+
+    ∇ Test_a_column_holds_values_of_any_class;db;got
+      db←Open
+      Table←4 1⍴1 'two' 3.5 ⎕NULL
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←Ask db'SELECT typeof(a), typeof(b) FROM m'
+      sqlite3.close db
+      T.Eq(4 2⍴'integer' 'null' 'text' 'null' 'real' 'null' 'null' 'null')got
+    ∇
+
+    ∇ Test_a_table_with_no_rows;db;got
+      db←Open
+      Table←0 3⍴0
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←⊂Ask db'SELECT count(*) FROM m'
+      got,←Calls
+      sqlite3.close db
+      T.Eq(1 1⍴0)(0⊃got)
+      T.Eq 1(1⊃got)
+    ∇
+
+    ∇ Test_the_rowid_is_the_row_number;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←Ask db'SELECT rowid, a FROM m'
+      sqlite3.close db
+      T.Eq(3 2⍴0 1 1 2 2 3)got
+    ∇
+
+    ∇ Test_connect_is_given_the_arguments_sqlite3_gives_a_module;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'ArgsDecl' 'ArgsRows'
+      got←⊂Ask db'SELECT arg FROM m'
+      got,←⊂Run db'CREATE VIRTUAL TABLE v USING m(alpha, ''two words'')'
+      got,←⊂Ask db'SELECT arg FROM v'
+      got,←⊂Run db'DROP TABLE v'
+      got,←⊂⊃Ask db'SELECT arg FROM v'
+      sqlite3.close db
+      T.Eq(⍪(,'m')'main'(,'m'))(0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq(⍪(,'m')'main'(,'v')'alpha' '''two words''')(2⊃got)
+      T.Eq 0(3⊃got)
+      T.Eq 11(4⊃got)
+    ∇
+
+    ∇ Test_sqlite3_does_all_the_filtering;db;got;qs;want
+      ⍝ rows is given the arguments and nothing of the statement, answers
+      ⍝ the whole table once, and sqlite3 picks the rows.
+      db←Open
+      qs←'b = ''two''' 'a IN (1, 3)' '(a = 1 AND b = ''one'') OR (a = 2 AND b = ''two'')'
+      qs,←'b = ''TWO'' COLLATE NOCASE' 'c = 9e999' 'rowid = 2' 'a = NULL' 'a > 1 AND c < 3'
+      want←(⍪2)(⍪1 3)(⍪1 2)(⍪2)(0 1⍴0)(⍪3)(0 1⍴0)(⍪2)
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←{Ask db('SELECT a FROM m WHERE ',⍵,' ORDER BY a')}¨qs
+      got,←Calls
+      sqlite3.close db
+      T.Eq(,¨want)(,¨¯1↓got)
+      T.Eq(≢qs)(⊃⌽got)
+    ∇
+
+    ∇ Test_rows_is_asked_once_for_each_scan_of_a_join;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      sqlite3.exec db'CREATE TABLE n (k)'
+      sqlite3.exec db'INSERT INTO n VALUES (1), (2), (3)'
+      got←⊂Ask db'SELECT k, count(*) FROM n CROSS JOIN m WHERE m.a >= n.k GROUP BY k'
+      got,←Calls
+      sqlite3.close db
+      T.Eq(3 2⍴1 3 2 2 3 1)(0⊃got)
+      T.Eq 3(1⊃got)
+    ∇
+
+    ∇ Test_a_value_read_from_one_scan_outlives_the_next;db;got
+      ⍝ max keeps the text of the first scan while two more scans free
+      ⍝ and refill the cursor.
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'ChangingRows'
+      sqlite3.exec db'CREATE TABLE o (k)'
+      sqlite3.exec db'INSERT INTO o VALUES (3), (2), (1)'
+      got←⊂Ask db'SELECT max((SELECT a FROM m WHERE o.k = o.k)) FROM o'
+      got,←Calls
+      Calls←0
+      got,←⊂Ask db'SELECT max((SELECT b FROM m WHERE o.k = o.k)) FROM o'
+      got,←Calls
+      sqlite3.close db
+      T.Eq(1 1⍴⊂(50⍴'z'),'-text')(0⊃got)
+      T.Eq 3(1⊃got)
+      T.Eq(1 1⍴⊂50⍴122)(2⊃got)
+      T.Eq 3(3⊃got)
+    ∇
+
+    ∇ Test_a_column_past_the_matrix_reads_as_null;db;got
+      db←Open
+      Table←2 2⍴1 2 3 4
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←Ask db'SELECT a, b, c FROM m'
+      sqlite3.close db
+      T.Eq(2 3⍴1 2 ⎕NULL 3 4 ⎕NULL)got
+    ∇
+
+    ∇ Test_exec_step_and_busy_exec_all_reach_it;db;got;sh
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←⊂Run db'CREATE TABLE s1 AS SELECT a FROM m'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣{0}sqlite3.busy_exec ⍵}db'CREATE TABLE s2 AS SELECT a FROM m'
+      sh←sqlite3.prepare_v2 db'SELECT a FROM m'
+      got,←sqlite3.step sh
+      {}sqlite3.finalize sh
+      got,←⊂Ask db'SELECT (SELECT count(*) FROM s1), (SELECT count(*) FROM s2)'
+      sqlite3.close db
+      T.Eq(0 0 sqlite3.SQLITE_ROW)(3↑got)
+      T.Eq(1 2⍴3 3)(3⊃got)
+    ∇
+
+    ∇ Test_a_fault_in_connect_fails_the_statement_and_reaches_the_caller;db;got
+      ⍝ While a statement is compiled, and while CREATE VIRTUAL TABLE
+      ⍝ runs. The module answers again once its function does.
+      db←Open
+      {}sqlite3.create_module db'm' 'BoomDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←⊂Run db'CREATE VIRTUAL TABLE v USING m'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣{0}sqlite3.busy_exec ⍵}db'SELECT a FROM m'
+      got,←Calls
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got,←⊂Ask db'SELECT a FROM m'
+      sqlite3.close db
+      T.Eq(3⍴⊂99 'boom')(3↑got)
+      T.Eq 0(3⊃got)
+      T.Eq(⍪1 2 3)(4⊃got)
+    ∇
+
+    ∇ Test_a_declaration_that_is_not_one_is_refused;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'NumberDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      {}sqlite3.create_module db'm' 'BadSqlDecl' 'Rows'
+      got,←⊂Ask db'SELECT a FROM m'
+      sqlite3.close db
+      T.Eq(8 sqlite3.MODULE_DECL)(0⊃got)
+      T.Eq 11(⊃1⊃got)
+      T.Ok 'sqlite3''s own complaint'(∨/'syntax error'⍷1⊃1⊃got)
+    ∇
+
+    ∇ Test_a_fault_in_rows_fails_the_statement_and_reaches_the_caller;db;got;sh
+      ⍝ Under exec, step and busy_exec. Nothing the statement was to
+      ⍝ make exists, and the module answers again once its function does.
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'BoomRows'
+      got←⊂Run db'CREATE TABLE s1 AS SELECT a FROM m'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ 0⊣{0}sqlite3.busy_exec ⍵}db'CREATE TABLE s2 AS SELECT a FROM m'
+      sh←sqlite3.prepare_v2 db'SELECT a FROM m'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.step ⍵}sh
+      {}{0::0 ⋄ sqlite3.finalize ⍵}sh
+      got,←⊂Ask db'SELECT count(*) FROM sqlite_schema'
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got,←⊂Ask db'SELECT a FROM m'
+      sqlite3.close db
+      T.Eq(3⍴⊂99 'boom')(3↑got)
+      T.Eq(1 1⍴0)(3⊃got)
+      T.Eq(⍪1 2 3)(4⊃got)
+    ∇
+
+    ∇ Test_rows_that_are_not_a_matrix_of_values_are_refused;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'VectorRows'
+      got←⊂Ask db'SELECT a FROM m'
+      {}sqlite3.create_module db'm' 'Decl' 'NestedRows'
+      got,←⊂Ask db'SELECT a FROM m'
+      sqlite3.close db
+      T.Eq(8 sqlite3.MODULE_ROWS)(0⊃got)
+      T.Eq(8 'module rows: row 0 column 1: not a value sqlite3 can hold')(1⊃got)
+    ∇
+
+    ∇ Test_with_no_relay_live_the_statement_fails_and_nothing_is_asked;db;got;sh
+      ⍝ The raw C call compiles and runs with no relay. Compiling asks
+      ⍝ connect; running a statement the binding compiled asks rows.
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←⊂Raw db'SELECT a FROM m'
+      got,←≢Seen
+      sh←sqlite3.prepare_v2 db'SELECT a FROM m'
+      got,←sqlite3.sqlite3_step sh
+      got,←⊂sqlite3.cstr sqlite3.sqlite3_errmsg db
+      got,←Calls
+      {}{0::0 ⋄ sqlite3.finalize ⍵}sh
+      got,←⊂Ask db'SELECT a FROM m'
+      sqlite3.close db
+      T.Eq sqlite3.SQLITE_ERROR(⊃0⊃got)
+      T.Eq NORELAY(1⊃0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq sqlite3.SQLITE_ERROR(2⊃got)
+      T.Eq NORELAY(3⊃got)
+      T.Eq 0(4⊃got)
+      T.Eq(⍪1 2 3)(5⊃got)
+    ∇
+
+    ∇ Test_sql_run_inside_rows_through_the_binding_works;db;got;other
+      db←Open
+      other←sqlite3.open':memory:'
+      sqlite3.exec other'CREATE TABLE t (x)'
+      sqlite3.exec other'INSERT INTO t VALUES (1), (2)'
+      Conn←other
+      {}sqlite3.create_module db'm' 'Decl' 'NestedSql'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←⊂Inner
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(1 1⍴2)(1⊃got)
+    ∇
+
+    ∇ Test_sql_run_raw_inside_rows_finds_no_relay;db;got
+      db←Open
+      Conn←db
+      {}sqlite3.create_module db'm' 'Decl' 'RawSql'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←⊂Inner
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(,sqlite3.SQLITE_ERROR)(1⊃got)
+    ∇
+
+    ∇ Test_sql_run_raw_inside_connect_finds_no_relay;db;got
+      db←Open
+      Conn←db
+      {}sqlite3.create_module db'm' 'RawDecl' 'Rows'
+      {}sqlite3.create_module db'other' 'Decl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←⊂Inner
+      got,←≢Seen
+      ⍝ And where the relay is the one a running statement holds.
+      Inner←⍬
+      got,←⊂Run db'CREATE VIRTUAL TABLE v USING m'
+      got,←⊂Inner
+      got,←≢Seen
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(,sqlite3.SQLITE_ERROR)(1⊃got)
+      T.Eq 0(2⊃got)
+      T.Eq 0(3⊃got)
+      T.Eq(,sqlite3.SQLITE_ERROR)(4⊃got)
+      T.Eq 0(5⊃got)
+    ∇
+
+    ∇ Test_a_module_from_before_the_last_init_fails_and_says_so;a;db;got;ns
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      db←a.open':memory:'
+      Table←3 3⍴⍳9 ⋄ Calls←0 ⋄ Seen←⍬
+      {}a.create_module db'm' 'Decl' 'Rows'
+      a.exec db'CREATE VIRTUAL TABLE v USING m'
+      got←⊂RunIn a db'CREATE TABLE s1 AS SELECT a FROM v'
+      a.init T.Lib T.Shim
+      Calls←0
+      got,←⊂RunIn a db'CREATE TABLE s2 AS SELECT a FROM v'
+      got,←Calls
+      ⍝ The table already connected answers again, with no statement
+      ⍝ between that could have connected it afresh.
+      {}a.create_module db'm' 'Decl' 'Rows'
+      got,←⊂RunIn a db'CREATE TABLE s3 AS SELECT a FROM v'
+      a.close db
+      T.Eq 0(0⊃got)
+      T.Eq STALE(1⊃got)
+      T.Eq 0(2⊃got)
+      T.Eq 0(3⊃got)
+    ∇
+
+    ∇ Test_connect_from_before_the_last_init_fails_and_says_so;a;db;got;ns
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      db←a.open':memory:'
+      Table←3 3⍴⍳9 ⋄ Calls←0 ⋄ Seen←⍬
+      {}a.create_module db'm' 'Decl' 'Rows'
+      a.init T.Lib T.Shim
+      got←⊂RunIn a db'CREATE VIRTUAL TABLE w USING m'
+      got,←≢Seen
+      {}a.create_module db'm' 'Decl' 'Rows'
+      got,←⊂RunIn a db'CREATE VIRTUAL TABLE w USING m'
+      a.close db
+      T.Eq STALE(0⊃got)
+      T.Eq 0(1⊃got)
+      T.Eq 0(2⊃got)
+    ∇
+
+    ∇ Test_a_deleted_module_is_gone_and_its_tables_fail;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      sqlite3.exec db'CREATE VIRTUAL TABLE v USING m'
+      got←⊂sqlite3.delete_module db'M'
+      got,←SlotsOn db
+      got,←⊂Ask db'SELECT a FROM m'
+      got,←⊂Ask db'SELECT a FROM v'
+      ⍝ The slot the module left is the next one handed out.
+      sqlite3.update_hook db'Decl'
+      got,←⊂Ask db'SELECT a FROM v'
+      got,←Calls
+      sqlite3.close db
+      T.Eq(0 0)(2↑got)
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: no such table: m')(2⊃got)
+      T.Eq STALE(3⊃got)
+      T.Eq STALE(4⊃got)
+      T.Eq 0(5⊃got)
+    ∇
+
+    ∇ Test_a_table_never_answers_from_another_module;db;got;other
+      ⍝ Its module deleted, and the slot that was the module's taken by
+      ⍝ a module of another name, then by one on another connection.
+      db←Open
+      other←sqlite3.open':memory:'
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      sqlite3.exec db'CREATE VIRTUAL TABLE v USING m'
+      {}sqlite3.delete_module db'm'
+      {}sqlite3.create_module db'args' 'ArgsDecl' 'ArgsRows'
+      got←⊂Ask db'SELECT * FROM v'
+      {}sqlite3.delete_module db'args'
+      {}sqlite3.create_module other'm' 'ArgsDecl' 'ArgsRows'
+      got,←⊂Ask db'SELECT * FROM v'
+      got,←Calls
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq STALE(0⊃got)
+      T.Eq STALE(1⊃got)
+      T.Eq 0(2⊃got)
+    ∇
+
+    ∇ Test_registering_again_revives_a_table_whatever_slot_it_gets;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      sqlite3.exec db'CREATE VIRTUAL TABLE v USING m'
+      {}sqlite3.delete_module db'm'
+      sqlite3.update_hook db'Decl'
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←Ask db'SELECT a FROM v'
+      sqlite3.close db
+      T.Eq(⍪1 2 3)got
+    ∇
+
+    ∇ Test_a_replaced_module_serves_tables_already_connected;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      sqlite3.exec db'CREATE VIRTUAL TABLE v USING m'
+      got←⊂Ask db'SELECT a FROM v'
+      {}sqlite3.create_module db'm' 'Decl' 'BoomRows'
+      got,←⊂Ask db'SELECT a FROM v'
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(99 'boom')(1⊃got)
+    ∇
+
+    ∇ Test_rows_with_no_rows_of_any_prototype;db;got
+      db←Open
+      Table←0 3⍴⎕NS''
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←Ask db'SELECT count(*) FROM m'
+      sqlite3.close db
+      T.Eq(1 1⍴0)got
+    ∇
+
+    ∇ r←NulDecl args
+      r←'CREATE TABLE x(a)',(⎕UCS 0),'junk'
+    ∇
+
+    ∇ Test_a_nul_in_a_declaration_or_a_deleted_name_is_refused;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'NulDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_module ⍵}db('m',(⎕UCS 0),'x')
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq(8 'module declaration may not contain a NUL character')(0⊃got)
+      T.Eq(8 'module name may not contain a NUL character')(1⊃got)
+      T.Eq 1(2⊃got)
+    ∇
+
+    ∇ Test_a_module_is_not_registered_or_deleted_inside_connect;db;got
+      ⍝ sqlite3 is still using the module that is connecting. Under a
+      ⍝ statement being compiled and under CREATE VIRTUAL TABLE.
+      db←Open
+      Conn←db
+      Lib←sqlite3
+      {}sqlite3.create_module db'm' 'MeddlingDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←Inner
+      Inner←⍬
+      got,←⊂Run db'CREATE VIRTUAL TABLE v USING m'
+      got,←Inner
+      got,←⊂Ask db'SELECT a FROM v'
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(8 'create_module may not be called from inside a module''s connect function')(1⊃got)
+      T.Eq(8 'delete_module may not be called from inside a module''s connect function')(2⊃got)
+      T.Eq 0(3⊃got)
+      T.Eq(8 'create_module may not be called from inside a module''s connect function')(4⊃got)
+      T.Eq(8 'delete_module may not be called from inside a module''s connect function')(5⊃got)
+      T.Eq(⍪1 2 3)(6⊃got)
+    ∇
+
+    ∇ Test_the_refusal_inside_connect_does_not_go_by_the_display_form;a;db;got;ns
+      ns←⎕NS''
+      a←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      a.init T.Lib T.Shim
+      a.⎕DF'another name'
+      db←a.open':memory:'
+      Table←3 3⍴⍳9 ⋄ Calls←0 ⋄ Seen←⍬ ⋄ Inner←⍬
+      Conn←db
+      Lib←a
+      {}a.create_module db'm' 'MeddlingDecl' 'Rows'
+      got←⊂RunIn a db'CREATE TABLE s AS SELECT a FROM m'
+      got,←Inner
+      a.close db
+      a.⎕DF ⎕NULL
+      T.Eq 0(0⊃got)
+      T.Eq(8 'create_module may not be called from inside a module''s connect function')(1⊃got)
+      T.Eq(8 'delete_module may not be called from inside a module''s connect function')(2⊃got)
+    ∇
+
+    ∇ Test_a_copy_of_the_library_on_another_shim_file_is_refused_too;b;db;got;ns;path
+      ⍝ A shim at another path is another image with statics of its own.
+      path←TempFile'sqlite3apl_module_shim.dylib'
+      path ⎕NCOPY T.Shim
+      ns←⎕NS''
+      b←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      b.init T.Lib path
+      db←Open
+      Conn←db
+      Lib←b
+      {}sqlite3.create_module db'm' 'MeddlingDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←Inner
+      sqlite3.close db
+      {}⎕NDELETE⍠1⊢path
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(8 'create_module may not be called from inside a module''s connect function')(1⊃got)
+      T.Eq(8 'delete_module may not be called from inside a module''s connect function')(2⊃got)
+    ∇
+
+    ∇ r←ElsewhereDecl args
+      ⍝ Registers and deletes a module on another connection.
+      :If 0=≢Inner
+          Inner←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_module ⍵}Conn'x' 'Decl' 'Rows'
+          Inner,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_module ⍵}Conn'x'
+      :EndIf
+      r←'CREATE TABLE x(a, b, c)'
+    ∇
+
+    ∇ r←NestingDecl args
+      ⍝ Has another module of the same connection connect and be scanned,
+      ⍝ which also asks that module's rows from inside this connect, and
+      ⍝ only then tries to replace and delete.
+      :If 0=≢Inner
+          Inner←⊂Ask Conn'SELECT count(*) FROM other'
+          Inner,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_module ⍵}Conn'm' 'Decl' 'Rows'
+          Inner,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_module ⍵}Conn'm'
+      :EndIf
+      r←'CREATE TABLE x(a, b, c)'
+    ∇
+
+    ∇ r←MeddlingInConnectRows args
+      Deep←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_module ⍵}Conn'm' 'Decl' 'Rows'
+      Deep,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_module ⍵}Conn'm'
+      r←Table
+    ∇
+
+    ∇ Test_a_connect_that_finished_inside_another_does_not_lift_the_refusal;db;got
+      ⍝ And rows reached from inside a connect is inside that connect.
+      db←Open
+      Conn←db
+      Deep←⍬
+      {}sqlite3.create_module db'other' 'Decl' 'MeddlingInConnectRows'
+      {}sqlite3.create_module db'm' 'NestingDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←Inner
+      got,←Deep
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(1 1⍴3)(1⊃got)
+      T.Eq(8 'create_module may not be called from inside a module''s connect function')(2⊃got)
+      T.Eq(8 'delete_module may not be called from inside a module''s connect function')(3⊃got)
+      T.Eq(8 'create_module may not be called from inside a module''s connect function')(4⊃got)
+      T.Eq(8 'delete_module may not be called from inside a module''s connect function')(5⊃got)
+    ∇
+
+    ∇ Test_another_connection_is_not_refused_while_one_connects;db;got;other
+      db←Open
+      other←sqlite3.open':memory:'
+      Conn←other
+      {}sqlite3.create_module db'm' 'ElsewhereDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←Inner
+      sqlite3.close db
+      sqlite3.close other
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(0 0)(1 2⊃¨⊂got)
+    ∇
+
+    ∇ Test_a_module_may_be_replaced_and_deleted_inside_rows;db;got
+      ⍝ The scan under way keeps its rows; the module is gone after it.
+      db←Open
+      Conn←db
+      {}sqlite3.create_module db'm' 'Decl' 'MeddlingRows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←Inner
+      got,←SlotsOn db
+      got,←⊂Ask db'SELECT a FROM m'
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(0 0 0)(1 2 3⊃¨⊂got)
+      T.Eq(11 'Sqlite3 error: SQLITE_ERROR: no such table: m')(4⊃got)
+    ∇
+
+    ∇ Test_another_instance_of_the_library_is_refused_inside_connect_too;b;db;got;ns
+      ns←⎕NS''
+      b←ns.⎕FIX'file://',T.Root,'/sqlite.apln'
+      b.init T.Lib T.Shim
+      db←Open
+      Conn←db
+      Lib←b
+      {}sqlite3.create_module db'm' 'MeddlingDecl' 'Rows'
+      got←⊂Ask db'SELECT a FROM m'
+      got,←Inner
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq(8 'create_module may not be called from inside a module''s connect function')(1⊃got)
+      T.Eq(8 'delete_module may not be called from inside a module''s connect function')(2⊃got)
+    ∇
+
+    ∇ Test_rows_that_fault_half_way_leave_nothing_of_the_statement;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'HalfBadRows'
+      got←⊂Run db'CREATE TABLE s AS SELECT a FROM m'
+      got,←⊂Ask db'SELECT count(*) FROM sqlite_schema'
+      sqlite3.close db
+      T.Eq(8 'module rows: row 1 column 1: not a value sqlite3 can hold')(0⊃got)
+      T.Eq(1 1⍴0)(1⊃got)
+    ∇
+
+    ∇ Test_deleting_a_name_leaves_the_same_name_on_another_connection;a;b;got
+      a←Open ⋄ b←Open
+      {}sqlite3.create_module a'm' 'Decl' 'Rows'
+      {}sqlite3.create_module b'm' 'Decl' 'Rows'
+      sqlite3.exec b'CREATE VIRTUAL TABLE v USING m'
+      {}sqlite3.delete_module a'm'
+      got←SlotsOn a
+      got,←SlotsOn b
+      got,←⊂Ask b'SELECT a FROM v'
+      sqlite3.close a
+      sqlite3.close b
+      T.Eq(0 1)(2↑got)
+      T.Eq(⍪1 2 3)(2⊃got)
+    ∇
+
+    ∇ Test_an_integer_arrives_exact_at_both_ends_of_its_range;db;got
+      ⍝ Read back as text, where a value that went through a double shows.
+      db←Open
+      Table←1 3⍴(2*62)(¯2*63)(¯1+2*53)
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←Ask db'SELECT CAST(a AS TEXT), CAST(b AS TEXT), CAST(c AS TEXT), typeof(b) FROM m'
+      sqlite3.close db
+      T.Eq(1 4⍴'4611686018427387904' '-9223372036854775808' '9007199254740991' 'integer')got
+    ∇
+
+    ∇ Test_connect_is_asked_again_under_step_when_the_schema_changed;db;got;other;path;sh
+      path←TempFile'sqlite3apl_module_step.db'
+      db←sqlite3.open path
+      Seen←⍬ ⋄ Calls←0 ⋄ Inner←⍬
+      Table←3 3⍴⍳9
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      sqlite3.exec db'CREATE VIRTUAL TABLE v USING m'
+      sh←sqlite3.prepare_v2 db'SELECT a FROM v'
+      got←≢Seen
+      other←sqlite3.open path
+      sqlite3.exec other'CREATE TABLE u (y)'
+      sqlite3.close other
+      got,←sqlite3.step sh
+      got,←≢Seen
+      {}sqlite3.finalize sh
+      sqlite3.close db
+      {}⎕NDELETE⍠1⊢path
+      {}⎕NDELETE⍠1⊢path,'-journal'
+      T.Eq(1 sqlite3.SQLITE_ROW 2)got
+    ∇
+
+    ∇ Test_an_empty_blob_is_a_blob;db;got
+      db←Open
+      Table←1 3⍴(0⍴0)1 2
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←Ask db'SELECT typeof(a), length(a) FROM m'
+      sqlite3.close db
+      T.Eq(1 2⍴'blob' 0)got
+    ∇
+
+    ∇ Test_the_same_name_in_another_case_replaces;db;got
+      db←Open
+      {}sqlite3.create_module db'Mine' 'Decl' 'BoomRows'
+      {}sqlite3.create_module db'MINE' 'Decl' 'Rows'
+      got←⊂Ask db'SELECT a FROM mine'
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq(⍪1 2 3)(0⊃got)
+      T.Eq 1(1⊃got)
+    ∇
+
+    ∇ Test_modules_are_several_and_belong_to_their_connection;a;b;got
+      a←Open ⋄ b←Open
+      {}sqlite3.create_module a'm' 'Decl' 'Rows'
+      {}sqlite3.create_module a'args' 'ArgsDecl' 'ArgsRows'
+      got←⊂Ask a'SELECT (SELECT count(*) FROM m), (SELECT arg FROM args LIMIT 1)'
+      got,←⊂⊃Ask b'SELECT a FROM m'
+      got,←SlotsOn a
+      sqlite3.close a
+      got,←SlotsOn a
+      sqlite3.close b
+      T.Eq(1 2⍴3 'args')(0⊃got)
+      T.Eq 11(1⊃got)
+      T.Eq(2 0)(2↓got)
+    ∇
+
+    ∇ Test_a_virtual_table_is_read_only;db;got
+      db←Open
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      got←⊂Run db'INSERT INTO m VALUES (1, 2, 3)'
+      got,←⊂Run db'DELETE FROM m'
+      sqlite3.close db
+      T.Eq(11 11)(⊃¨got)
+      T.Ok 'said to be unmodifiable'(∧/{∨/'may not be modified'⍷1⊃⍵}¨got)
+    ∇
+
+    ∇ Test_what_a_scan_holds_is_freed;db;got;i;m;sh
+      ⍝ Rows with text and blobs in them, scanned to the end, left
+      ⍝ half way, filled again by a join, and under a table made and
+      ⍝ dropped. Memory in use ends where it began.
+      db←Open
+      Table←50 3⍴(⊂'some text'),(⊂1 2 3),7
+      {}sqlite3.create_module db'm' 'Decl' 'Rows'
+      sqlite3.exec db'CREATE TABLE n (k)'
+      sqlite3.exec db'INSERT INTO n VALUES (1), (2), (3)'
+      got←⍬
+      {}Ask db'SELECT a FROM m'
+      m←Used
+      :For i :In ⍳100
+          {}Ask db'SELECT a, b, c FROM m'
+      :EndFor
+      got,←Used-m
+      :For i :In ⍳100
+          sh←sqlite3.prepare_v2 db'SELECT a, b FROM m'
+          {}sqlite3.step sh
+          {}sqlite3.step sh
+          {}sqlite3.finalize sh
+      :EndFor
+      got,←Used-m
+      {}Ask db'SELECT count(*) FROM n CROSS JOIN m'
+      m←Used
+      :For i :In ⍳100
+          {}Ask db'SELECT count(*) FROM n CROSS JOIN m'
+      :EndFor
+      got,←Used-m
+      sqlite3.exec db'CREATE VIRTUAL TABLE v USING m(some, arguments)'
+      sqlite3.exec db'DROP TABLE v'
+      m←Used
+      :For i :In ⍳100
+          sqlite3.exec db'CREATE VIRTUAL TABLE v USING m(some, arguments)'
+          {}Ask db'SELECT a FROM v'
+          sqlite3.exec db'DROP TABLE v'
+      :EndFor
+      got,←Used-m
+      sqlite3.close db
+      T.Ok 'memory was in use'(m>0)
+      T.Eq(0 0 0 0)got
+    ∇
+
+    ∇ Test_close_frees_tables_still_connected;after;before;db;i;keep
+      keep←sqlite3.open':memory:'
+      :For i :In ⍳2
+          db←Open
+          {}sqlite3.create_module db'm' 'Decl' 'Rows'
+          sqlite3.exec db'CREATE VIRTUAL TABLE v USING m(some, arguments)'
+          {}Ask db'SELECT a FROM v'
+          {}Ask db'SELECT a FROM m'
+          sqlite3.close db
+      :EndFor
+      before←Used
+      :For i :In ⍳50
+          db←Open
+          {}sqlite3.create_module db'm' 'Decl' 'Rows'
+          sqlite3.exec db'CREATE VIRTUAL TABLE v USING m(some, arguments)'
+          {}Ask db'SELECT a FROM v'
+          {}Ask db'SELECT a FROM m'
+          sqlite3.close db
+      :EndFor
+      after←Used
+      sqlite3.close keep
+      T.Ok 'memory is in use'(before>0)
+      T.Eq before after
+    ∇
+
+    ∇ Test_bad_arguments_are_refused;db;got
+      db←Open
+      got←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_module ⍵}db'' 'Decl' 'Rows'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.create_module ⍵}db 42 'Decl' 'Rows'
+      got,←⊂{0::⎕DMX.EN ⎕DMX.EM ⋄ sqlite3.delete_module ⍵}db''
+      got,←⊂{0::⎕DMX.EN ⋄ sqlite3.create_module ⍵}db('a',(⎕UCS 0),'b')'Decl' 'Rows'
+      got,←⊂{0::⎕DMX.EN ⋄ sqlite3.create_module ⍵}db'm' 'NoSuchFn' 'Rows'
+      got,←⊂{0::⎕DMX.EN ⋄ sqlite3.create_module ⍵}db'm' 'Decl' 'NoSuchFn'
+      got,←SlotsOn db
+      sqlite3.close db
+      T.Eq(3⍴⊂8 'module name must be a non-empty character vector')(3↑got)
+      T.Eq(8 8 8 0)(3↓got)
+    ∇
+
+:EndNamespace

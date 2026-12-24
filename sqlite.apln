@@ -11,13 +11,15 @@
 
     ⍝ Which callback the shim is relaying; see c/sqlite3apl.c. One relay
     ⍝ pointer serves every kind, so the kind travels with the call.
-    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE) ← ⍳11
+    (UDF_SCALAR UDF_STEP UDF_FINAL UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE UDF_VCONNECT UDF_VFILTER) ← ⍳13
 
     ⍝ The contract message chkdecision reports when a callback's answer is not
     ⍝ a decision. Named because two callers share the function and each states
     ⍝ its own contract; the commit hook's is at its own call site.
     BUSY_DECISION ← 'busy handler must return one number: nonzero to retry, 0 to give up'
     AUTH_DECISION ← 'authorizer must return SQLITE_OK, SQLITE_DENY or SQLITE_IGNORE'
+    MODULE_DECL ← 'module connect function must return the table''s declaration: a non-empty character vector'
+    MODULE_ROWS ← 'module rows function must return a matrix, one row per row of the table'
     COLLATE_DECISION ← 'collation must return one number: negative, zero or positive as the first text sorts before, with or after the second'
 
     ⍝ What an authorizer is asked about, three of which are also the
@@ -276,7 +278,10 @@
       r,←'sqlite3apl_progress_addr' 'sqlite3apl_trace_addr'
       r,←'sqlite3apl_generation' 'sqlite3apl_db_config'
       r,←'sqlite3apl_auth_addr' 'sqlite3apl_prepare_v2'
-      r,←⊂'sqlite3apl_create_collation'
+      r,←'sqlite3apl_create_collation' 'sqlite3apl_create_module'
+      r,←'sqlite3apl_vtab_shape' 'sqlite3apl_vtab_ints'
+      r,←'sqlite3apl_vtab_reals' 'sqlite3apl_vtab_bytes'
+      r,←⊂'sqlite3apl_connecting'
     ∇
 
     ∇ init arg;lib;msg;shim
@@ -534,6 +539,21 @@
       ⍝ Bound for deleting only, with a NULL xCompare. Registering goes
       ⍝ through the shim, which owns the context.
       ⎕NA'I4 ',lib,'|sqlite3_create_collation_v2 P <0UTF8[] I4 P P P'
+
+      ⍝ int sqlite3_create_module_v2(
+      ⍝   sqlite3 *db, const char *zName, const sqlite3_module *p,
+      ⍝   void *pClientData, void(*xDestroy)(void*)
+      ⍝ );
+      ⍝ https://www.sqlite.org/c3ref/create_module.html
+      ⍝ Bound for deleting only, with a NULL module. Registering goes
+      ⍝ through the shim, which holds the module's methods.
+      ⎕NA'I4 ',lib,'|sqlite3_create_module_v2 P <0UTF8[] P P P'
+
+      ⍝ int sqlite3_declare_vtab(sqlite3*, const char *zSQL)
+      ⍝ https://www.sqlite.org/c3ref/declare_vtab.html
+      ⍝ Valid only inside a module's xConnect, which is where hook_call
+      ⍝ makes it.
+      ⎕NA'I4 ',lib,'|sqlite3_declare_vtab P <0UTF8[]'
 
       ⍝ int sqlite3_extended_result_codes(sqlite3*, int onoff)
       ⍝ https://www.sqlite.org/c3ref/extended_result_codes.html
@@ -886,6 +906,33 @@
       ⍝                                 uintptr_t tag)
       ⍝ The shim allocates the collation's context and sqlite3 frees it.
       ⎕NA'I4 ',shim,'|sqlite3apl_create_collation P <0UTF8[] P'
+
+      ⍝ int sqlite3apl_create_module(sqlite3 *db, const char *name,
+      ⍝                              uintptr_t tag)
+      ⍝ A read-only virtual table module whose methods are the shim's.
+      ⎕NA'I4 ',shim,'|sqlite3apl_create_module P <0UTF8[] P'
+
+      ⍝ int sqlite3apl_connecting(sqlite3 *db)
+      ⍝ Non-zero while one of the connection's modules is inside its
+      ⍝ connect function.
+      ⎕NA'I4 ',shim,'|sqlite3apl_connecting P'
+
+      ⍝ int sqlite3apl_vtab_shape(cursor, sqlite3_int64 nrow, int ncol)
+      ⍝ int sqlite3apl_vtab_ints(cursor, int col, sqlite3_int64 n,
+      ⍝                          const sqlite3_int64 *rows,
+      ⍝                          const sqlite3_int64 *vals)
+      ⍝ int sqlite3apl_vtab_reals(... const double *vals)
+      ⍝ int sqlite3apl_vtab_bytes(cursor, int col, int type,
+      ⍝                           sqlite3_int64 n, const sqlite3_int64 *rows,
+      ⍝                           const sqlite3_int64 *lens,
+      ⍝                           const unsigned char *bytes)
+      ⍝ How a table's rows reach the cursor the shim scans: vt_fill, from
+      ⍝ inside the relay of the cursor's xFilter and at no other time.
+      ⍝ The shim copies every value and frees the copies.
+      ⎕NA'I4 ',shim,'|sqlite3apl_vtab_shape P I8 I4'
+      ⎕NA'I4 ',shim,'|sqlite3apl_vtab_ints P I4 I8 <I8[] <I8[]'
+      ⎕NA'I4 ',shim,'|sqlite3apl_vtab_reals P I4 I8 <I8[] <F8[]'
+      ⎕NA'I4 ',shim,'|sqlite3apl_vtab_bytes P I4 I4 I8 <I8[] <I8[] <U1[]'
 
       ⍝ uintptr_t sqlite3apl_version_addr(void)
       ⎕NA'P ',shim,'|sqlite3apl_version_addr'
@@ -2104,6 +2151,121 @@
       :EndIf
     ∇
 
+    ∇ r←modkey name
+      ⍝ What a module is filed under beside its connection. sqlite3
+      ⍝ matches module names without regard to ASCII case.
+      r←UDF_VCONNECT(⎕UCS{⍵+32×(⍵≥65)∧⍵≤90}⎕UCS,name)
+    ∇
+
+    ∇ {r}←create_module(db name connect rows);key;slot;space
+      chkshim 'create_module'
+      ⍝ Register a read-only virtual table module whose table is an APL
+      ⍝ array. connect and rows are APL expressions, each called
+      ⍝ monadically.
+      ⍝   connect args: args are the texts sqlite3 gives a module (its
+      ⍝     name, the database, the table, then whatever CREATE VIRTUAL
+      ⍝     TABLE had in parentheses). It answers the declaration, a
+      ⍝     CREATE TABLE statement naming the columns.
+      ⍝   rows args: the same args. It answers the whole table, a
+      ⍝     matrix with one row per row. It is told nothing of the
+      ⍝     statement: sqlite3 does all the filtering.
+      ⍝ Asked under exec, step, busy_exec and prepare_v2. A fault in
+      ⍝ either fails the statement and reaches the caller.
+      :If ~(istext name)∧0≠≢name
+          'module name must be a non-empty character vector'⎕SIGNAL 8
+      :EndIf
+      'module name' chknul name
+      space←⊃⎕RSI
+      'module connect' chkfn space connect
+      'module rows' chkfn space rows
+      chkdb db
+      'create_module' chkconnecting db
+      key←modkey name
+      slot←hook_slot db key
+      r←sqlite3apl_create_module db name(tag slot)
+      db errdb r
+      hook_reg[slot]←⊂db key space(connect rows)
+    ∇
+
+    ∇ {r}←delete_module(db name);slot
+      chkshim 'delete_module'
+      ⍝ A table already made from the module stays in the schema and
+      ⍝ fails when it is used, until the name is registered again.
+      :If ~(istext name)∧0≠≢name
+          'module name must be a non-empty character vector'⎕SIGNAL 8
+      :EndIf
+      'module name' chknul name
+      chkdb db
+      'delete_module' chkconnecting db
+      r←sqlite3_create_module_v2 db name 0 0 0
+      db errdb r
+      slot←hook_find db(modkey name)
+      :If slot≥0
+          hook_reg[slot]←⊂⍬
+      :EndIf
+    ∇
+
+    ∇ name chkconnecting db
+      ⍝ sqlite3 goes on using a module after its xConnect returns, so
+      ⍝ one replaced or deleted from inside connect is freed under it.
+      ⍝ Which of the connection's modules is connecting is not known
+      ⍝ here, so all of them are refused. The count is kept with the
+      ⍝ connection, where every copy of this namespace finds it.
+      :If 0<sqlite3apl_connecting db
+          (name,' may not be called from inside a module''s connect function')⎕SIGNAL 8
+      :EndIf
+    ∇
+
+    ∇ vt_fill(cur m);bytes;c;class;col;msg;nc;nr;sel;vals
+      ⍝ Copies a table's rows into the shim's cursor, a column at a time
+      ⍝ and a storage class at a time. What is not sent stays NULL.
+      :If 2≠≢⍴m
+          MODULE_ROWS ⎕SIGNAL 8
+      :EndIf
+      (nr nc)←⍴m
+      vt_rc sqlite3apl_vtab_shape cur nr nc
+      ⍝ With no rows, valclass¨ would run on the prototype alone.
+      :For c :In ⍳nc×nr>0
+          col←m[;c]
+          class←valclass¨col
+          :If ∨/class<0
+              msg←'module rows: row ',(⍕⊃⍸class<0),' column ',(⍕c)
+              (msg,': not a value sqlite3 can hold')⎕SIGNAL 8
+          :EndIf
+          sel←⍸class=2
+          :If 0<≢sel
+              vt_rc sqlite3apl_vtab_ints cur c(≢sel)sel(exact64¨col[sel])
+          :EndIf
+          sel←⍸class=3
+          :If 0<≢sel
+              vt_rc sqlite3apl_vtab_reals cur c(≢sel)sel(col[sel])
+          :EndIf
+          sel←⍸class=1
+          :If 0<≢sel
+              vals←{'UTF-8'⎕UCS,⍵}¨col[sel]
+              bytes←⊃,/vals,⊂⍬
+              vt_rc sqlite3apl_vtab_bytes cur c 3(≢sel)sel(≢¨vals)bytes
+          :EndIf
+          sel←⍸class=4
+          :If 0<≢sel
+              vals←,¨col[sel]
+              bytes←⊃,/vals,⊂⍬
+              vt_rc sqlite3apl_vtab_bytes cur c 4(≢sel)sel(≢¨vals)bytes
+          :EndIf
+      :EndFor
+    ∇
+
+    ∇ vt_rc rc
+      :If rc≠SQLITE_OK
+          ('module rows: the shim refused them, result code ',⍕rc)⎕SIGNAL 11
+      :EndIf
+    ∇
+
+    ∇ stalemodule
+      ⍝ Signalled from a function of its own, as stalecollation is.
+      'stale module registration: the module is not registered, or the library was initialised again after it was'⎕SIGNAL 11
+    ∇
+
     ∇ r←colltext(n p)
       ⍝ One side of a comparison: n bytes at p, which need not end in a
       ⍝ NUL and may hold one. Text that is not UTF-8 is handed over byte
@@ -2383,10 +2545,24 @@
     ∇
 
     ∇ hook_call v;args;e;fn;kind;ptrs;res;rowid;slot
-      ⍝ The relayed change hooks. sqlite3 hands each the pArg it was registered
+      ⍝ Every relayed callback that has no sqlite3_context: the hooks, the
+      ⍝ authorizer, collations and modules. For all but a module's rows,
+      ⍝ sqlite3 hands each the pArg it was registered
       ⍝ with, so the slot arrives directly rather than through
       ⍝ sqlite3_user_data.
-      (slot kind)←(untag 0⊃v)(3⊃v)
+      kind←3⊃v
+      :If kind=UDF_VFILTER
+          ⍝ A table outlives its module's registration, so it carries no
+          ⍝ tag: its module is whichever is registered now under its
+          ⍝ connection and its module's name. Four pointer-wide slots:
+          ⍝ the cursor, the table's argument count and arguments, and
+          ⍝ the connection.
+          ptrs←peek_ptr 4(2⊃v)32
+          args←cstr¨,peek_ptr(1⊃ptrs)(2⊃ptrs)(8×1⊃ptrs)
+          slot←hook_find(3⊃ptrs)(modkey 0⊃args)
+      :Else
+          slot←untag 0⊃v
+      :EndIf
       :If slot<0
           ⍝ Dead generation, as udf_call describes. Each kind takes the answer
           ⍝ its own no-relay branch in the shim takes: update and rollback are
@@ -2411,6 +2587,11 @@
           :If kind=UDF_COLLATE
               stalecollation
           :EndIf
+          ⍝ A module's status slot starts at failure, and stays there. For
+          ⍝ a table this is also a module no longer registered.
+          :If kind∊UDF_VCONNECT UDF_VFILTER
+              stalemodule
+          :EndIf
           ⍝ An authorizer is the exception and is not poked either: it
           ⍝ exists to refuse, so one that can no longer be reached keeps
           ⍝ the shim's own answer, SQLITE_DENY, until delete_authorizer or
@@ -2418,8 +2599,27 @@
           :Return
       :EndIf
       e←slot⊃hook_reg
-      fn←(2⊃e)⍎3⊃e
+      :If kind∊UDF_VCONNECT UDF_VFILTER
+          fn←(2⊃e)⍎(kind=UDF_VFILTER)⊃3⊃e
+      :Else
+          fn←(2⊃e)⍎3⊃e
+      :EndIf
       :Select kind
+      :Case UDF_VCONNECT
+          ⍝ Two pointer-wide slots: the argument count and the arguments.
+          ptrs←peek_ptr 2(2⊃v)16
+          args←cstr¨,peek_ptr(0⊃ptrs)(1⊃ptrs)(8×0⊃ptrs)
+          res←fn args
+          :If ~(istext res)∧0≠≢res
+              MODULE_DECL ⎕SIGNAL 8
+          :EndIf
+          'module declaration' chknul res
+          (0⊃e)errdb sqlite3_declare_vtab(0⊃e)(,res)
+          {}poke_int(1⊃v)(,0)4
+      :Case UDF_VFILTER
+          res←fn args
+          vt_fill(0⊃ptrs)res
+          {}poke_int(1⊃v)(,0)4
       :Case UDF_UPDATE
           ⍝ 8 is sizeof(sqlite3_int64): the shim's pack is three of them,
           ⍝ rowid first. The rowid is read SIGNED and the two string pointers
@@ -2636,7 +2836,7 @@
       ⍝ entry point is currently running. kind is 3⊃v: 0 scalar, 1 aggregate
       ⍝ step, 2 aggregate final, 3 busy handler, 4 update hook, 5 commit hook,
       ⍝ 6 rollback hook, 7 progress handler, 8 trace callback, 9 authorizer,
-      ⍝ 10 collation.
+      ⍝ 10 collation, 11 a module's connect, 12 a module's rows.
       ⍝
       ⍝ The first three items mean different things per kind, and the guard
       ⍝ below depends on it. For kinds 0-2, v is (sqlite3_context*, argc,
@@ -2694,7 +2894,7 @@
           ⍝ instead, and each kind's own dispatcher decides what sqlite3
           ⍝ sees: the busy kind's decision slot keeps its "give up", the
           ⍝ commit kind's keeps its "veto", the other two are void.
-          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE
+          :If failed∧~(3⊃v)∊UDF_BUSY UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE UDF_VCONNECT UDF_VFILTER
               sqlite3_result_error(0⊃v)msg ¯1
           :EndIf
       :EndTrap
@@ -2708,7 +2908,7 @@
           busy_call 3↑v
           :Return
       :EndIf
-      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE
+      :If (3⊃v)∊UDF_UPDATE UDF_COMMIT UDF_ROLLBACK UDF_PROGRESS UDF_TRACE UDF_AUTH UDF_COLLATE UDF_VCONNECT UDF_VFILTER
           hook_call v
           :Return
       :EndIf
